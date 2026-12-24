@@ -1,5 +1,5 @@
 {
-  // Publish-only build: emit JS + .d.ts into dist/ for npm consumers (the hosted-product
+  // Library build: emit JS + .d.ts into dist/ for code that imports this package (the hosted-product
   // embedding case). Development and tests still run the raw .ts via strip-types; this
   // config exists ONLY to produce the distributable artifact.
   "extends": "./tsconfig.json",

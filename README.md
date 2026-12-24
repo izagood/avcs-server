@@ -1,8 +1,7 @@
 # avcs-server
 
 [![CI](https://github.com/izagood/avcs-server/actions/workflows/ci.yml/badge.svg)](https://github.com/izagood/avcs-server/actions/workflows/ci.yml)
-[![npm](https://img.shields.io/npm/v/@izagood/avcs-server.svg)](https://www.npmjs.com/package/@izagood/avcs-server)
-[![node](https://img.shields.io/node/v/@izagood/avcs-server.svg)](https://nodejs.org)
+[![node](https://img.shields.io/badge/node-%E2%89%A522.6-brightgreen)](https://nodejs.org)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 
 A self-hostable, multi-repo server for the **[avcs](https://github.com/izagood/avcs)** protocol —
@@ -14,10 +13,12 @@ green badge above *is* the compatibility claim.
 
 ## Quick start
 
-Run a server (no config, no registration step):
+Run a server from a checkout (Node **≥ 22.6**; no config, no registration step):
 
 ```bash
-npx @izagood/avcs-server
+git clone https://github.com/izagood/avcs-server.git && cd avcs-server
+npm ci
+npm start
 # avcs-server listening at http://0.0.0.0:8420  (data: ./data)
 ```
 
@@ -82,7 +83,13 @@ replicas prefer their own reduce. `ETag` / `If-None-Match` make polling free.
 
 This package is the protocol and nothing else. Everything a hosted product adds on top —
 accounts, quotas, metering, webhooks, custom storage — enters through SPI seams instead of a
-fork, so the protocol implementation stays in one place and cannot drift:
+fork, so the protocol implementation stays in one place and cannot drift. Build the checkout and
+depend on it by path:
+
+```bash
+(cd /path/to/avcs-server && npm ci && npm run build)
+npm install /path/to/avcs-server
+```
 
 ```ts
 import { startAvcsServer } from "@izagood/avcs-server";
@@ -143,8 +150,7 @@ npm run typecheck
 npm start         # AVCS_SERVER_DATA=./data PORT=8420 by default
 ```
 
-Commits follow [Conventional Commits](https://www.conventionalcommits.org/) — `feat:` and `fix:`
-on `main` publish a release automatically. Issues and PRs are welcome at
+Commits follow [Conventional Commits](https://www.conventionalcommits.org/). Issues and PRs are welcome at
 [izagood/avcs-server](https://github.com/izagood/avcs-server/issues); protocol questions belong
 in the [avcs](https://github.com/izagood/avcs) repo.
 

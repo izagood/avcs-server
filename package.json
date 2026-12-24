@@ -1,6 +1,7 @@
 {
   "name": "@izagood/avcs-server",
   "version": "0.7.0",
+  "private": true,
   "description": "Self-hostable multi-repo server for the avcs protocol — a transport-agnostic protocol engine with SPI seams, plus a stdlib http binding.",
   "license": "Apache-2.0",
   "type": "module",
@@ -11,9 +12,7 @@
     "start": "node --experimental-strip-types src/main.ts",
     "test": "node --experimental-strip-types --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
-    "build": "rm -rf dist && tsc -p tsconfig.build.json",
-    "prepack": "npm run build",
-    "prepublishOnly": "npm run typecheck && npm test"
+    "build": "rm -rf dist && tsc -p tsconfig.build.json"
   },
   "devDependencies": {
     "@izagood/avcs": "^0.50.0",
