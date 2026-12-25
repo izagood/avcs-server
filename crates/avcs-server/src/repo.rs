@@ -1639,6 +1639,143 @@ mod tests {
     }
 
     #[test]
+    fn an_intent_needs_room_with_one_of_those_who_name_it() {
+        let [a, a2, b, c] = [(); 4].map(|()| generate_keypair().unwrap());
+        let members = [("a", &a), ("a", &a2), ("b", &b), ("c", &c)];
+        let intent: Value = json!({ "type": "intent", "title": "x".repeat(1000) }).into();
+        let oid = compute_oid("intent", intent.as_obj().unwrap()).unwrap();
+        let size = memory(&intent);
+        let by_a = operation("a", 0, &oid, &[], &a);
+        let by_a2 = operation("a", 1, &oid, &[], &a2);
+        let by_b = operation("b", 2, &oid, &[], &b);
+        let used = |repo: &Repo, key: &Keypair| lock(&repo.usage).of(&public(key))[0];
+        // Leave a member so much room.
+        let leave = |repo: &Repo, who: &str, key: &Keypair, room: u64| {
+            let more = MEMBER_BYTES - used(repo, key) - room;
+            lock(&repo.usage).add(who, public(key), [more, 0, 0]);
+            more
+        };
+        // Who has no more room was named in the log.
+        let told = |repo: &Repo, who: &str, key: &Keypair| {
+            let entry = Entry::of(&repo.members().unwrap(), "", &evidence(who, 99, key)).unwrap();
+            let members = repo.members().unwrap();
+            let full = lock(&repo.usage).take(&members, "", &entry).unwrap_err();
+            full.news.is_none()
+        };
+
+        // Whoever names it first, and with however many keys.
+        for named in [
+            vec![&by_a, &by_b],
+            vec![&by_b, &by_a],
+            vec![&by_a, &by_a2, &by_b],
+            vec![&by_b, &by_a2, &by_a],
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = with_members(dir.path(), &members);
+            let count = named.len();
+            let named = named.into_iter().cloned().collect();
+            assert_eq!(statuses(&repo, named), vec![200; count]);
+            let added = leave(&repo, "a", &a, used(&repo, &a2) + size - 1);
+            let before = [&a, &a2, &b].map(|key| used(&repo, key));
+            assert_eq!(statuses(&repo, vec![intent.clone()]), [200]);
+            let after = [&a, &a2, &b].map(|key| used(&repo, key));
+            let by_a2 = if count == 3 { size } else { 0 };
+            assert_eq!(
+                after,
+                [before[0] + size, before[1] + by_a2, before[2] + size]
+            );
+            assert!(after[0] + after[1] > MEMBER_BYTES);
+            // Nothing new of the one, and all of the other.
+            assert!(!told(&repo, "a", &a));
+            let more = vec![
+                evidence("a", 3, &a),
+                evidence("a", 4, &a2),
+                evidence("b", 5, &b),
+            ];
+            assert_eq!(statuses(&repo, more), [413, 413, 200]);
+            assert_eq!(statuses(&repo, vec![intent.clone()]), [200]);
+            // The same after a start, but for what was only added here.
+            let after = [&a, &a2, &b].map(|key| used(&repo, key));
+            let repo = again(repo);
+            let counted = [&a, &a2, &b].map(|key| used(&repo, key));
+            assert_eq!(counted, [after[0] - added, after[1], after[2]]);
+            lock(&repo.usage).add("a", public(&a), [added, 0, 0]);
+            let more = vec![evidence("a", 6, &a), evidence("b", 7, &b)];
+            assert_eq!(statuses(&repo, more), [413, 200]);
+            assert!(repo.find(&oid).unwrap().is_some());
+        }
+
+        // One member with two keys is one.
+        for named in [vec![&by_a], vec![&by_a, &by_a2]] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = with_members(dir.path(), &members);
+            let count = named.len() as u64;
+            let named = named.into_iter().cloned().collect();
+            statuses(&repo, named);
+            // It counts for each key.
+            let added = used(&repo, &a2) + count * size - 1;
+            leave(&repo, "a", &a, added);
+            assert_eq!(statuses(&repo, vec![intent.clone()]), [413]);
+            assert!(told(&repo, "a", &a) || told(&repo, "a", &a2));
+            lock(&repo.usage).give_room(&public(&a), 1);
+            assert_eq!(statuses(&repo, vec![intent.clone()]), [200]);
+        }
+
+        // Several without room. The log names one each time.
+        let dir = tempfile::tempdir().unwrap();
+        let repo = with_members(dir.path(), &members);
+        assert_eq!(statuses(&repo, vec![by_a.clone(), by_b.clone()]), [200; 2]);
+        leave(&repo, "a", &a, size - 1);
+        leave(&repo, "b", &b, size - 1);
+        let entry = Entry::of(&repo.members().unwrap(), &oid, &intent).unwrap();
+        let news = [(); 3].map(|()| {
+            let members = repo.members().unwrap();
+            let full = lock(&repo.usage).take(&members, &oid, &entry).unwrap_err();
+            full.news.map(|(actor, _)| actor)
+        });
+        assert_eq!(news, [Some("a".into()), Some("b".into()), None]);
+        // Somebody whose operations do not name it changes nothing.
+        assert_eq!(statuses(&repo, vec![evidence("c", 0, &c)]), [200]);
+        assert_eq!(statuses(&repo, vec![intent]), [413]);
+    }
+
+    #[test]
+    fn a_revoked_key_has_no_say_in_whether_there_is_room_for_an_intent() {
+        let [a, b, root_key] = [(); 3].map(|()| generate_keypair().unwrap());
+        let intent: Value = json!({ "type": "intent", "title": "x".repeat(1000) }).into();
+        let oid = compute_oid("intent", intent.as_obj().unwrap()).unwrap();
+        // Who has no room, who is revoked, and whether it is taken.
+        for (full, revoked, status) in [
+            (["a"].as_slice(), ["b"].as_slice(), 413),
+            (&["b"], &["b"], 200),
+            (&["a", "b"], &["a", "b"], 200),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let made = with_members(dir.path(), &[("a", &a), ("b", &b)]);
+            let roots = [made.roots.clone(), vec![public(&root_key)]].concat();
+            let store = ObjectStore::new(dir.path()).with_roots(roots.clone());
+            let repo = Repo::new(store, roots, Decided::default()).unwrap();
+            repo.count_usage().unwrap();
+            let named = vec![
+                operation("a", 0, &oid, &[], &a),
+                operation("b", 1, &oid, &[], &b),
+            ];
+            assert_eq!(statuses(&repo, named), [200; 2]);
+            let key = |who: &str| if who == "a" { &a } else { &b };
+            for who in full {
+                lock(&repo.usage).add(who, public(key(who)), [MEMBER_BYTES, 0, 0]);
+            }
+            for who in revoked {
+                let m = json!({ "type": "membership", "actorId": who, "issuedBy": "root",
+                    "publicKey": key(who).public_key, "role": "contributor", "createdAt": "t",
+                    "revokedAt": "t" });
+                assert_eq!(statuses(&repo, vec![signed(m, &root_key)]), [200]);
+            }
+            assert_eq!(statuses(&repo, vec![intent.clone()]), [status]);
+        }
+    }
+
+    #[test]
     fn a_member_without_room_can_still_be_revoked_and_redact() {
         let dir = tempfile::tempdir().unwrap();
         let [a, a2, root_key] = [(); 3].map(|()| generate_keypair().unwrap());
