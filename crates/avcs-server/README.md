@@ -78,7 +78,7 @@ more. Sign them again with the new one, *revocations first*, or list both keys i
 One that somebody else has a copy of with the signature of the new root can be sent again as it is.
 
 **`/version`** tells everybody what the server can do. With the credential of a member or a root it also
-tells how the repository is: `packFailed`, `tooLargeToPack`, `unappliedRedactions`, `unconfirmedObjects`
+tells how the repository is: `packFailed`, `unappliedRedactions`, `unconfirmedObjects`
 and `unverifiedMemberships`, always all of them. If they are missing, the credential did not count.
 
 ## The state of a view
@@ -208,15 +208,14 @@ a proxy that is not named sends no header at all.
   your supervisor accordingly. A large pack without an index is read as a whole at every start, which
   takes some seconds more for each 100 MB and more memory than the pack is large.
 - **Packing**: once a minute the server looks for repositories with many loose objects and puts those
-  into one file under `.avcs/packs`. Blobs stay loose. Requests go on meanwhile; a write that has to
+  into packs under `.avcs/packs`, up to 1,000 objects or 64 MiB in each, with a short pause after each.
+  After 32 packs the other repositories get their turn, and it goes on a minute later. Blobs stay loose. Requests go on meanwhile; a write that has to
   choose between two copies of an object can get a 503 if it waits for more than ten seconds. If
   packing fails, the log says why, `/version` says `packFailed`, and it is tried again after ten
   minutes. While a pack is missing that was there before, nothing is packed: go on
   [as below](#repair-a-damaged-pack). If the server is killed on the way, the next start puts things right and says so. A pack that
   it had not finished is then in `.avcs/damaged`, if all that is in it is elsewhere, too. Nothing reads it
-  there. More than
-  256 MiB of loose objects are not packed, as they would have to fit into memory: the log and `/version`
-  (`tooLargeToPack`) say so. The repository is served as before, but each object stays a file of its own.
+  there.
 - **Damage**: a repository in which something is damaged, or whose check fails, answers 503 and the log
   says why. The others are served. `/version` tells everybody whether there is such a repository
   (`unservedRepositories`), but not which. Make a copy of it before you repair anything.

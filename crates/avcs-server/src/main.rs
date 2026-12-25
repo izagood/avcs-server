@@ -136,11 +136,13 @@ async fn run() -> Result<(), String> {
         config.data.display()
     );
     tokio::spawn(upkeep::run(repos.clone(), config.pack_after));
+    let open = repos.clone();
     let stop = async move {
         tokio::select! {
             _ = terminate.recv() => {}
             _ = interrupt.recv() => {}
         }
+        open.stop_packing();
     };
     http::serve(listener, repos, config.read, config.proxies, stop)
         .await

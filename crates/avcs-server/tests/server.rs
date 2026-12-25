@@ -15,9 +15,8 @@ use avcs_core::identity::{Keypair, PublicKey, generate_keypair, sign_message};
 use avcs_core::{Value, compute_oid, sha256_hex};
 use avcs_server::config::ReadAccess;
 use avcs_server::limits::{
-    ASKING, BODY_MEMORY, BODY_TIME, FETCH_OIDS, MEMBERSHIPS, PACK_BYTES, PLACE_TIME, READING,
-    SENDING, SIG_ALG_BYTES, SIG_BYTES, SIG_KEY_ID_BYTES, STOP_TIME, STORING, UNPROVEN, WAITING,
-    WRITING,
+    ASKING, BODY_MEMORY, BODY_TIME, FETCH_OIDS, MEMBERSHIPS, PACK, PLACE_TIME, READING, SENDING,
+    SIG_ALG_BYTES, SIG_BYTES, SIG_KEY_ID_BYTES, STOP_TIME, STORING, UNPROVEN, WAITING, WRITING,
 };
 use avcs_server::repos::{Decisions, MARK, Repos};
 use avcs_store::ObjectStore;
@@ -901,7 +900,6 @@ fn only_members_learn_how_a_repository_is() {
     let public = s.get("/version").body;
     let counts = [
         "packFailed",
-        "tooLargeToPack",
         "unappliedRedactions",
         "unconfirmedObjects",
         "unverifiedMemberships",
@@ -2781,29 +2779,37 @@ fn a_pack_that_fails_is_told() {
 }
 
 #[test]
-fn a_repository_that_is_too_large_to_pack_is_told() {
+fn a_repository_of_any_size_is_packed_in_parts() {
     let data = TempDir::new().unwrap();
     let s = start(&data);
     let a = s.enlist("human:a", "proposer");
-    let shard = data.path().join("acme/web/.avcs/objects/zz");
-    fs::create_dir_all(&shard).unwrap();
-    // It takes no room on the disk.
-    let file = shard.join("x_00000000000000000000000000000000.json");
-    let sparse = fs::File::create(&file).unwrap();
-    sparse.set_len(PACK_BYTES + 1).unwrap();
+    let store = ObjectStore::new(data.path().join("acme/web"));
+    // Two of the large ones do not fit into one pack.
+    let large = PACK.bytes * 5 / 8;
+    let large = (0..3).map(|n| intent(&format!("{n}{}", "x".repeat(large))));
+    let small = (0..PACK.objects).map(|n| intent(&format!("small {n}")));
+    let all: Vec<_> = large.chain(small).map(Value::from).collect();
+    let puts = store.put_many(&all).unwrap();
     s.look_after();
-    let state = s.state("human:a", &a);
-    assert_eq!(
-        (&state["tooLargeToPack"], &state["packFailed"]),
-        (&json!(true), &json!(false))
-    );
-    // It stays so for as long as nothing changes.
-    s.look_after();
-    assert_eq!(s.state("human:a", &a)["tooLargeToPack"], true);
-    fs::remove_file(&file).unwrap();
-    assert_eq!(s.post("human:a", &a, "/objects", &intent("x")).status, 200);
-    s.look_after();
-    assert_eq!(s.state("human:a", &a)["tooLargeToPack"], false);
+    let avcs = data.path().join("acme/web/.avcs");
+    let packs = files(&avcs.join("packs"));
+    assert!(pack_numbers(packs.keys()).len() >= 3);
+    for (path, bytes) in &packs {
+        if path.extension().is_some_and(|e| e == "idx") {
+            let lines = bytes.iter().filter(|b| **b == b'\n').count();
+            assert!(lines <= PACK.objects);
+        } else {
+            assert!(bytes.len() <= PACK.bytes);
+        }
+    }
+    let loose = files(&avcs.join("objects"));
+    assert!(loose.keys().all(|p| p.to_string_lossy().contains("blob_")));
+    let store = ObjectStore::new(data.path().join("acme/web"));
+    for (put, object) in puts.iter().zip(&all) {
+        let there = store.get(&put.oid).unwrap();
+        assert_eq!(there.get("title"), object.get("title"));
+    }
+    assert_eq!(s.state("human:a", &a)["packFailed"], false);
 }
 
 #[test]

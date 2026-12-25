@@ -26,7 +26,7 @@ use crate::repo::{Repo, lock};
 
 /// Goes into every tag. To be changed when the same objects give another answer than before, as
 /// after an update of the crates that reduce them.
-const RULES: u32 = 2;
+const RULES: u32 = 3;
 /// How often a view is reduced again because the repository changed meanwhile.
 const ATTEMPTS: usize = 3;
 
@@ -1224,8 +1224,8 @@ mod tests {
         let pins: HashSet<_> = toml.lines().filter(|l| l.starts_with("avcs-")).collect();
         let revs = pins.iter().map(|l| l.split("rev = ").nth(1).unwrap());
         let revs: HashSet<_> = revs.collect();
-        let rev = "\"53878921297bac4a75ea3b91a7c5ea1542f65313\" }";
-        assert_eq!((pins.len(), revs, RULES), (5, [rev].into(), 2));
+        let rev = "\"8a638093edb82bc08b221210a1b8a639f93fa0e4\" }";
+        assert_eq!((pins.len(), revs, RULES), (5, [rev].into(), 3));
     }
 
     #[test]
