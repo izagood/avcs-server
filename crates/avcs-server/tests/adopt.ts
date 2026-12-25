@@ -114,7 +114,7 @@ async function makeChanged(name: string, json: boolean, pack: boolean) {
   if (pack) await repo.store.pack();
   const decisions = join(home, `${name.replace("/", "-")}.json`);
   await writeFile(decisions, JSON.stringify({ store: [...ends, more] }));
-  const open = [first[0]!, first[1]!, revoked];
+  const open = [...first, revoked];
   const keys = [["human:o", old, 401], ["human:o", now, 200], ["human:l", lowered, 401], ["human:l", again, 403], ["human:e", ended, 401]] as const;
   return { name, dir, open, blob, decisions, keys };
 }

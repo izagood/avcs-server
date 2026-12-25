@@ -179,7 +179,7 @@ a proxy that is not named sends no header at all.
 
 | It says | What may have changed | What to do |
 |---|---|---|
-| somebody *has to decide about* memberships | Usually nothing. If a membership was unreadable at first, the same as in the next row | Decide, and run it again |
+| somebody *has to decide about* memberships | Usually nothing. If it could read or see a membership only after it had cleaned up, the same as in the next row | Decide, and run it again |
 | anything else, or it was killed | Temporary files are gone, some objects are read from a better copy, the logs are complete, memberships from your file are stored. Refs and the content of blobs are as before, unless `.avcs/avcs-server.json` is there | Repair what it names, and run it again |
 
 To go back to the Node server instead, put the **backup** back, unless `adopt` only asked you to decide. Always
@@ -195,10 +195,14 @@ settled:
 | It names | If it is right that the key or role has ended | If not |
 |---|---|---|
 | a membership that *goes beyond the ref* | `store` a revocation of the key | `count` it |
-| one that *revokes a key without the signature of a root* | `store` a revocation of the key | `ignore` it |
+| one that *revokes a key without the signature of a root* | `store` a revocation of the key | `ignore` it, and `count` the memberships of that person that are right |
 
 **Ask an admin about each.** What a ref points at is a hint and no proof: refs are not signed, and a clone takes
 them from its server. Memberships that came in over HTTP have no ref, though they may be right.
+
+If a ref points at a revocation that no root signed, `adopt` names **all** memberships of that person, and
+does so also after you `ignore` the revocation. It shows the role that the revocation names. That role is
+**not signed** either, so do not go by it: ask which keys and roles the person had last, and settle each.
 
 Write the decisions to a file, by oid, and run `avcs-server adopt --decisions decisions.json acme/web`:
 
@@ -218,7 +222,10 @@ Write the decisions to a file, by oid, and run `avcs-server adopt --decisions de
   `.avcs/avcs-server.json`. If that was a mistake, let the root send a revocation.
 
 If another program writes a revocation to a repository that this server has already taken over, the server
-does not serve it from the next start on. Settle it in the same way, with `adopt`.
+does not serve it from the next start on. Settle it in the same way, with `adopt`. If it changes only a key
+or a role, the server cannot tell who is right. It logs a warning at the next start that a ref *points at*
+another membership than it should, and goes by its own rules. The warning can also come after the server was
+killed or the root keys changed.
 
 Operations that nobody signed come along with the directory, and everybody can read them. They cannot be
 sent to this server: it rejects them, and stores what else is in the request. Clients do not
