@@ -2098,7 +2098,7 @@ mod tests {
     }
 
     #[test]
-    fn redactions_go_by_a_revocation_that_comes_while_the_members_are_read() {
+    fn redactions_go_by_the_members_of_now() {
         let dir = tempfile::tempdir().unwrap();
         let (repo, revocation, blob, _) = with_redaction(dir.path());
         let mut loads = 0;
@@ -2116,7 +2116,7 @@ mod tests {
     }
 
     #[test]
-    fn redactions_wait_for_a_revocation_that_was_there() {
+    fn redactions_need_the_whole_list_of_members() {
         let dir = tempfile::tempdir().unwrap();
         let (repo, revocation, blob, _) = with_redaction(dir.path());
         let oid = repo.store.put(&revocation).unwrap();
