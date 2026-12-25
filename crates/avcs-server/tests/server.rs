@@ -3348,12 +3348,13 @@ fn the_log_names_what_is_gone_whatever_else_it_tells() {
     let cases = [
         ("reads", 1, "/reduced"),
         ("reads", 0, "/reduced"),
-        ("reads", 1, "/objects"),
+        ("reads", 1, "membership"),
+        ("reads", 1, "redaction"),
         ("writes", 1, "/reduced"),
         ("writes", 0, "/reduced"),
     ];
-    for (others, pack, path) in cases {
-        let case = format!("{others}, pack-{pack}, {path}");
+    for (others, pack, request) in cases {
+        let case = format!("{others}, pack-{pack}, {request}");
         let data = TempDir::new().unwrap();
         let (s, [a, _], end) = two_packs(&data);
         let blobs = (0..25).map(|n| blob(&format!("content {n}")));
@@ -3389,13 +3390,17 @@ fn the_log_names_what_is_gone_whatever_else_it_tells() {
         for kind in ["idx", "pack"] {
             fs::remove_file(repo.join(format!(".avcs/packs/pack-{pack}.{kind}"))).unwrap();
         }
-        let r = match path {
-            "/reduced" => s.get(path),
-            _ => {
+        let r = match request {
+            "membership" => {
                 let key = generate_keypair().unwrap();
                 let member = membership("human:n", &key, "proposer", &root);
-                s.post("root", &root, path, &member)
+                s.post("root", &root, "/objects", &member)
             }
+            "redaction" => {
+                let redaction = redaction(&oid(&blob("other")), "r", "human:a", &a);
+                s.post("human:a", &a, "/objects", &redaction)
+            }
+            path => s.get(path),
         };
         let says = json!({ "error": "the repository could not be read or written" });
         assert_eq!((r.status, r.body), (500, says), "{case}");
