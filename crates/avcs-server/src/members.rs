@@ -10,7 +10,7 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 use avcs_core::identity::PublicKey;
-use avcs_core::{Value, compute_oid};
+use avcs_core::{Value, compute_oid, sha256_hex};
 use avcs_store::{ObjectStore, StoreError};
 
 use crate::errors::Failure;
@@ -118,6 +118,10 @@ impl fmt::Display for Question {
 /// The memberships of a repository, checked against the root keys.
 #[derive(Debug, Clone, Default)]
 pub struct Members {
+    /// All memberships, whether or not they count, in order.
+    pub oids: Vec<String>,
+    /// The same for the same [`oids`](Self::oids) only.
+    pub digest: String,
     grants: BTreeMap<String, Vec<Grant>>,
     /// A revocation of each actor who has one.
     revocations: BTreeMap<String, String>,
@@ -197,6 +201,8 @@ impl Members {
         oids.extend(more.keys().cloned());
         oids.sort();
         oids.dedup();
+        members.oids.clone_from(&oids);
+        members.digest = sha256_hex(oids.join(" "));
         for oid in oids {
             let m = match (more.get(&oid), store.get(&oid)) {
                 (Some(m), _) => (*m).clone(),
@@ -411,6 +417,11 @@ impl Watched {
     /// Read them from the store the next time in any case.
     pub fn forget(&mut self) {
         self.members = None;
+    }
+
+    /// Whether they were read, and nothing says yet that this has to be done again.
+    pub fn is_read(&self) -> bool {
+        self.members.is_some()
     }
 
     /// The revocations that were there when the members were read last, in order.

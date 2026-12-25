@@ -171,7 +171,7 @@ pub struct Repo {
     pub(crate) store: ObjectStore,
     roots: Vec<PublicKey>,
     decided: Decided,
-    members: Mutex<Watched>,
+    pub(crate) members: Mutex<Watched>,
     /// When each account last sent objects that are stored with another signature.
     copies: Mutex<HashMap<String, VecDeque<Instant>>>,
     unapplied: Mutex<Unapplied>,
@@ -187,7 +187,7 @@ pub struct Repo {
     /// Set when the server ends, so that no further pack is begun.
     pub(crate) ending: AtomicBool,
     /// Held while a request writes, or redactions are applied. No membership is stored without it.
-    writing: Mutex<()>,
+    pub(crate) writing: Mutex<()>,
     /// Whether memberships came in since the copies of objects were compared: another copy of an
     /// object may be the better one now.
     pub(crate) compare: AtomicBool,
@@ -502,7 +502,7 @@ impl Repo {
         self.changed.subscribe()
     }
 
-    fn wake(&self) {
+    pub(crate) fn wake(&self) {
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
     }
 

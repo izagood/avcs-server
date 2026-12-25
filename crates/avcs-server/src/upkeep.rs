@@ -52,6 +52,18 @@ impl Repos {
 }
 
 impl Repos {
+    /// See to it that every repository goes by the memberships that are there. This is apart from
+    /// [`look_after`](Self::look_after), so that it does not wait for packs.
+    pub fn look_at_members(&self) {
+        for (name, repo) in self.all_open() {
+            if let Err(e) = repo.look_at_members(&name) {
+                crate::log("error", format_args!("{name}: {e}"));
+            }
+        }
+    }
+}
+
+impl Repos {
     /// Begin no further pack, as the server ends. The one that is being made is finished.
     pub fn stop_packing(&self) {
         for (_, repo) in self.all_open() {
@@ -102,6 +114,40 @@ impl Repo {
     /// what a member did before stays; a copy that another key signed takes their place.
     pub fn unconfirmed(&self) -> Arc<Vec<String>> {
         lock(&self.upkeep).unconfirmed.clone()
+    }
+
+    /// Read the memberships again if there are others than those that were read last.
+    fn look_at_members(&self, name: &str) -> Result<(), Failure> {
+        if self.has_all_members()? {
+            return Ok(());
+        }
+        // Again, as one may just have been on its way.
+        let _alone = lock(&self.writing);
+        if self.has_all_members()? {
+            return Ok(());
+        }
+        lock(&self.members).forget();
+        // Whatever rests on them is looked at again, too.
+        self.wake();
+        self.members()?;
+        crate::log(
+            "info",
+            format_args!("{name}: the memberships were read again"),
+        );
+        Ok(())
+    }
+
+    /// Whether the memberships that were read last are those that are there. Nobody has to wait
+    /// while this looks. After an error whoever asks for them reads them in any case.
+    fn has_all_members(&self) -> Result<bool, Failure> {
+        if !lock(&self.members).is_read() {
+            return Ok(true);
+        }
+        let there = self.store.list_oids(Some("membership"));
+        let mut there = there.map_err(Failure::of_memberships)?;
+        there.sort();
+        there.dedup();
+        Ok(self.members()?.oids == there)
     }
 
     fn look_after(&self, name: &str, after: Option<usize>) {
@@ -315,8 +361,9 @@ impl Repo {
 /// Start looking after the repositories, now and then [`EVERY`] so often, until the server ends.
 pub async fn run(repos: Arc<Repos>, after: Option<usize>) {
     // Apart from each other, as comparing copies can take long.
-    let (compared, counted) = (repos.clone(), repos.clone());
+    let (compared, counted, members) = (repos.clone(), repos.clone(), repos.clone());
     tokio::join!(
+        repeat(move || members.look_at_members()),
         repeat(move || repos.look_after(after)),
         repeat(move || compared.compare_copies()),
         repeat(move || counted.count_usage()),
@@ -368,6 +415,22 @@ mod tests {
         });
         fs::remove_file(packs.join("pack-0.idx")).unwrap();
         repo.see_to_packs().unwrap_err();
+    }
+
+    #[test]
+    fn members_are_not_read_again_while_they_stay_the_same() {
+        let dir = TempDir::new().unwrap();
+        let store = ObjectStore::new(dir.path());
+        store.init().unwrap();
+        let m = r#"{"type":"membership","actorId":"human:a","role":"reader"}"#;
+        store.put(&avcs_core::Value::from_json(m).unwrap()).unwrap();
+        let repo = Repo::new(store, Vec::new(), Decided::default()).unwrap();
+        let (first, writes) = (repo.members().unwrap(), *repo.changes().borrow());
+        for _ in 0..3 {
+            repo.look_at_members("r").unwrap();
+        }
+        assert!(Arc::ptr_eq(&first, &repo.members().unwrap()));
+        assert_eq!(*repo.changes().borrow(), writes);
     }
 
     #[test]

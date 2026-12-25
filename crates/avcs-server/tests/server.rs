@@ -1367,6 +1367,39 @@ fn the_members_are_up_to_date_after_a_redaction() {
 }
 
 #[test]
+fn the_members_are_up_to_date_after_a_look() {
+    let data = TempDir::new().unwrap();
+    let (s, a, b) = with_a_longer_log(&data);
+    let write =
+        |who, key: &Keypair, title: &str| s.post(who, key, "/objects", &intent(title)).status;
+    let content = json!({ "type": "blob", "data": "eAo=", "encoding": "base64" });
+    let op = write_file("human:a", &a, "a.txt", &oid(&content), &[]);
+    for object in [&content, &op] {
+        assert_eq!(s.post("human:a", &a, "/objects", object).status, 200);
+    }
+    s.look_after();
+    let state = || {
+        let r = s.get("/reduced");
+        assert_eq!(r.status, 200, "{}", r.body);
+        (r.body["statuses"][oid(&op)].clone(), etag(&r))
+    };
+    let (before, tag) = state();
+    assert_eq!(before, "accepted");
+
+    let end = revocation("human:a", &a, "proposer", &s.root);
+    replace_copy(&data.path().join("acme/web"), &end);
+    s.look_after();
+    assert_eq!(write("human:a", &a, "looked after"), 401);
+    let unconfirmed = s.unconfirmed("human:b", &b);
+    let unconfirmed = unconfirmed["oids"].as_array().unwrap();
+    assert!(unconfirmed.contains(&json!(oid(&op))), "{unconfirmed:?}");
+    let (after, new) = state();
+    assert_ne!(after, before);
+    assert_ne!(new, tag);
+    assert_eq!(write("human:b", &b, "other"), 200);
+}
+
+#[test]
 fn a_cursor_counts_lines_that_are_left_out() {
     let data = TempDir::new().unwrap();
     let s = start(&data);
@@ -2782,7 +2815,9 @@ fn a_better_copy_of_every_signed_kind_is_told_again() {
 
 impl Server {
     fn look_after(&self) {
-        self.repos.as_ref().unwrap().look_after(Some(1));
+        let repos = self.repos.as_ref().unwrap();
+        repos.look_at_members();
+        repos.look_after(Some(1));
     }
 }
 

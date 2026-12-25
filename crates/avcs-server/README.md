@@ -233,6 +233,8 @@ a proxy that is not named sends no header at all.
   stored copy of an object is the better one now. Requests go on meanwhile, but if there are many such
   copies, a write that has to choose between copies can get a 503. If this finds that an object may have
   lost its signature, the repository is not served any more.
+- **Members**: once a minute the server compares the memberships that are stored with those it goes by, and
+  reads them again if they differ. The log says so. If they are the same, nothing is read again.
 - **Repositories of other programs** are not opened before you have them [taken over](#take-over-a-repository).
   `avcs-server.json` in `.avcs` tells which are. Do not write that file yourself, and do not let another
   program write to these directories: not everything it could change about members is noticed.

@@ -411,6 +411,7 @@ impl Repo {
             "v": 1, "view": view, "cursor": cursor, "materializer": MATERIALIZER_VERSION,
             "treeMaxEntries": REDUCED_TREE, "refs": refs,
             "rules": RULES, "roots": self.root_keys(), "unsettled": self.unsettled(),
+            "memberships": self.members()?.digest,
         });
         let etag = etag(&of.to_string());
         Ok(Tag { etag, cursor })
