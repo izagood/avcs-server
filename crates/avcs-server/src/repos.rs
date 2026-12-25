@@ -4,8 +4,9 @@
 //! and is not opened, until somebody has it taken over by [`adopt`].
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt::Display;
 use std::fs::{self, File, TryLockError};
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,7 +20,7 @@ use serde_json::{Value as Json, json};
 use crate::members::{
     Decided, Members, Question, is_endorsed, is_revocation, is_usable, signature,
 };
-use crate::repo::{Repo, lock};
+use crate::repo::{Repo, is_oid, lock};
 
 /// The file in `.avcs` that says that this server made a repository, or took it over. As it is in
 /// there, it cannot be left behind for an `.avcs` that somebody makes later.
@@ -395,6 +396,41 @@ fn fsck(store: &ObjectStore) -> Result<FsckReport, String> {
     Ok(report)
 }
 
+/// See to it that every membership is there that the object log names: a missing one may be a
+/// revocation. An object is logged once it is stored, and a membership is never deleted.
+fn look_for_memberships(store: &ObjectStore, name: &dyn Display) -> Result<(), String> {
+    let path = store.root().join("objlog");
+    let log = match File::open(&path) {
+        // It is written whole when it is first read.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        log => log.map_err(|e| at(&path, e))?,
+    };
+    let mut missing = BTreeSet::new();
+    for line in BufReader::new(log).split(b'\n') {
+        let line = String::from_utf8(line.map_err(|e| at(&path, e))?).ok();
+        // Two lines run into one where the first was cut short, and that can look like an oid.
+        let is_whole = |l: &String| {
+            l.rsplit_once('_')
+                .is_some_and(|(kind, _)| kind == "membership")
+        };
+        missing.extend(line.filter(|l| is_whole(l) && is_oid(l)));
+    }
+    let stored = store.list_oids(Some("membership"));
+    for oid in stored.map_err(|e| e.to_string())? {
+        missing.remove(&oid);
+    }
+    let Some(first) = missing.first() else {
+        return Ok(());
+    };
+    let why = "the object log names it, but it is not there. It may be a revocation";
+    let lines = missing.iter().map(|oid| format!("{oid}: {why}"));
+    crate::log_first("error", name, lines);
+    let n = missing.len();
+    Err(format!(
+        "{n} memberships are missing, first {first}. See \"Repair a damaged pack\" in the README"
+    ))
+}
+
 /// Repair and check the repository in `dir`, and open it if nothing in it is damaged and nothing is
 /// left to decide. Nobody else may write to it meanwhile. With `decisions`, take it over.
 fn check(
@@ -439,10 +475,12 @@ fn check(
     {
         return Err(format!("{oid} has a better copy that is not read").into());
     }
+    let name = dir.display();
+    // Now that everything is in its place, and before any ref changes or a blob is evicted.
+    look_for_memberships(&store, &name)?;
     // Once more, as there may be memberships that were not seen before. Nothing after this makes
     // others appear.
     let members = settle(&store, roots, decided, decisions)?;
-    let name = dir.display();
     let repaired = report.ops_missing_from_log.len() + report.objects_missing_from_log.len();
     if left.removed + repaired + compared.replaced > 0 {
         let (removed, replaced) = (left.removed, compared.replaced);
