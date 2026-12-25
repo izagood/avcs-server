@@ -1,0 +1,765 @@
+//! The server over HTTP, on a new data directory each time.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use avcs_core::identity::{Keypair, PublicKey, generate_keypair, sign_message};
+use avcs_core::{Value, compute_oid, sha256_hex};
+use avcs_server::config::ReadAccess;
+use avcs_server::repos::Repos;
+use avcs_store::ObjectStore;
+use serde_json::{Value as Json, json};
+use tempfile::TempDir;
+use tokio::sync::oneshot;
+
+const REPO: &str = "/acme/web";
+
+struct Server {
+    address: SocketAddr,
+    root: Keypair,
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(t) = self.thread.take() {
+            _ = t.join();
+        }
+    }
+}
+
+struct Reply {
+    status: u16,
+    head: String,
+    body: Json,
+}
+
+fn start_as(data: &Path, root: Keypair, read: ReadAccess) -> Server {
+    let roots = [PublicKey::from_pem(&root.public_key).unwrap()];
+    let repos = Repos::open(data, &roots).unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let (tell, told) = std::sync::mpsc::channel();
+    let thread = thread::spawn(move || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tell.send(listener.local_addr().unwrap()).unwrap();
+            let stop = async { _ = stopped.await };
+            avcs_server::http::serve(listener, repos, read, stop)
+                .await
+                .unwrap();
+        });
+    });
+    Server {
+        address: told.recv().unwrap(),
+        root,
+        stop: Some(stop),
+        thread: Some(thread),
+    }
+}
+
+fn start(data: &TempDir) -> Server {
+    start_as(data.path(), generate_keypair().unwrap(), ReadAccess::Public)
+}
+
+/// The header that the reference client sends.
+fn credential(
+    who: &str,
+    key: &Keypair,
+    method: &str,
+    scope: &str,
+    path: &str,
+    body: &str,
+) -> String {
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
+    let ts = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let message = format!("{method}\n{path}\n{ts}\n{nonce}\n{}", sha256_hex(body));
+    let sign = |m: &str| sign_message(&key.private_key, m).unwrap();
+    let (sig, bsig) = (sign(&message), sign(&format!("{message}\n{scope}")));
+    format!(
+        r#"AVCS-Sig keyId="{who}", ts="{ts}", nonce="{nonce}", scope="{scope}", sig="{sig}", bsig="{bsig}""#
+    )
+}
+
+impl Server {
+    fn send(&self, method: &str, path: &str, auth: Option<&str>, body: &str) -> Reply {
+        let mut s = TcpStream::connect(self.address).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let auth = auth
+            .map(|a| format!("authorization: {a}\r\n"))
+            .unwrap_or_default();
+        let length = body.len();
+        let head = format!(
+            "{method} {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n{auth}content-length: {length}\r\n\r\n"
+        );
+        s.write_all(head.as_bytes()).unwrap();
+        // The server may answer without reading a body that it refuses.
+        _ = s.write_all(body.as_bytes());
+        let mut raw = Vec::new();
+        _ = s.read_to_end(&mut raw);
+        let raw = String::from_utf8(raw).unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        Reply {
+            status: head.split(' ').nth(1).unwrap().parse().unwrap(),
+            head: head.to_lowercase(),
+            body: serde_json::from_str(body).unwrap(),
+        }
+    }
+
+    fn get(&self, path: &str) -> Reply {
+        self.send("GET", &format!("{REPO}{path}"), None, "")
+    }
+
+    fn post(&self, who: &str, key: &Keypair, path: &str, body: &Json) -> Reply {
+        let body = body.to_string();
+        let auth = credential(who, key, "POST", REPO, path, &body);
+        self.send("POST", &format!("{REPO}{path}"), Some(&auth), &body)
+    }
+
+    fn enlist(&self, who: &str, role: &str) -> Keypair {
+        let key = generate_keypair().unwrap();
+        let m = membership(who, &key, role, &self.root);
+        let r = self.post("root", &self.root, "/objects", &m);
+        assert_eq!(r.status, 200, "{}", r.body);
+        key
+    }
+}
+
+fn oid(o: &Json) -> String {
+    let kind = o["type"].as_str().unwrap();
+    compute_oid(kind, Value::from(o.clone()).as_obj().unwrap()).unwrap()
+}
+
+fn signed(mut o: Json, who: &str, key: &Keypair) -> Json {
+    let sig = sign_message(&key.private_key, &oid(&o)).unwrap();
+    o["sig"] = json!({ "keyId": who, "alg": "ed25519", "sig": sig });
+    o
+}
+
+fn membership(who: &str, key: &Keypair, role: &str, root: &Keypair) -> Json {
+    let m = json!({
+        "type": "membership", "actorId": who, "publicKey": key.public_key, "role": role,
+        "issuedBy": "root", "createdAt": "2026-01-01T00:00:00.000Z",
+    });
+    signed(m, "root", root)
+}
+
+fn revocation(who: &str, key: &Keypair, role: &str, root: &Keypair) -> Json {
+    let mut m = membership(who, key, role, root);
+    m["revokedAt"] = "2026-01-02T00:00:00.000Z".into();
+    signed(m, "root", root)
+}
+
+fn intent(title: &str) -> Json {
+    json!({ "type": "intent", "title": title, "owner": "human:a", "status": "open" })
+}
+
+fn operation(who: &str, n: u32) -> Json {
+    json!({ "type": "operation", "actor": { "id": who, "kind": "human" }, "lamport": n })
+}
+
+#[test]
+fn a_member_stores_and_everybody_reads() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let one = intent("one");
+    for _ in 0..2 {
+        let r = s.post("human:a", &a, "/objects", &one);
+        assert_eq!((r.status, &r.body), (200, &json!({ "oid": oid(&one) })));
+    }
+    let r = s.get(&format!("/objects/{}", oid(&one)));
+    assert_eq!((r.status, &r.body["title"]), (200, &json!("one")));
+    assert_eq!(r.body["oid"], oid(&one));
+
+    let batch = json!({ "version": 1, "objects": [intent("two"), 7, signed(operation("human:a", 1), "human:a", &a), { "type": "x y" }, intent("two")] });
+    let r = s.post("human:a", &a, "/objects/batch", &batch);
+    let status = |i: usize| r.body["results"][i]["status"].as_str().unwrap().to_owned();
+    assert_eq!(
+        (0..5).map(status).collect::<Vec<_>>(),
+        ["stored", "rejected", "stored", "rejected", "rejected"]
+    );
+    let have = s.get("/have").body;
+    assert_eq!(have.as_array().unwrap().len(), 4);
+
+    let ask = json!({ "oids": [oid(&one), "intent_00000000000000000000000000000000", "../x", 3] });
+    let r = s.send("POST", "/acme/web/objects/fetch", None, &ask.to_string());
+    assert_eq!(r.body["objects"].as_array().unwrap().len(), 1);
+    assert_eq!(r.body["truncated"], false);
+    let r = s.send("POST", "/acme/web/objects/fetch", None, r#"{"nope":1}"#);
+    assert_eq!(r.status, 400);
+
+    let v = s.get("/version").body;
+    assert_eq!(
+        (&v["gated"], &v["auth"]),
+        (&json!(true), &json!("required"))
+    );
+    assert!(v.get("unverifiedMemberships").is_none());
+    assert_eq!(
+        s.send("GET", "/healthz", None, "").body,
+        json!({ "ok": true })
+    );
+}
+
+#[test]
+fn a_claimed_oid_is_ignored() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let victim = oid(&intent("one"));
+    let mut forged = intent("other");
+    forged["oid"] = victim.clone().into();
+    let r = s.post("human:a", &a, "/objects", &forged);
+    assert_eq!(r.body["oid"], oid(&intent("other")));
+    let mut blob = json!({ "type": "blob", "data": "eA==", "encoding": "base64" });
+    let real = oid(&blob);
+    blob["oid"] = "blob_00000000000000000000000000000000".into();
+    assert_eq!(s.post("human:a", &a, "/objects", &blob).body["oid"], real);
+    assert_eq!(s.get(&format!("/objects/{victim}")).status, 404);
+}
+
+#[test]
+fn writes_need_a_member_who_may_write() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let reader = s.enlist("human:r", "reader");
+    let gone = s.enlist("human:g", "admin");
+    let r = s.post(
+        "root",
+        &s.root,
+        "/objects",
+        &revocation("human:g", &gone, "admin", &s.root),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    let before = s.get("/have").body;
+
+    let stranger = generate_keypair().unwrap();
+    let body = intent("x");
+    for path in ["/objects", "/objects/batch", "/landed"] {
+        let to = format!("{REPO}{path}");
+        assert_eq!(s.send("POST", &to, None, &body.to_string()).status, 401);
+        assert_eq!(s.post("human:a", &stranger, path, &body).status, 401);
+        assert_eq!(s.post("human:x", &stranger, path, &body).status, 401);
+        assert_eq!(s.post("human:g", &gone, path, &body).status, 401);
+        assert_eq!(s.post("human:r", &a, path, &body).status, 401);
+    }
+    assert_eq!(s.post("human:r", &reader, "/objects", &body).status, 403);
+    let r = s.post(
+        "human:r",
+        &reader,
+        "/objects/batch",
+        &json!({ "objects": [body] }),
+    );
+    assert_eq!(r.body["results"][0]["status"], "rejected");
+    let r = s.post(
+        "human:r",
+        &reader,
+        "/landed",
+        &json!({ "workspaces": ["w"] }),
+    );
+    assert_eq!(r.status, 403);
+    assert_eq!(s.get("/have").body, before);
+}
+
+#[test]
+fn a_credential_works_once_for_one_request_in_one_repository() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let body = intent("x").to_string();
+    let send = |to: &str, auth: &str, body: &str| s.send("POST", to, Some(auth), body).status;
+    let auth = credential("human:a", &a, "POST", REPO, "/objects", &body);
+    assert_eq!(send("/acme/web/objects", &auth, "{}"), 401);
+    assert_eq!(send("/acme/web/objects/batch", &auth, &body), 401);
+    assert_eq!(send("/acme/other/objects", &auth, &body), 401);
+    assert_eq!(
+        send(
+            "/acme/other/objects",
+            &auth.replace("/acme/web", "/acme/other"),
+            &body
+        ),
+        401
+    );
+    // A root key is good for every repository, its credential is not.
+    let of_root = credential("root", &s.root, "POST", REPO, "/objects", &body);
+    assert_eq!(send("/acme/other/objects", &of_root, &body), 401);
+    assert_eq!(send("/acme/web/objects", &auth, &body), 200);
+    assert_eq!(send("/acme/web/objects", &auth, &body), 401);
+}
+
+#[test]
+fn only_a_root_makes_a_repository_and_reading_makes_none() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    for (path, empty) in [
+        ("/have", json!([])),
+        ("/sync", json!({ "oids": [], "cursor": 0 })),
+        ("/refs", json!({ "refs": {} })),
+        ("/landed", json!({ "landed": [] })),
+        (
+            "/events?timeoutMs=10",
+            json!({ "cursor": 0, "oids": [], "refs": {} }),
+        ),
+    ] {
+        let r = s.get(path);
+        assert_eq!((r.status, r.body), (200, empty), "{path}");
+    }
+    let key = generate_keypair().unwrap();
+    assert_eq!(
+        s.post("human:a", &key, "/objects", &intent("x")).status,
+        401
+    );
+    assert!(!data.path().join("acme").exists());
+    s.enlist("human:a", "proposer");
+    assert!(data.path().join("acme/web/.avcs").is_dir());
+}
+
+#[test]
+fn nothing_is_written_outside_the_repository() {
+    let data = TempDir::new().unwrap();
+    let inner = data.path().join("data");
+    let s = start_as(&inner, generate_keypair().unwrap(), ReadAccess::Public);
+    let a = s.enlist("human:a", "proposer");
+    let files = || {
+        let mut found = Vec::new();
+        let mut dirs = vec![data.path().to_owned()];
+        while let Some(d) = dirs.pop() {
+            for e in fs::read_dir(d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    dirs.push(p)
+                } else {
+                    found.push(p)
+                }
+            }
+        }
+        found.sort();
+        found
+    };
+    let before = files();
+    for kind in [
+        "", "a b", "A", "a.b", "../a", "a/b", "a\\b", "a:b", "a\nb", "a\0",
+    ] {
+        let r = s.post("human:a", &a, "/objects", &json!({ "type": kind }));
+        assert_eq!(r.status, 400, "{kind:?}");
+        let r = s.post(
+            "human:a",
+            &a,
+            "/objects/batch",
+            &json!({ "objects": [{ "type": kind }] }),
+        );
+        assert_eq!(r.body["results"][0]["status"], "rejected", "{kind:?}");
+    }
+    assert_eq!(files(), before);
+    for path in [
+        "/../web/have",
+        "/acme/..%2fweb/have",
+        "/acme/.avcs/have",
+        "/acme/%2e%2e/have",
+    ] {
+        assert!(
+            matches!(s.send("GET", path, None, "").status, 400 | 404),
+            "{path}"
+        );
+    }
+    for oid in ["..%2f..%2fHEAD", "HEAD", "intent_x", "%2e%2e"] {
+        assert_eq!(s.get(&format!("/objects/{oid}")).status, 404, "{oid}");
+    }
+}
+
+#[test]
+fn signed_objects_need_the_signature_and_the_role_of_who_they_name() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let b = s.enlist("human:b", "reviewer");
+    let c = s.enlist("human:c", "admin");
+    let put = |o: &Json| s.post("human:a", &a, "/objects", o).status;
+
+    let op = operation("human:a", 1);
+    assert_eq!(put(&op), 403);
+    assert_eq!(put(&signed(op.clone(), "human:a", &b)), 403);
+    assert_eq!(put(&signed(op, "human:a", &a)), 200);
+    // One member may pass on what another one signed.
+    assert_eq!(put(&signed(operation("human:b", 2), "human:b", &b)), 200);
+
+    let decision = |who| json!({ "type": "decision", "decidedBy": { "id": who }, "verdict": "x" });
+    assert_eq!(put(&signed(decision("human:a"), "human:a", &a)), 403);
+    assert_eq!(put(&signed(decision("human:b"), "human:b", &b)), 200);
+    let by = |kind, who| json!({ "type": kind, "by": who });
+    assert_eq!(put(&signed(by("approval", "human:a"), "human:a", &a)), 403);
+    assert_eq!(put(&signed(by("approval", "human:b"), "human:b", &b)), 200);
+    assert_eq!(put(&signed(by("override", "human:b"), "human:b", &b)), 403);
+    assert_eq!(put(&signed(by("override", "human:c"), "human:c", &c)), 200);
+    let evidence = json!({ "type": "evidence", "producedBy": { "id": "human:b" } });
+    assert_eq!(put(&evidence), 403);
+
+    let release = |names: Vec<String>| json!({ "type": "release", "signedBy": names });
+    let some = |n: usize| {
+        (0..n)
+            .map(|i| format!("human:{i}"))
+            .chain(["human:b".into()])
+            .collect()
+    };
+    assert_eq!(put(&signed(release(some(63)), "human:b", &b)), 200);
+    assert_eq!(put(&signed(release(some(64)), "human:b", &b)), 413);
+    for kind in ["integration", "redaction", "protection", "policy"] {
+        assert_eq!(
+            put(&signed(by(kind, "human:a"), "human:a", &a)),
+            403,
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn memberships_come_from_a_root_by_way_of_an_admin() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let c = s.enlist("human:c", "admin");
+    let key = generate_keypair().unwrap();
+    let good = membership("human:n", &key, "proposer", &s.root);
+    assert_eq!(s.post("human:a", &a, "/objects", &good).status, 403);
+    let own = membership("human:a", &a, "admin", &a);
+    assert_eq!(s.post("human:c", &c, "/objects", &own).status, 403);
+    let mut unsigned = good.clone();
+    unsigned.as_object_mut().unwrap().remove("sig");
+    assert_eq!(s.post("human:c", &c, "/objects", &unsigned).status, 403);
+
+    // A new member counts for the rest of the same request, whatever the order.
+    let op = signed(operation("human:n", 1), "human:n", &key);
+    let r = s.post(
+        "human:c",
+        &c,
+        "/objects/batch",
+        &json!({ "objects": [op, good] }),
+    );
+    assert_eq!(r.body["results"][0]["status"], "stored", "{}", r.body);
+    assert_eq!(s.get("/refs").body["refs"]["member:human:n"], oid(&good));
+
+    // So does a revocation. What the member did before stays.
+    let ended = revocation("human:n", &key, "proposer", &s.root);
+    let op = signed(operation("human:n", 2), "human:n", &key);
+    let r = s.post(
+        "human:c",
+        &c,
+        "/objects/batch",
+        &json!({ "objects": [op, ended] }),
+    );
+    assert_eq!(r.body["results"][0]["status"], "rejected");
+    assert_eq!(s.get("/refs").body["refs"]["member:human:n"], oid(&ended));
+    // Storing the membership again does not bring the member back.
+    assert_eq!(s.post("human:c", &c, "/objects", &good).status, 200);
+    assert_eq!(s.get("/refs").body["refs"]["member:human:n"], oid(&ended));
+    assert_eq!(
+        s.post("human:n", &key, "/objects", &intent("x")).status,
+        401
+    );
+}
+
+#[test]
+fn a_revocation_stored_by_another_process_counts_at_once() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    assert_eq!(s.post("human:a", &a, "/objects", &intent("x")).status, 200);
+    let root = PublicKey::from_pem(&s.root.public_key).unwrap();
+    let store = ObjectStore::new(data.path().join("acme/web")).with_roots([root]);
+    store
+        .put(&revocation("human:a", &a, "proposer", &s.root).into())
+        .unwrap();
+    assert_eq!(s.post("human:a", &a, "/objects", &intent("y")).status, 401);
+}
+
+#[test]
+fn a_cursor_counts_lines_that_are_left_out() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    s.post("human:a", &a, "/objects", &intent("one"));
+    let first = s.get("/sync").body;
+    let cursor = first["cursor"].as_u64().unwrap();
+    assert_eq!(first["oids"].as_array().unwrap().len(), 2);
+
+    let missing = "intent_00000000000000000000000000000000";
+    let log = data.path().join("acme/web/.avcs/objlog");
+    let mut file = fs::OpenOptions::new().append(true).open(log).unwrap();
+    let one = oid(&intent("one"));
+    write!(file, "{missing}\n{one}\n{one}\nnot an oid\n{one}").unwrap();
+    let r = s.get(&format!("/sync?since={cursor}")).body;
+    assert_eq!(r, json!({ "oids": [one], "cursor": cursor + 4 }));
+    writeln!(file).unwrap();
+    let r = s.get(&format!("/sync?since={}", cursor + 4)).body;
+    assert_eq!(r, json!({ "oids": [one], "cursor": cursor + 5 }));
+    let r = s.get(&format!("/sync?since={}", cursor + 5)).body;
+    assert_eq!(r, json!({ "oids": [], "cursor": cursor + 5 }));
+    let all = s.get("/sync?since=999999").body;
+    assert_eq!(all["oids"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_better_copy_is_told_again() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let op = operation("human:a", 1);
+    // As if it had been stored before signatures were asked for.
+    ObjectStore::new(data.path().join("acme/web"))
+        .put(&op.clone().into())
+        .unwrap();
+    let cursor = s.get("/sync").body["cursor"].as_u64().unwrap();
+    assert_eq!(
+        s.post(
+            "human:a",
+            &a,
+            "/objects",
+            &signed(op.clone(), "human:a", &a)
+        )
+        .status,
+        200
+    );
+    let r = s.get(&format!("/sync?since={cursor}")).body;
+    assert_eq!(r["oids"], json!([oid(&op)]));
+    assert!(s.get(&format!("/objects/{}", oid(&op))).body["sig"].is_object());
+}
+
+#[test]
+fn other_copies_are_limited() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let store = ObjectStore::new(data.path().join("acme/web"));
+    let ops: Vec<_> = (0..129).map(|n| operation("human:a", n)).collect();
+    let plain: Vec<Value> = ops.iter().cloned().map(Into::into).collect();
+    store.put_many(&plain).unwrap();
+    let ops: Vec<_> = ops.into_iter().map(|o| signed(o, "human:a", &a)).collect();
+    let r = s.post("human:a", &a, "/objects/batch", &json!({ "objects": ops }));
+    assert_eq!((r.status, &r.body["limit"]), (413, &json!("otherCopies")));
+    for op in &ops[..60] {
+        assert_eq!(s.post("human:a", &a, "/objects", op).status, 200);
+    }
+    let r = s.post("human:a", &a, "/objects", &ops[60]);
+    assert_eq!(r.status, 429);
+    assert!(r.head.contains("retry-after: 60"));
+    // The same copy again is no other copy.
+    assert_eq!(s.post("human:a", &a, "/objects", &ops[0]).status, 200);
+}
+
+#[test]
+fn a_request_over_a_limit_names_it() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let limit = |r: Reply| (r.status, r.body["limit"].as_str().unwrap().to_owned());
+    let long = json!({ "type": "blob", "data": "x".repeat(8 << 20) });
+    assert_eq!(
+        limit(s.post("human:a", &a, "/objects", &long)),
+        (413, "bodyBytes".into())
+    );
+    let many = json!({ "objects": vec![0; 4097] });
+    assert_eq!(
+        limit(s.post("human:a", &a, "/objects/batch", &many)),
+        (413, "batchObjects".into())
+    );
+    let ask = json!({ "oids": vec!["a"; 4097] }).to_string();
+    let r = s.send("POST", "/acme/web/objects/fetch", None, &ask);
+    assert_eq!(limit(r), (413, "fetchOids".into()));
+    let names = json!({ "workspaces": vec!["a"; 4097] });
+    assert_eq!(
+        limit(s.post("human:a", &a, "/landed", &names)),
+        (413, "landedNames".into())
+    );
+}
+
+#[test]
+fn landed_names_are_all_kept() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    thread::scope(|scope| {
+        for i in 0..8 {
+            let (s, a) = (&s, &a);
+            scope.spawn(move || {
+                let r = s.post(
+                    "human:a",
+                    a,
+                    "/landed",
+                    &json!({ "workspaces": [format!("w{i}")] }),
+                );
+                assert_eq!(r.status, 200);
+            });
+        }
+    });
+    let landed = s.get("/landed").body;
+    assert_eq!(landed["landed"].as_array().unwrap().len(), 8);
+    assert_eq!(
+        s.post("human:a", &a, "/landed", &json!({ "workspaces": [1] }))
+            .status,
+        400
+    );
+}
+
+#[test]
+fn a_waiting_client_hears_of_a_write_and_of_the_end() {
+    let data = TempDir::new().unwrap();
+    let mut s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let cursor = s.get("/sync").body["cursor"].as_u64().unwrap();
+    let begin = Instant::now();
+    let path = format!("/events?since={cursor}&timeoutMs=20000");
+    let r = thread::scope(|scope| {
+        let waiting = scope.spawn(|| s.get(&path));
+        thread::sleep(Duration::from_millis(200));
+        s.post("human:a", &a, "/objects", &intent("x"));
+        waiting.join().unwrap()
+    });
+    assert_eq!(r.body["oids"], json!([oid(&intent("x"))]));
+    assert!(r.body["refs"]["member:human:a"].is_string());
+    let quiet = format!("/events?since={}&timeoutMs=20", cursor + 1);
+    assert_eq!(s.get(&quiet).body["oids"], json!([]));
+
+    let stop = s.stop.take();
+    let path = format!("/events?since={}&timeoutMs=20000", cursor + 1);
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| s.get(&path));
+        thread::sleep(Duration::from_millis(200));
+        drop(stop);
+        assert_eq!(waiting.join().unwrap().status, 200);
+    });
+    assert!(begin.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn reads_can_be_for_members_only() {
+    let data = TempDir::new().unwrap();
+    let s = start_as(
+        data.path(),
+        generate_keypair().unwrap(),
+        ReadAccess::Members,
+    );
+    let r = s.enlist("human:r", "reader");
+    let paths = [
+        "/have",
+        "/sync",
+        "/refs",
+        "/landed",
+        "/events?timeoutMs=10",
+        "/objects/x",
+    ];
+    for path in paths {
+        assert_eq!(s.get(path).status, 401, "{path}");
+        let below = path.split('?').next().unwrap();
+        let auth = credential("human:r", &r, "GET", REPO, below, "");
+        let status = s
+            .send("GET", &format!("{REPO}{path}"), Some(&auth), "")
+            .status;
+        assert_eq!(
+            status,
+            if path == "/objects/x" { 404 } else { 200 },
+            "{path}"
+        );
+    }
+    assert_eq!(
+        s.send("POST", "/acme/web/objects/fetch", None, "{}").status,
+        401
+    );
+    assert_eq!(s.get("/version").status, 200);
+}
+
+#[test]
+fn a_restart_keeps_everything_and_finishes_what_was_cut_off() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    s.post("human:a", &a, "/objects", &intent("x"));
+    let root = s.root.clone();
+    drop(s);
+    let avcs = data.path().join("acme/web/.avcs");
+    // A server that was killed: a temporary file, an object in no log, and a missing ref.
+    let left = avcs.join("objects/00/x.json.tmp-1-1");
+    fs::create_dir_all(left.parent().unwrap()).unwrap();
+    fs::write(&left, "x").unwrap();
+    let log = fs::read_to_string(avcs.join("objlog")).unwrap();
+    let lines: Vec<_> = log.lines().collect();
+    fs::write(avcs.join("objlog"), format!("{}\n", lines[0])).unwrap();
+    for r in fs::read_dir(avcs.join("refs")).unwrap() {
+        fs::remove_file(r.unwrap().path()).unwrap();
+    }
+    let s = start_as(data.path(), root, ReadAccess::Public);
+    assert!(!left.exists());
+    assert_eq!(s.get("/sync").body["oids"].as_array().unwrap().len(), 2);
+    assert!(s.get("/refs").body["refs"]["member:human:a"].is_string());
+    assert_eq!(s.post("human:a", &a, "/objects", &intent("y")).status, 200);
+}
+
+#[test]
+fn a_repository_that_is_damaged_or_not_ours_is_not_served() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    s.post("human:a", &a, "/objects", &intent("x"));
+    let root = s.root.clone();
+    drop(s);
+    let other = ObjectStore::new(data.path().join("acme/old"));
+    other.init().unwrap();
+    other.put(&intent("x").into()).unwrap();
+    fs::write(data.path().join("acme/web/.avcs/objects/stray.json"), "{}").unwrap();
+    let s = start_as(data.path(), root, ReadAccess::Public);
+    for repo in ["/acme/web", "/acme/old"] {
+        assert_eq!(s.send("GET", &format!("{repo}/have"), None, "").status, 503);
+        let body = intent("y").to_string();
+        let auth = credential("root", &s.root, "POST", repo, "/objects", &body);
+        let r = s.send("POST", &format!("{repo}/objects"), Some(&auth), &body);
+        assert_eq!(r.status, 503);
+    }
+    // Others are.
+    let m = membership("human:a", &a, "proposer", &s.root).to_string();
+    let auth = credential("root", &s.root, "POST", "/acme/new", "/objects", &m);
+    assert_eq!(
+        s.send("POST", "/acme/new/objects", Some(&auth), &m).status,
+        200
+    );
+}
+
+#[test]
+fn a_change_of_root_keys_is_told() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    drop(s);
+    let s = start(&data);
+    assert_eq!(s.get("/version").body["unverifiedMemberships"], 1);
+    assert_eq!(s.post("human:a", &a, "/objects", &intent("x")).status, 401);
+    let again = membership("human:a", &a, "proposer", &s.root);
+    assert_eq!(s.post("root", &s.root, "/objects", &again).status, 200);
+    assert!(
+        s.get("/version")
+            .body
+            .get("unverifiedMemberships")
+            .is_none()
+    );
+    assert_eq!(s.post("human:a", &a, "/objects", &intent("x")).status, 200);
+}
+
+#[test]
+fn one_server_has_the_data_directory() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let root = PublicKey::from_pem(&s.root.public_key).unwrap();
+    assert!(
+        Repos::open(data.path(), &[root])
+            .unwrap_err()
+            .contains("another server")
+    );
+}

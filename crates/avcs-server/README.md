@@ -1,0 +1,71 @@
+# avcs-server (Rust)
+
+A self-hostable, multi-repo server for the [avcs](https://github.com/izagood/avcs) protocol. It
+speaks the same HTTP protocol as the Node server in this repository and is meant to replace it.
+
+**In progress.** What works: `/version`, `/have`, `/sync`, `/refs`, `/events`, `/landed`,
+`/objects`, `/objects/batch`, `/objects/fetch`. Not served yet, and answered with 404, which tells a
+client to do without: `/finalize`, `/integrate`, `/integrations`, `/reduced`. Redactions are refused.
+
+## Run
+
+```sh
+AVCS_SERVER_ROOT_KEYS=./root.pem cargo run --release
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AVCS_SERVER_ROOT_KEYS` | required | File with the public key of the root (PEM), or several |
+| `AVCS_SERVER_DATA` | `./data` | Data root: one store per `<org>/<repo>` |
+| `HOST` | `127.0.0.1` | IP address to listen on |
+| `PORT` | `8420` | Port |
+| `AVCS_SERVER_READ` | `public` | `members`: reads need the credential of a member, too |
+
+## Who may do what
+
+Every write needs an `AVCS-Sig` credential (avcs docs/26 §7) that names this repository. There is no
+open mode.
+
+- **Root**: whoever holds a root key. The first write to a new repository has to come from a root;
+  usually it is a membership. Keep the private key off the server.
+- **Members**: actors with a membership that a root signed. Admins and roots may send memberships,
+  but only the signature of a root makes one count.
+- **Readers** may not write.
+- A signed revocation ends its key for good. To bring somebody back, give them a new key.
+
+An operation, evidence, decision, approval, promotion, override or release is stored only with the
+signature of a member it names, whose role allows it. Another member may pass it on.
+
+**Changing the root key**: memberships and revocations signed with the old one have no effect any
+more. Sign them again with the new one, *revocations first*, or list both keys in the file.
+`/version` tells how many are left (`unverifiedMemberships`), and the log names them at the start.
+
+## Limits
+
+Over a limit the answer is 413 with its name in `limit`; the values are in
+[`limits.rs`](./src/limits.rs). `503` and `429` carry `Retry-After`. There is no limit on idle
+connections or on slow request headers, and no TLS: put a reverse proxy in front.
+
+## Operation
+
+- **Disk**: the data directory needs hard links and an atomic swap of two files. The server checks
+  this and does not start without them. A local disk or a Docker volume works. Do not use a bind
+  mount of Docker Desktop or a network file system.
+- **One server** at a time per data directory. A second one does not start.
+- **Start**: before it listens, the server cleans up after a killed one and checks every repository.
+  After a crash this can take over 70 seconds, and longer with much data. Set the start timeout of
+  your supervisor accordingly.
+- **Damage**: a repository with damaged or foreign files answers 503 and the log says what was found.
+  The others are served. Make a copy of it before you repair anything.
+- **Repositories of other programs**: only repositories that this server made are opened, which
+  `.avcs-server.json` next to `.avcs` tells. Do not write that file yourself, and do not let the
+  Node server write to these directories.
+
+## Develop
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+CI also runs the avcs conformance suite; [`tests/conformance.ts`](./tests/conformance.ts) prepares it.

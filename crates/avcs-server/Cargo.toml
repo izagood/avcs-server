@@ -1,0 +1,28 @@
+[package]
+name = "avcs-server"
+description = "Self-hostable multi-repo server for the avcs protocol"
+version = "0.8.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+repository = "https://github.com/izagood/avcs-server"
+publish = false
+
+[dependencies]
+# Pinned to a commit: the crates are not on crates.io.
+avcs-core = { git = "https://github.com/izagood/avcs", rev = "f39d7d8ec3232c8522dbed149e8dae695d7a1224" }
+avcs-store = { git = "https://github.com/izagood/avcs", rev = "f39d7d8ec3232c8522dbed149e8dae695d7a1224" }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
+serde_json = "1"
+thiserror = "2"
+time = { version = "0.3", features = ["parsing"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
