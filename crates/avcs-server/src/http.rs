@@ -416,6 +416,8 @@ impl Server {
             "batch": true,
             "batchMaxBytes": BODY_BYTES,
             "reduced": false,
+            // No more than that: which ones is for the operator, who has the log.
+            "unservedRepositories": self.repos.has_closed(),
         });
         // A credential that does not count is no error: a client asks this before all else.
         let credential = credential(auth.as_deref(), name).ok();
@@ -458,7 +460,7 @@ impl Server {
     ) -> Result<Sender, Answer> {
         let members = match repo {
             Some(repo) => repo.members()?,
-            None => Members::default(),
+            None => Arc::new(Members::default()),
         };
         let roots = self.repos.roots();
         authenticate(&members, roots, credential, request, &self.nonces, now())

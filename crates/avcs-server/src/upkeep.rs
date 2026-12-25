@@ -45,6 +45,27 @@ impl Repos {
     }
 }
 
+impl Repos {
+    /// Have the best copy of each object read, in the repositories that got memberships.
+    pub fn compare_copies(&self) {
+        for (name, repo) in self.all_open() {
+            match repo.compare_copies() {
+                Ok(false) => {}
+                Ok(true) => {
+                    let why =
+                        "a copy of an object is damaged, and none that is left has a signature";
+                    crate::log(
+                        "error",
+                        format_args!("{name} is not served any more: {why}"),
+                    );
+                    self.close(&name);
+                }
+                Err(e) => crate::log("error", format_args!("{name}: {e}")),
+            }
+        }
+    }
+}
+
 impl Repo {
     /// Whether the last pack failed.
     pub fn pack_failed(&self) -> bool {
@@ -197,7 +218,7 @@ impl Repo {
             );
         }
         let mut upkeep = lock(&self.upkeep);
-        upkeep.revoked = members.revoked;
+        upkeep.revoked.clone_from(&members.revoked);
         upkeep.unconfirmed = Arc::new(found);
         Ok(())
     }
@@ -210,9 +231,10 @@ impl Repo {
             return Ok(true);
         }
         match self.store.get(oid) {
-            Ok(object) => Ok(confirmed(members, kind, &object)),
+            // Without a signature it never rested on a key.
+            Ok(object) => Ok(object.get("sig").is_none() || confirmed(members, kind, &object)),
             Err(StoreError::NotFound(_)) => Ok(true),
-            Err(StoreError::Corrupt { .. }) => Ok(false),
+            Err(StoreError::Corrupt { .. }) => Ok(self.store.unread(oid)?.is_some()),
             Err(e) => Err(e),
         }
     }
@@ -220,13 +242,22 @@ impl Repo {
 
 /// Start looking after the repositories, now and then [`EVERY`] so often, until the server ends.
 pub async fn run(repos: Arc<Repos>, after: Option<usize>) {
+    // Apart from each other, as comparing copies can take long.
+    let compared = repos.clone();
+    tokio::join!(
+        repeat(move || repos.look_after(after)),
+        repeat(move || compared.compare_copies()),
+    );
+}
+
+async fn repeat(work: impl Fn() + Clone + Send + 'static) {
     let mut every = tokio::time::interval(EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         every.tick().await;
-        let repos = repos.clone();
+        let work = work.clone();
         // Waited for at the end, so that a pack is not cut off.
-        if let Err(e) = tokio::task::spawn_blocking(move || repos.look_after(after)).await {
+        if let Err(e) = tokio::task::spawn_blocking(work).await {
             crate::log("error", format_args!("upkeep failed: {e}"));
         }
     }

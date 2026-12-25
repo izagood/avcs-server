@@ -1,10 +1,13 @@
-//! `avcs-server`: settings come from the environment, see the README.
+//! `avcs-server`: settings come from the environment, see the README. `avcs-server adopt` takes over
+//! repositories that another program made.
 
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Instant;
 
 use avcs_server::config::Config;
-use avcs_server::{http, repos::Repos, upkeep};
+use avcs_server::repos::{self, Decisions, Repos};
+use avcs_server::{http, upkeep};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -12,7 +15,60 @@ fn main() -> ExitCode {
     // Before there are threads, as this starts the program once more.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     limit_arenas();
-    serve()
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    match &args[..] {
+        [] => serve(),
+        // They are about one repository, so others are not to go by them.
+        ["adopt", "--decisions", file, name] => match read_decisions(file) {
+            Ok(decisions) => adopt(&[name], &decisions),
+            Err(e) => {
+                eprintln!("avcs-server: {file}: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        ["adopt", names @ ..] if !names.is_empty() && !names.iter().any(|n| n.starts_with('-')) => {
+            adopt(names, &Decisions::default())
+        }
+        _ => {
+            eprintln!(
+                "usage: avcs-server\n       avcs-server adopt <org>/<repo>...\n       \
+                 avcs-server adopt --decisions <file> <org>/<repo>"
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn read_decisions(file: &str) -> Result<Decisions, String> {
+    Decisions::parse(&std::fs::read_to_string(file).map_err(|e| e.to_string())?)
+}
+
+/// Take over repositories, one after the other. One that fails does not keep the others from it.
+fn adopt(names: &[&str], decisions: &Decisions) -> ExitCode {
+    let config = match Config::read(|name| std::env::var(name).ok()) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("avcs-server: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut code = ExitCode::SUCCESS;
+    for name in names {
+        println!("{name}: checking");
+        let start = Instant::now();
+        match repos::adopt(&config.data, &config.roots, name, decisions) {
+            Ok(()) => {
+                let seconds = start.elapsed().as_secs();
+                println!("{name}: will be served from the next start on ({seconds} s)");
+            }
+            Err(e) => {
+                eprintln!("{name}: not taken over: {e}");
+                code = ExitCode::FAILURE;
+            }
+        }
+    }
+    code
 }
 
 /// Have glibc keep freed memory in two arenas instead of eight for each core: large answers are

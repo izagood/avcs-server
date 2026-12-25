@@ -1,23 +1,31 @@
 //! The repositories under the data directory: `<data>/<org>/<repo>/.avcs`.
 //!
-//! Next to each `.avcs` that this server made lies [`MARK`]. One without it was made by another
-//! program and is not opened.
+//! In each `.avcs` that this server made lies [`MARK`]. One without it was made by another program
+//! and is not opened, until somebody has it taken over by [`adopt`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use avcs_core::Value;
 use avcs_core::identity::PublicKey;
-use avcs_store::ObjectStore;
+use avcs_store::membership::Admins;
+use avcs_store::{FsckReport, ObjectStore, StoreError};
+use serde_json::{Value as Json, json};
 
+use crate::members::{
+    Decided, Members, Question, is_endorsed, is_revocation, is_usable, signature,
+};
 use crate::repo::{Repo, lock};
 
-/// The file that says that this server made a repository.
-pub const MARK: &str = ".avcs-server.json";
-const MARK_TEXT: &str = "{\"format\":1}\n";
+/// The file in `.avcs` that says that this server made a repository, or took it over. As it is in
+/// there, it cannot be left behind for an `.avcs` that somebody makes later.
+pub const MARK: &str = "avcs-server.json";
+/// Where a new `.avcs` is made, before it is moved to its place with the mark in it.
+const NEW: &str = ".avcs-server.new";
 
 /// Whether `name` can be an org or a repository: one path segment, and not a hidden file.
 pub fn is_name(name: &str) -> bool {
@@ -52,15 +60,8 @@ impl Repos {
     /// than a minute after a crash, as locks of the dead have to expire. No request may be taken
     /// before it returns.
     pub fn open(data: &Path, roots: &[PublicKey]) -> Result<Self, String> {
-        let at = |path: &Path, e: io::Error| format!("{}: {e}", path.display());
         fs::create_dir_all(data).map_err(|e| at(data, e))?;
-        let path = data.join(".avcs-server.lock");
-        let lock = File::create(&path).map_err(|e| at(&path, e))?;
-        lock.try_lock().map_err(|e| match e {
-            TryLockError::WouldBlock => format!("{}: another server uses it", data.display()),
-            TryLockError::Error(e) => at(&path, e),
-        })?;
-        check_file_system(data)?;
+        let lock = take(data)?;
         let mut known = BTreeMap::new();
         for org in names(data).map_err(|e| at(data, e))? {
             let org_dir = data.join(&org);
@@ -103,6 +104,17 @@ impl Repos {
         open.collect()
     }
 
+    /// Whether any repository is not served.
+    pub fn has_closed(&self) -> bool {
+        let known = lock(&self.known);
+        known.values().any(|found| matches!(found, Found::Closed))
+    }
+
+    /// Do not serve a repository any more, until the next start.
+    pub(crate) fn close(&self, name: &str) {
+        lock(&self.known).insert(name.to_owned(), Found::Closed);
+    }
+
     /// Look up `<org>/<repo>`.
     pub fn find(&self, name: &str) -> Found {
         lock(&self.known)
@@ -141,57 +153,338 @@ fn names(dir: &Path) -> io::Result<Vec<String>> {
     Ok(out)
 }
 
-/// Leave the mark before there is a store, so that a store without it is never ours.
+fn at(path: &Path, e: io::Error) -> String {
+    format!("{}: {e}", path.display())
+}
+
+/// Take the data directory, for as long as the file is held.
+fn take(data: &Path) -> Result<File, String> {
+    let path = data.join(".avcs-server.lock");
+    let lock = File::create(&path).map_err(|e| at(&path, e))?;
+    lock.try_lock().map_err(|e| match e {
+        TryLockError::WouldBlock => format!("{}: another server uses it", data.display()),
+        TryLockError::Error(e) => at(&path, e),
+    })?;
+    check_file_system(data)?;
+    Ok(lock)
+}
+
+/// Make an `.avcs` that has the mark from the beginning.
 fn create(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    let mut mark = File::create(dir.join(MARK))?;
-    mark.write_all(MARK_TEXT.as_bytes())?;
-    mark.sync_all()?;
-    File::open(dir)?.sync_all()?;
-    fs::create_dir(dir.join(".avcs"))
+    let new = dir.join(NEW);
+    match fs::remove_dir_all(&new) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    fs::create_dir(&new)?;
+    mark(&new, &Decided::default())?;
+    fs::rename(&new, dir.join(".avcs"))?;
+    File::open(dir)?.sync_all()
+}
+
+/// Leave the mark in `avcs`, with what was decided about the memberships in there.
+fn mark(avcs: &Path, decided: &Decided) -> io::Result<()> {
+    let mut mark = json!({ "format": 1 });
+    for (name, oids) in [("counted", &decided.counted), ("ignored", &decided.ignored)] {
+        if !oids.is_empty() {
+            mark[name] = json!(oids);
+        }
+    }
+    let new = avcs.join(format!("{MARK}.new"));
+    let mut file = File::create(&new)?;
+    file.write_all(format!("{mark}\n").as_bytes())?;
+    file.sync_all()?;
+    fs::rename(new, avcs.join(MARK))?;
+    File::open(avcs)?.sync_all()
+}
+
+/// What the mark in `avcs` says, or `None` if there is none that this version understands.
+fn read_mark(avcs: &Path) -> Option<Decided> {
+    let mark: Json = serde_json::from_slice(&fs::read(avcs.join(MARK)).ok()?).ok()?;
+    let mut mark = mark.as_object()?.clone();
+    let mut oids = |name| match mark.remove(name) {
+        None => Some(BTreeSet::new()),
+        Some(oids) => serde_json::from_value(oids).ok(),
+    };
+    let (counted, ignored) = (oids("counted")?, oids("ignored")?);
+    let is_known = mark.remove("format") == Some(json!(1)) && mark.is_empty();
+    is_known.then_some(Decided { counted, ignored })
+}
+
+/// Whether there is a directory, and not a link to one.
+fn is_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+/// What a person says about the memberships of a repository that is taken over.
+#[derive(Debug, Clone, Default)]
+pub struct Decisions {
+    decided: Decided,
+    /// Memberships and revocations that a root signed, to be stored first.
+    memberships: Vec<Value>,
+}
+
+impl Decisions {
+    /// Read `{ "ignore": [oid], "count": [oid], "store": [membership] }`; each may be missing.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let file = Value::from_json(text).map_err(|e| e.to_string())?;
+        let mut file = file.as_obj().ok_or("it is no JSON object")?.clone();
+        let mut list = |name: &str| match file.remove(name) {
+            None => Ok(Vec::new()),
+            Some(Value::Arr(items)) => Ok(items),
+            Some(_) => Err(format!("`{name}` is no list")),
+        };
+        let oids = |name: &str, items: Vec<Value>| -> Result<BTreeSet<String>, String> {
+            let oids = items.iter().map(|oid| oid.as_str().map(str::to_owned));
+            oids.collect::<Option<_>>()
+                .ok_or_else(|| format!("`{name}` is no list of oids"))
+        };
+        let decided = Decided {
+            ignored: oids("ignore", list("ignore")?)?,
+            counted: oids("count", list("count")?)?,
+        };
+        let memberships = list("store")?;
+        if let Some(name) = file.keys().next() {
+            return Err(format!("{name:?} is not known"));
+        }
+        Ok(Self {
+            decided,
+            memberships,
+        })
+    }
+}
+
+/// Why a repository is not opened.
+#[derive(Debug)]
+enum Refused {
+    /// Somebody has to decide about these first.
+    Open(Vec<Question>),
+    Other(String),
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Self::Other(why)
+    }
 }
 
 fn open(dir: &Path, roots: &[PublicKey]) -> Result<Repo, String> {
-    let mark = fs::read_to_string(dir.join(MARK)).unwrap_or_default();
-    let avcs = fs::symlink_metadata(dir.join(".avcs")).map_err(|e| e.to_string())?;
-    if mark != MARK_TEXT || !avcs.is_dir() {
-        return Err("another program made it, and taking it over is not supported yet".into());
+    let avcs = dir.join(".avcs");
+    let decided = read_mark(&avcs).filter(|_| is_dir(&avcs));
+    let decided = decided.ok_or("another program made it. `avcs-server adopt` takes it over")?;
+    check(dir, roots, &decided, None).map_err(|e| match e {
+        Refused::Other(why) => why,
+        Refused::Open(questions) => format!(
+            "another program wrote to it, and somebody has to decide about {} memberships. \
+             `avcs-server adopt` names them",
+            questions.len()
+        ),
+    })
+}
+
+/// Take over the repository `name`, `<org>/<repo>`, that another program made: check it like at
+/// every start, and leave the mark if it passes. If this fails or is killed, the repository is not
+/// served, and this can be called again. No other program may use the data directory meanwhile, nor
+/// write to the repository ever after.
+///
+/// This server counts memberships by other rules than the reference implementation. If one would
+/// give somebody more here than there, this fails and names all of them, until `decisions` settle
+/// each. Before that it changes no ref and evicts no blob.
+pub fn adopt(
+    data: &Path,
+    roots: &[PublicKey],
+    name: &str,
+    decisions: &Decisions,
+) -> Result<(), String> {
+    let parts = name.split_once('/');
+    let (org, repo) = parts
+        .filter(|(org, repo)| is_name(org) && is_name(repo))
+        .ok_or("the name of a repository is <org>/<repo>")?;
+    let org = data.join(org);
+    let dir = org.join(repo);
+    let avcs = dir.join(".avcs");
+    if ![&org, &dir, &avcs].into_iter().all(|d| is_dir(d)) {
+        return Err(format!("there is no directory {}", avcs.display()));
     }
+    let _lock = take(data)?;
+    let mut decided = read_mark(&avcs).unwrap_or_default();
+    let new = &decisions.decided;
+    decided.ignored.extend(new.ignored.iter().cloned());
+    decided.counted.extend(new.counted.iter().cloned());
+    for m in &decisions.memberships {
+        let oid = signature("membership", m).map(|(oid, _)| oid);
+        let is_membership = m.str_field("type") == Some("membership");
+        let oid = oid.filter(|_| is_membership && is_endorsed(roots, m) && is_usable(m));
+        let oid = oid.ok_or("`store` has something that is no membership signed by a root")?;
+        if !is_revocation(m) {
+            decided.counted.insert(oid);
+        }
+    }
+    match check(&dir, roots, &decided, Some(decisions)) {
+        Ok(_) => Ok(()),
+        Err(Refused::Other(why)) => Err(why),
+        Err(Refused::Open(questions)) => {
+            let mut why = format!(
+                "somebody has to decide about {} memberships, see \"Decide about memberships\" in \
+                 the README:",
+                questions.len()
+            );
+            for question in questions {
+                why.push_str(&format!("\n  {question}"));
+            }
+            Err(why)
+        }
+    }
+}
+
+/// See to it that no membership is left that somebody has to decide about, once those in
+/// `decisions` are stored. This only reads. It looks at all copies of each membership, so it does
+/// not matter whether the best one is read yet.
+fn settle(
+    store: &ObjectStore,
+    roots: &[PublicKey],
+    decided: &Decided,
+    decisions: Option<&Decisions>,
+) -> Result<(), Refused> {
+    let text = |e: StoreError| e.to_string();
+    let more = decisions.map_or(&[][..], |d| &d.memberships);
+    let unverified = Admins::load(store).map_err(text)?.unverified;
+    let unverified: HashSet<_> = unverified.into_iter().collect();
+    let endorsed = |oid: &str| !unverified.contains(oid);
+    let members = Members::load_with(store, roots, decided, more, endorsed).map_err(text)?;
+    if let Some(Decisions { decided: new, .. }) = decisions {
+        if let Some(oid) = new
+            .ignored
+            .iter()
+            .find(|o| !members.is_unsigned_revocation(o))
+        {
+            return Err(
+                format!("`ignore` has {oid}, which is no revocation without a root").into(),
+            );
+        }
+        if let Some(oid) = new.counted.iter().find(|o| !members.is_grant(o)) {
+            let why = "which gives no role: it is not there, not signed by a root, or revoked";
+            return Err(format!("`count` has {oid}, {why}").into());
+        }
+    }
+    let taken_over = read_mark(store.root()).is_some();
+    let questions = members
+        .questions(store, decided, taken_over)
+        .map_err(text)?;
+    match questions.is_empty() {
+        true => Ok(()),
+        false => Err(Refused::Open(questions)),
+    }
+}
+
+/// Check everything in a store.
+fn fsck(store: &ObjectStore) -> Result<FsckReport, String> {
+    let report = store.fsck(true).map_err(|e| format!("fsck failed: {e}"))?;
+    if report.is_damaged() {
+        let corrupt = report.corrupt.iter();
+        let first = corrupt.map(|c| format!("{}: {}", c.oid, c.reason));
+        let lost = report.lost.first.iter();
+        let first = first.chain(lost.map(|oid| format!("{oid}: it may have lost its signature")));
+        return Err(format!(
+            "fsck found {} damaged, first {}",
+            report.corrupt.len() + report.lost.count,
+            first.take(1).collect::<String>()
+        ));
+    }
+    Ok(report)
+}
+
+/// Repair and check the repository in `dir`, and open it if nothing in it is damaged and nothing is
+/// left to decide. Nobody else may write to it meanwhile. With `decisions`, take it over.
+fn check(
+    dir: &Path,
+    roots: &[PublicKey],
+    decided: &Decided,
+    decisions: Option<&Decisions>,
+) -> Result<Repo, Refused> {
     let store = ObjectStore::new(dir).with_roots(roots.iter().copied());
     store.init().map_err(|e| e.to_string())?;
+    // First of all, as which copy of an object is the best depends on who counts. If a membership
+    // cannot be read, what follows may repair that, or tells why not.
+    let mut settled = match settle(&store, roots, decided, decisions) {
+        Err(Refused::Open(questions)) => return Err(Refused::Open(questions)),
+        result => result.is_ok(),
+    };
     // Nobody else writes: this server holds the data directory and takes no requests yet.
     let left = store
         .remove_leftovers(Duration::ZERO)
         .map_err(|e| format!("cleaning up failed: {e}"))?;
-    let report = store.fsck(true).map_err(|e| format!("fsck failed: {e}"))?;
-    if let Some(first) = report.corrupt.first() {
-        let n = report.corrupt.len();
-        return Err(format!(
-            "fsck found {n} damaged, first {}: {}",
-            first.oid, first.reason
-        ));
+    if let Some(more) = decisions.map(|d| &d.memberships).filter(|m| !m.is_empty()) {
+        // Nothing may be stored before it is known that nothing is damaged.
+        fsck(&store)?;
+        if !settled {
+            settle(&store, roots, decided, decisions)?;
+            settled = true;
+        }
+        let puts = store.put_many(more).map_err(|e| e.to_string())?;
+        if let Some(put) = puts.iter().find(|put| put.unreadable) {
+            return Err(format!("the stored copy of {} is damaged", put.oid).into());
+        }
+    }
+    let compared = store
+        .compare_copies()
+        .map_err(|e| format!("comparing copies failed: {e}"))?;
+    if let Some(first) = compared.lost.first.first() {
+        let n = compared.lost.count;
+        return Err(format!("{n} may have lost their signature, first {first}").into());
+    }
+    let report = fsck(&store)?;
+    // It was just seen to that the best copy is read, and who is a member rests on that.
+    if let Some(oid) = report
+        .outranked
+        .iter()
+        .find(|o| o.starts_with("membership_"))
+    {
+        return Err(format!("{oid} has a better copy that is not read").into());
+    }
+    if !settled {
+        settle(&store, roots, decided, decisions)?;
     }
     let name = dir.display();
     let repaired = report.ops_missing_from_log.len() + report.objects_missing_from_log.len();
-    if left.removed + repaired > 0 {
-        let removed = left.removed;
+    if left.removed + repaired + compared.replaced > 0 {
+        let (removed, replaced) = (left.removed, compared.replaced);
         crate::log(
             "info",
             format_args!(
-                "{name}: {removed} files of a killed server removed, {repaired} log entries added"
+                "{name}: {removed} files of a killed server removed, {repaired} log entries added, \
+                 {replaced} objects have a better copy now"
             ),
         );
     }
-    let repo = Repo::new(store, roots.to_vec()).map_err(|e| e.to_string())?;
-    repo.tell_of_cut_off_pack().map_err(|e| e.to_string())?;
-    for oid in repo.members().map_err(|e| e.to_string())?.unverified {
+    if !report.foreign.is_empty() {
+        let n = report.foreign.count;
         crate::log(
             "warning",
             format_args!(
-                "{name}: {oid} has no effect, as no root key signed it. If it is a revocation, sign it again"
+                "{name}: {n} files or records are no objects to this server and are left out"
             ),
         );
+        let first = report.foreign.first.iter();
+        let first = first.map(|c| format!("{} is left out: {}", c.oid, c.reason));
+        crate::log_first("warning", &name, first);
     }
+    // Before any ref changes: from then on they are no longer what the other program left.
+    if decisions.is_some() && read_mark(store.root()).as_ref() != Some(decided) {
+        mark(store.root(), decided).map_err(|e| at(store.root(), e))?;
+    }
+    let repo = Repo::new(store, roots.to_vec(), decided.clone()).map_err(|e| e.to_string())?;
+    repo.tell_of_cut_off_pack().map_err(|e| e.to_string())?;
+    let members = repo.members().map_err(|e| e.to_string())?;
+    let unverified = members.unverified.iter();
+    let unverified = unverified.map(|oid| {
+        format!(
+            "{oid} has no effect, as no root key signed it. Get it again from who may have a signed \
+             copy, or sign it again if it is a revocation"
+        )
+    });
+    crate::log_first("warning", &name, unverified);
     Ok(repo)
 }
 

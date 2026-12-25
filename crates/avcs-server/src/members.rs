@@ -3,9 +3,11 @@
 //! Only memberships that a configured root key signed count. A signed revocation ends its key
 //! for good, whatever the order of the records, as in `avcs_store::membership`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::sync::Arc;
 
 use avcs_core::identity::PublicKey;
 use avcs_core::{Value, compute_oid};
@@ -46,6 +48,55 @@ struct Grant {
     key: PublicKey,
 }
 
+/// What a person decided about the memberships that another program left in a repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Decided {
+    /// Revocations without the signature of a root that are not genuine.
+    pub ignored: BTreeSet<String>,
+    /// Memberships that count, though the other program went by another one.
+    pub counted: BTreeSet<String>,
+}
+
+/// A revocation that no root key signed, of a key that counts otherwise.
+#[derive(Debug, Clone)]
+struct Doubt {
+    oid: String,
+    actor: String,
+    key: PublicKey,
+}
+
+/// A membership that a person has to decide about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    /// The membership.
+    pub oid: String,
+    actor: String,
+    /// The role it gives, or `None` for a revocation.
+    role: Option<Role>,
+    /// Whether the ref of the actor points at it.
+    named: bool,
+}
+
+impl fmt::Display for Question {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { oid, actor, .. } = self;
+        match self.role {
+            Some(role) => write!(
+                f,
+                "{oid} gives {actor:?} the role {role:?}, which goes beyond the ref member:<actor>"
+            ),
+            None => {
+                let not = if self.named { "" } else { "not " };
+                write!(
+                    f,
+                    "{oid} revokes a key of {actor:?} without the signature of a root; the ref \
+                     member:<actor> does {not}point at it"
+                )
+            }
+        }
+    }
+}
+
 /// The memberships of a repository, checked against the root keys.
 #[derive(Debug, Clone, Default)]
 pub struct Members {
@@ -57,6 +108,13 @@ pub struct Members {
     /// Memberships and revocations that no root key signed, or that name no usable key. They have
     /// no effect; after a change of root keys, the revocations have to be signed again.
     pub unverified: Vec<String>,
+    /// The revocations among the [unverified](Self::unverified).
+    unsigned: HashSet<String>,
+    /// Those of them whose key would count otherwise and that nobody [decided](Decided) about.
+    /// Such a key does not count.
+    doubts: Vec<Doubt>,
+    /// How many memberships that a root key signed give a role, also with a key revoked since.
+    pub granted: usize,
 }
 
 /// The oid of `obj`, an object of type `kind`, by its content, and its signature.
@@ -83,7 +141,7 @@ pub fn is_usable(membership: &Value) -> bool {
         }
 }
 
-fn is_revocation(membership: &Value) -> bool {
+pub(crate) fn is_revocation(membership: &Value) -> bool {
     membership
         .get("revokedAt")
         .is_some_and(|t| *t != Value::Null)
@@ -91,16 +149,60 @@ fn is_revocation(membership: &Value) -> bool {
 
 impl Members {
     /// Read the memberships in `store`. One that cannot be read is an error: it might be a
-    /// revocation.
-    pub fn load(store: &ObjectStore, roots: &[PublicKey]) -> Result<Self, StoreError> {
+    /// revocation. This does not go for one that the store does not read though it is undamaged:
+    /// only if a root signed it could it count, and then the check at the start fails.
+    pub fn load(
+        store: &ObjectStore,
+        roots: &[PublicKey],
+        decided: &Decided,
+    ) -> Result<Self, StoreError> {
+        Self::load_with(store, roots, decided, &[], |_| false)
+    }
+
+    /// Like [`load`](Self::load) once `more`, memberships that a root signed, are stored, and the
+    /// copies are read that a root signed: `endorsed` tells of which there is one.
+    pub fn load_with(
+        store: &ObjectStore,
+        roots: &[PublicKey],
+        decided: &Decided,
+        more: &[Value],
+        endorsed: impl Fn(&str) -> bool,
+    ) -> Result<Self, StoreError> {
         let mut members = Self::default();
+        let more = more
+            .iter()
+            .filter_map(|m| Some((signature("membership", m)?.0, m)));
+        let more: HashMap<String, &Value> = more.collect();
         let mut revoked = HashSet::new();
+        let mut said = Vec::new();
         let mut oids = store.list_oids(Some("membership"))?;
+        oids.extend(more.keys().cloned());
         oids.sort();
+        oids.dedup();
         for oid in oids {
-            let m = store.get(&oid)?;
+            let m = match (more.get(&oid), store.get(&oid)) {
+                (Some(m), _) => (*m).clone(),
+                (_, Err(StoreError::Corrupt { .. })) if store.unread(&oid)?.is_some() => {
+                    members.unverified.push(oid);
+                    continue;
+                }
+                (_, m) => m?,
+            };
             let signed = signature("membership", &m).is_some_and(|(content, _)| content == oid);
-            if !(signed && is_endorsed(roots, &m) && is_usable(&m)) {
+            let signed = signed && is_endorsed(roots, &m) || endorsed(&oid);
+            if !(signed && is_usable(&m)) {
+                if is_revocation(&m) {
+                    let pem = m.str_field("publicKey").unwrap_or_default();
+                    let actor = m.str_field("actorId").unwrap_or_default().to_owned();
+                    let key =
+                        PublicKey::from_peer_pem(pem).filter(|_| !decided.ignored.contains(&oid));
+                    said.extend(key.map(|key| Doubt {
+                        oid: oid.clone(),
+                        actor,
+                        key,
+                    }));
+                    members.unsigned.insert(oid.clone());
+                }
                 members.unverified.push(oid);
                 continue;
             }
@@ -112,6 +214,7 @@ impl Members {
                 members.revocations.insert(actor, oid);
             } else if let Ok(key) = PublicKey::from_pem(pem) {
                 let role = m.str_field("role").unwrap_or_default().into();
+                members.granted += 1;
                 let grants = members.grants.entry(actor).or_default();
                 grants.push(Grant { role, oid, key });
             }
@@ -119,12 +222,78 @@ impl Members {
         for grants in members.grants.values_mut() {
             grants.retain(|g| !revoked.contains(&g.key));
         }
+        let counting: HashSet<_> = members.grants.values().flatten().map(|g| g.key).collect();
+        said.retain(|doubt| counting.contains(&doubt.key));
+        members.doubts = said;
         Ok(members)
+    }
+
+    /// Whether `oid` is a revocation that no root key signed.
+    pub fn is_unsigned_revocation(&self, oid: &str) -> bool {
+        self.unsigned.contains(oid)
+    }
+
+    /// Whether `oid` gives a role to a key that no root revoked.
+    pub fn is_grant(&self, oid: &str) -> bool {
+        self.grants.values().flatten().any(|g| g.oid == oid)
+    }
+
+    /// The memberships that a person has to decide about before this server may go by them.
+    ///
+    /// The reference implementation goes by the membership that the ref `member:<actor>` points at,
+    /// and by none if that is a revocation. So in a repository that was not
+    /// `taken_over` yet, these are all memberships that give more than that one, and the revocations
+    /// that no root signed. Later an actor may have several keys. But this server points no ref at
+    /// a revocation that no root signed, so if one does, another program was there.
+    pub fn questions(
+        &self,
+        store: &ObjectStore,
+        decided: &Decided,
+        taken_over: bool,
+    ) -> Result<Vec<Question>, StoreError> {
+        let mut questions = Vec::new();
+        for Doubt { oid, actor, .. } in &self.doubts {
+            questions.push(Question {
+                named: store.get_ref(&ref_of(actor))?.as_ref() == Some(oid),
+                oid: oid.clone(),
+                actor: actor.clone(),
+                role: None,
+            });
+        }
+        for (actor, grants) in &self.grants {
+            let named = store.get_ref(&ref_of(actor))?;
+            let is_open =
+                |oid: &String| self.unsigned.contains(oid) && !decided.ignored.contains(oid);
+            if taken_over && !named.as_ref().is_some_and(is_open) {
+                continue;
+            }
+            let known = match named {
+                Some(oid) => known_by_ref(store, &oid, actor)?,
+                None => None,
+            };
+            let goes_beyond = |g: &&Grant| {
+                !decided.counted.contains(&g.oid)
+                    && known.is_none_or(|(key, role)| g.key != key || g.role > role)
+            };
+            questions.extend(grants.iter().filter(goes_beyond).map(|g| Question {
+                oid: g.oid.clone(),
+                actor: actor.clone(),
+                role: Some(g.role),
+                named: false,
+            }));
+        }
+        Ok(questions)
+    }
+
+    /// The memberships of `actor` that count.
+    fn counting(&self, actor: &str) -> impl Iterator<Item = &Grant> {
+        let grants = self.grants.get(actor).into_iter().flatten();
+        grants.filter(|g| !self.doubts.iter().any(|doubt| doubt.key == g.key))
     }
 
     /// The highest role of `actor` that goes with a key for which `signed` holds.
     pub fn role(&self, actor: &str, signed: impl Fn(&PublicKey) -> bool) -> Option<Role> {
-        let grants = self.grants.get(actor)?.iter();
+        let grants = self.counting(actor);
         grants.filter(|g| signed(&g.key)).map(|g| g.role).max()
     }
 
@@ -132,22 +301,53 @@ impl Members {
     /// a revocation if none is left.
     pub fn refs(&self) -> BTreeMap<String, &str> {
         let revoked = self.revocations.iter().map(|(a, oid)| (a, oid.as_str()));
-        let granted = self.grants.iter().filter_map(|(actor, grants)| {
-            let best = grants.iter().max_by_key(|g| (g.role, &g.oid))?;
+        let granted = self.grants.keys().filter_map(|actor| {
+            let best = self.counting(actor).max_by_key(|g| (g.role, &g.oid))?;
             Some((actor, best.oid.as_str()))
         });
         revoked
             .chain(granted)
-            .map(|(actor, oid)| (format!("member:{actor}"), oid))
+            .map(|(actor, oid)| (ref_of(actor), oid))
             .collect()
     }
+}
+
+fn ref_of(actor: &str) -> String {
+    format!("member:{actor}")
+}
+
+/// The key and the role that the reference implementation knows `actor` by if their ref points at
+/// `oid`. For a revocation, those that it ends: whoever finds it not to be genuine finds that these
+/// still count, and nothing else.
+fn known_by_ref(
+    store: &ObjectStore,
+    oid: &str,
+    actor: &str,
+) -> Result<Option<(PublicKey, Role)>, StoreError> {
+    let m = match store.get(oid) {
+        Err(StoreError::NotFound(_) | StoreError::InvalidOid(_)) => return Ok(None),
+        Err(StoreError::Corrupt { .. }) if store.unread(oid)?.is_some() => return Ok(None),
+        m => m?,
+    };
+    let is_active = m
+        .str_field("status")
+        .is_none_or(|status| status == "active");
+    if m.str_field("type") != Some("membership")
+        || m.str_field("actorId") != Some(actor)
+        || !is_active
+    {
+        return Ok(None);
+    }
+    let key = PublicKey::from_peer_pem(m.str_field("publicKey").unwrap_or_default());
+    let role = m.str_field("role").unwrap_or_default().into();
+    Ok(key.map(|key| (key, role)))
 }
 
 /// [`Members`], read again when the object log tells of another membership. It does so also when
 /// another process stored it.
 #[derive(Debug, Default)]
 pub struct Watched {
-    members: Option<Members>,
+    members: Option<Arc<Members>>,
     /// How much of the object log was seen.
     seen: u64,
 }
@@ -158,7 +358,8 @@ impl Watched {
         &mut self,
         store: &ObjectStore,
         roots: &[PublicKey],
-    ) -> Result<&Members, StoreError> {
+        decided: &Decided,
+    ) -> Result<Arc<Members>, StoreError> {
         let path = store.root().join("objlog");
         let io = |source| StoreError::Io {
             path: path.clone(),
@@ -185,10 +386,12 @@ impl Watched {
         if news {
             self.members = None;
         }
-        if self.members.is_none() {
-            self.members = Some(Members::load(store, roots)?);
-        }
+        let members = match self.members.take() {
+            Some(members) => members,
+            None => Arc::new(Members::load(store, roots, decided)?),
+        };
         self.seen = len;
-        Ok(self.members.get_or_insert_default())
+        self.members = Some(members.clone());
+        Ok(members)
     }
 }

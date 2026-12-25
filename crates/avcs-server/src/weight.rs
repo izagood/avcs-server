@@ -1,5 +1,6 @@
 //! How much memory JSON takes once it is parsed, by an estimate that is made without
-//! parsing it into values.
+//! parsing it into values. The store has the same one, with a higher limit: see
+//! [`MAX_WEIGHT`](avcs_core::MAX_WEIGHT). So whatever is taken here can be stored and read.
 
 use std::cell::Cell;
 use std::fmt;
@@ -10,6 +11,8 @@ use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visi
 const VALUE: usize = 32;
 /// The text of a string lies elsewhere.
 const TEXT: usize = 16;
+/// A list that has anything in it has room for at least so many values.
+const ITEMS: usize = 4;
 /// A node of a map. It has room for eleven entries, and about half of that is used.
 const NODE: usize = 640;
 const ENTRIES: usize = 6;
@@ -82,8 +85,21 @@ impl<'de> Visitor<'de> for Weight<'_> {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<(), A::Error> {
         self.add(VALUE)?;
-        while list.next_element_seed(self)?.is_some() {}
-        Ok(())
+        let mut items = 0;
+        loop {
+            // The first one makes room for the next few.
+            let has_room = (1..ITEMS).contains(&items);
+            if has_room {
+                self.sum.set(self.sum.get() - VALUE);
+            }
+            if list.next_element_seed(self)?.is_none() {
+                return if has_room { self.add(VALUE) } else { Ok(()) };
+            }
+            if items == 0 {
+                self.add((ITEMS - 1) * VALUE)?;
+            }
+            items += 1;
+        }
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
@@ -121,5 +137,22 @@ mod tests {
         }
         assert!(!over(&fill(&format!("\"{}\"", "x".repeat(BODY_BYTES / 2)))));
         assert!(!over("["));
+    }
+
+    #[test]
+    fn the_estimate_is_that_of_the_store_and_the_characters_of_texts() {
+        for (json, characters) in [
+            ("[]", 0),
+            ("[0]", 0),
+            ("[0,[],[[1]]]", 0),
+            ("[0,1,2,3]", 0),
+            ("[0,1,2,3,[4,5,6,7,8]]", 0),
+            (r#"{"ab":["c"],"d":{"e":[[],null]}}"#, 5),
+        ] {
+            let weight = avcs_core::Value::from_json(json).unwrap().weight() + characters;
+            assert!(!is_over(json.as_bytes(), weight), "{json}");
+            assert!(is_over(json.as_bytes(), weight - 1), "{json}");
+        }
+        const { assert!(BODY_MEMORY < avcs_core::MAX_WEIGHT) };
     }
 }

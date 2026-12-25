@@ -5,14 +5,15 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use avcs_core::identity::PublicKey;
 use avcs_core::value::Map;
 use avcs_core::{Value, assert_interop_safe, base64, canonicalize, compute_oid};
-use avcs_store::redaction::apply_redactions;
-use avcs_store::{ObjectStore, StoreError};
+use avcs_store::redaction::{Redactions, apply_redactions};
+use avcs_store::{ObjectStore, Put, StoreError};
 use axum::body::Bytes;
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -23,10 +24,12 @@ use crate::answer::Answer;
 use crate::auth::{Credential, Nonces, Signed, Spent};
 use crate::limits::{
     BATCH_OBJECTS, BODY_MEMORY, FETCH_BYTES, FETCH_OIDS, LANDED_NAME_BYTES, LANDED_NAMES,
-    LANDED_TOTAL, OTHER_COPIES, OTHER_COPIES_PER_MINUTE, REDACTIONS, SIG_ALG_BYTES, SIG_BYTES,
-    SIG_KEY_ID_BYTES, SIGNED_BY, SMALL_ANSWER,
+    LANDED_TOTAL, MEMBERSHIPS, OTHER_COPIES, OTHER_COPIES_PER_MINUTE, REDACTIONS, SIG_ALG_BYTES,
+    SIG_BYTES, SIG_KEY_ID_BYTES, SIGNED_BY, SMALL_ANSWER, UNAPPLIED_NAMED,
 };
-use crate::members::{Members, Role, Watched, is_endorsed, is_usable, signature};
+use crate::members::{
+    Decided, Members, Role, Watched, is_endorsed, is_revocation, is_usable, signature,
+};
 use crate::upkeep::Upkeep;
 use crate::weight::is_over;
 
@@ -45,7 +48,7 @@ pub struct Sender {
 impl Sender {
     /// Refuse whoever may not write at all, before anything of the body is looked at.
     pub fn may_write(&self, repo: &Repo) -> Result<(), Answer> {
-        match self.role(&repo.members()?) {
+        match self.role(&*repo.members()?) {
             Some(role) if role >= Role::Proposer => Ok(()),
             _ => Err(Answer::error(403, READ_ONLY)),
         }
@@ -130,50 +133,81 @@ fn refuse<T>(status: u16, reason: impl Into<String>) -> Result<T, Refusal> {
 /// What came of each object in a request.
 type Verdicts = Vec<Option<Result<String, Refusal>>>;
 
+/// The stored redactions that have no effect.
+#[derive(Debug, Default)]
+struct Unapplied {
+    /// How many there are.
+    count: usize,
+    /// Their oids; of some kinds only the first thousand.
+    oids: Vec<String>,
+}
+
 /// An open repository.
 #[derive(Debug)]
 pub struct Repo {
     pub(crate) store: ObjectStore,
     roots: Vec<PublicKey>,
+    decided: Decided,
     members: Mutex<Watched>,
     /// When each account last sent objects that are stored with another signature.
     copies: Mutex<HashMap<String, VecDeque<Instant>>>,
-    /// The stored redactions that have no effect, as no admin signed them.
-    unapplied: Mutex<Vec<String>>,
+    unapplied: Mutex<Unapplied>,
     pub(crate) upkeep: Mutex<Upkeep>,
     /// Answers of a moment ago, for others who ask the same.
     recent: Mutex<Vec<Recent>>,
     /// Held while packing, and while temporary files are removed.
     pub(crate) packing: Mutex<()>,
+    /// Held while a request writes, or redactions are applied.
+    writing: Mutex<()>,
+    /// Whether memberships came in since the copies of objects were compared: another copy of an
+    /// object may be the better one now.
+    pub(crate) compare: AtomicBool,
     /// Changes with every write.
     changed: watch::Sender<u64>,
 }
 
 impl Repo {
-    /// A repository on `store`, which was opened with the same `roots`.
-    pub fn new(store: ObjectStore, roots: Vec<PublicKey>) -> Result<Self, StoreError> {
+    /// A repository on `store`, which was opened with the same `roots`. This changes refs and evicts
+    /// blobs, so there must be no [questions](Members::questions) left but those `decided`.
+    pub fn new(
+        store: ObjectStore,
+        roots: Vec<PublicKey>,
+        decided: Decided,
+    ) -> Result<Self, StoreError> {
         let repo = Self {
             store,
             roots,
+            decided,
             members: Mutex::default(),
             copies: Mutex::default(),
             unapplied: Mutex::default(),
             upkeep: Mutex::default(),
             recent: Mutex::default(),
             packing: Mutex::default(),
+            writing: Mutex::default(),
+            compare: AtomicBool::new(false),
             changed: watch::Sender::new(0),
         };
         // A server that was killed may have stored a membership and not its ref.
-        repo.point_at_members(&repo.members()?)?;
+        repo.point_at_members(&*repo.members()?)?;
         // Or a redaction, and not yet applied it.
-        repo.redact()?;
+        let done = repo.redact()?;
+        if let Some(first) = done.damaged.first.into_iter().next() {
+            // What it says to evict may still be there.
+            let (oid, reason) = (first.oid, first.reason);
+            return Err(StoreError::Corrupt { oid, reason });
+        }
+        if done.applied == 0 {
+            // One that was applied before the server was killed may have left something.
+            _ = repo.store.remove_leftovers(Duration::ZERO)?;
+        }
         Ok(repo)
     }
 
     /// Apply the stored redactions. Those that no admin signed are left out, and told of. Only
     /// for whoever holds the turn to write, and after everything of a request is stored: who is an
     /// admin may depend on it.
-    fn redact(&self) -> Result<(), StoreError> {
+    fn redact(&self) -> Result<Redactions, StoreError> {
         let done = apply_redactions(&self.store)?;
         if done.applied > 0 {
             // Nobody else writes or packs, so whatever is temporary is of a writer that is gone,
@@ -186,22 +220,52 @@ impl Repo {
             );
         }
         let mut unapplied = lock(&self.unapplied);
-        for oid in done.refused.iter().filter(|oid| !unapplied.contains(oid)) {
-            crate::log(
-                "warning",
-                format_args!(
-                    "{}: {oid} has no effect, as no admin of now signed it",
-                    self.name()
-                ),
-            );
-        }
-        *unapplied = done.refused;
-        Ok(())
+        let known: HashSet<_> = unapplied.oids.drain(..).collect();
+        let refused = done.refused.iter();
+        let refused = refused.map(|oid| (oid, "no admin of now signed it"));
+        let others = [&done.damaged, &done.foreign, &done.invalid];
+        let listed = others.iter().flat_map(|l| &l.first);
+        let listed = listed.map(|c| (&c.oid, c.reason.as_str()));
+        let all: Vec<_> = refused.chain(listed).collect();
+        let new = all.iter().filter(|(oid, _)| !known.contains(*oid));
+        let new = new.map(|(oid, why)| format!("{oid} has no effect: {why}"));
+        crate::log_first("warning", &self.name(), new);
+        *unapplied = Unapplied {
+            count: done.refused.len() + others.iter().map(|l| l.count).sum::<usize>(),
+            oids: all.into_iter().map(|(oid, _)| oid.clone()).collect(),
+        };
+        drop(unapplied);
+        Ok(done)
     }
 
-    /// The stored redactions that have no effect, as of the last time they were applied.
-    pub fn unapplied_redactions(&self) -> Vec<String> {
-        lock(&self.unapplied).clone()
+    /// Compare all copies of each object that needs a signature, if memberships came in, and see to
+    /// it that the best one is read. This can take long and does not keep others from writing.
+    /// Tells whether an object may have lost its signature.
+    pub(crate) fn compare_copies(&self) -> Result<bool, StoreError> {
+        if !self.compare.swap(false, Ordering::Relaxed) {
+            return Ok(false);
+        }
+        // Until all of it succeeds, it is still to be done. A request that applies a redaction may
+        // take a temporary file away from this.
+        let result = self.store.compare_copies().and_then(|done| {
+            if done.replaced > 0 {
+                // One of them may be a redaction that counts now.
+                let _alone = lock(&self.writing);
+                self.redact()?;
+                self.wake();
+                let n = done.replaced;
+                let name = self.name();
+                crate::log(
+                    "info",
+                    format_args!("{name}: {n} objects have a better copy now"),
+                );
+            }
+            Ok(!done.lost.is_empty())
+        });
+        if result.is_err() {
+            self.compare.store(true, Ordering::Relaxed);
+        }
+        result
     }
 
     /// How the repository is, for `/version`: what an operator or a member may have to look after.
@@ -209,7 +273,7 @@ impl Repo {
         Ok(json!({
             "packFailed": self.pack_failed(),
             "tooLargeToPack": self.too_large_to_pack(),
-            "unappliedRedactions": self.unapplied_redactions().len(),
+            "unappliedRedactions": lock(&self.unapplied).count,
             "unconfirmedObjects": self.unconfirmed().len(),
             "unverifiedMemberships": self.members()?.unverified.len(),
         }))
@@ -222,8 +286,8 @@ impl Repo {
     }
 
     /// The members as of now.
-    pub fn members(&self) -> Result<Members, StoreError> {
-        lock(&self.members).get(&self.store, &self.roots).cloned()
+    pub fn members(&self) -> Result<Arc<Members>, StoreError> {
+        lock(&self.members).get(&self.store, &self.roots, &self.decided)
     }
 
     fn point_at_members(&self, members: &Members) -> Result<(), StoreError> {
@@ -373,6 +437,8 @@ impl Repo {
         match self.store.get(oid) {
             Ok(object) => Ok(Some(object)),
             Err(StoreError::NotFound(_)) => Ok(None),
+            // It is no object to this server, and nobody can send another copy that is.
+            Err(StoreError::Corrupt { .. }) if self.store.unread(oid)?.is_some() => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -434,7 +500,8 @@ impl Repo {
 
     /// `POST /landed`: add names to the set.
     pub fn land(&self, sender: &Sender, body: &[u8]) -> Result<Answer, Answer> {
-        if sender.role(&self.members()?) < Some(Role::Proposer) {
+        let _alone = lock(&self.writing);
+        if sender.role(&*self.members()?) < Some(Role::Proposer) {
             return Err(Answer::error(403, READ_ONLY));
         }
         let shape = || Answer::error(400, "landed requires { workspaces: string[] }");
@@ -474,7 +541,10 @@ impl Repo {
     pub fn put(&self, sender: &Sender, body: &[u8]) -> Result<Answer, Answer> {
         let object = parse(body)?;
         match self.store_all(sender, vec![object])?.pop().flatten() {
-            Some(Ok(oid)) => Ok(Answer::ok(self.with_unapplied(json!({ "oid": oid })))),
+            Some(Ok(oid)) => {
+                let body = json!({ "oid": oid });
+                Ok(Answer::ok(self.with_unapplied(body, &HashSet::from([oid]))))
+            }
             Some(Err(r)) => Err(Answer::error(r.status, r.reason)),
             None => Err(Answer::error(500, "no verdict")),
         }
@@ -492,6 +562,7 @@ impl Repo {
             return Err(Answer::too_large("batchObjects", BATCH_OBJECTS));
         }
         let verdicts = self.store_all(sender, objects)?;
+        let stored = verdicts.iter().flatten().flatten().cloned().collect();
         let results: Vec<_> = verdicts
             .into_iter()
             .map(|v| match v {
@@ -501,15 +572,19 @@ impl Repo {
             })
             .collect();
         Ok(Answer::ok(
-            self.with_unapplied(json!({ "results": results })),
+            self.with_unapplied(json!({ "results": results }), &stored),
         ))
     }
 
-    /// Add the redactions that have no effect to the answer to a write, if there are any.
-    fn with_unapplied(&self, mut body: Json) -> Json {
-        let unapplied = self.unapplied_redactions();
-        if !unapplied.is_empty() {
-            body["unappliedRedactions"] = unapplied.into();
+    /// Add the redactions that have no effect to the answer to a write, if there are any: those
+    /// that were `sent` with it first, as there may be too many to name them all.
+    fn with_unapplied(&self, mut body: Json, sent: &HashSet<String>) -> Json {
+        let unapplied = lock(&self.unapplied);
+        if !unapplied.oids.is_empty() {
+            let (first, rest): (Vec<_>, Vec<_>) =
+                unapplied.oids.iter().partition(|oid| sent.contains(*oid));
+            let named = first.into_iter().chain(rest).take(UNAPPLIED_NAMED);
+            body["unappliedRedactions"] = named.cloned().collect();
         }
         body
     }
@@ -517,6 +592,7 @@ impl Repo {
     /// Check objects one by one, and store those that pass. Memberships come first, as they
     /// decide who may send the rest.
     fn store_all(&self, sender: &Sender, objects: Vec<Value>) -> Result<Verdicts, Answer> {
+        let _alone = lock(&self.writing);
         let mut verdicts: Verdicts = objects.iter().map(|_| None).collect();
         let mut seen = HashSet::new();
         let mut copies = 0;
@@ -539,10 +615,13 @@ impl Repo {
             let members = self.members()?;
             let role = sender.role(&members);
             let mut accepted = Vec::new();
+            let mut granted = members.granted;
             for (at, object) in group {
                 match self.check(&members, role, object, landed.as_deref(), &mut seen) {
                     Ok((oid, object)) => {
                         copies += usize::from(self.is_other_copy(&oid, &object)?);
+                        let grants = is_membership(&object) && !is_revocation(&object);
+                        granted += usize::from(grants && !self.has(&oid)?);
                         accepted.push((at, object));
                     }
                     Err(refusal) => verdicts[at] = Some(Err(refusal)),
@@ -550,6 +629,9 @@ impl Repo {
             }
             if copies > OTHER_COPIES {
                 return Err(Answer::too_large("otherCopies", OTHER_COPIES));
+            }
+            if granted > MEMBERSHIPS && granted > members.granted {
+                return Err(Answer::too_large("memberships", MEMBERSHIPS));
             }
             redacts |= accepted
                 .iter()
@@ -578,6 +660,13 @@ impl Repo {
         }
         let (at, objects): (Vec<_>, Vec<_>) = accepted.into_iter().unzip();
         let stored = self.store.put_many(&objects);
+        let has_members = objects
+            .iter()
+            .any(|o| o.str_field("type") == Some("membership"));
+        let is_news = |puts: &Vec<Put>| puts.iter().any(|put| !put.existed || put.replaced);
+        if has_members && stored.as_ref().map_or(true, is_news) {
+            self.compare.store(true, Ordering::Relaxed);
+        }
         // Also after an error, as some may be stored.
         self.wake();
         for (at, put) in at.into_iter().zip(stored?) {
@@ -586,11 +675,8 @@ impl Repo {
                 true => refuse(409, format!("the stored copy of {} is damaged", put.oid)),
             });
         }
-        if objects
-            .iter()
-            .any(|o| o.str_field("type") == Some("membership"))
-        {
-            self.point_at_members(&self.members()?)?;
+        if has_members {
+            self.point_at_members(&*self.members()?)?;
             self.wake();
         }
         Ok(())
@@ -977,7 +1063,7 @@ mod tests {
     fn repo(dir: &std::path::Path) -> Repo {
         let store = ObjectStore::new(dir);
         store.init().unwrap();
-        Repo::new(store, Vec::new()).unwrap()
+        Repo::new(store, Vec::new(), Decided::default()).unwrap()
     }
 
     #[test]
