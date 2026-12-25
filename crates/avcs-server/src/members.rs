@@ -52,6 +52,8 @@ pub struct Members {
     grants: BTreeMap<String, Vec<Grant>>,
     /// A revocation of each actor who has one.
     revocations: BTreeMap<String, String>,
+    /// All revocations, in order.
+    pub revoked: Vec<String>,
     /// Memberships and revocations that no root key signed, or that name no usable key. They have
     /// no effect; after a change of root keys, the revocations have to be signed again.
     pub unverified: Vec<String>,
@@ -106,6 +108,7 @@ impl Members {
             let actor = m.str_field("actorId").unwrap_or_default().to_owned();
             if is_revocation(&m) {
                 revoked.extend(PublicKey::from_peer_pem(pem));
+                members.revoked.push(oid.clone());
                 members.revocations.insert(actor, oid);
             } else if let Ok(key) = PublicKey::from_pem(pem) {
                 let role = m.str_field("role").unwrap_or_default().into();

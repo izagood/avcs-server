@@ -26,6 +26,8 @@ pub struct Config {
     pub roots: Vec<PublicKey>,
     /// Who may read.
     pub read: ReadAccess,
+    /// Pack a repository that has this many loose objects. `None`: never.
+    pub pack_after: Option<usize>,
 }
 
 impl Config {
@@ -52,6 +54,12 @@ impl Config {
             Some("members") => ReadAccess::Members,
             Some(v) => return Err(format!("AVCS_SERVER_READ is public or members, not {v}")),
         };
+        let pack_after = match var("AVCS_SERVER_PACK_AFTER") {
+            None => 1000,
+            Some(n) => n
+                .parse()
+                .map_err(|_| format!("AVCS_SERVER_PACK_AFTER is not a number: {n}"))?,
+        };
         let file = var("AVCS_SERVER_ROOT_KEYS").ok_or(
             "AVCS_SERVER_ROOT_KEYS is required: a file with the public key (PEM) of the root, \
              whose signature makes a membership count",
@@ -62,6 +70,7 @@ impl Config {
             listen: SocketAddr::new(host, port),
             roots: root_keys(&pem).map_err(|e| format!("{file}: {e}"))?,
             read,
+            pack_after: Some(pack_after).filter(|n| *n > 0),
         })
     }
 }
@@ -105,15 +114,18 @@ mod tests {
         let c = read(&[]).unwrap();
         assert!(c.listen.ip().is_loopback());
         assert_eq!(
-            (c.listen.port(), c.roots.len(), c.read),
-            (8420, 2, ReadAccess::Public)
+            (c.listen.port(), c.roots.len(), c.read, c.pack_after),
+            (8420, 2, ReadAccess::Public, Some(1000))
         );
+        let never = read(&[("AVCS_SERVER_PACK_AFTER", "0")]).unwrap();
+        assert_eq!(never.pack_after, None);
         assert!(read(&[("AVCS_SERVER_GATED", "1")]).is_ok());
         for bad in [
             ("AVCS_SERVER_ROOT_KEYS", ""),
             ("AVCS_SERVER_ROOT_KEYS", "/nowhere"),
             ("AVCS_SERVER_GATED", "0"),
             ("AVCS_SERVER_READ", "all"),
+            ("AVCS_SERVER_PACK_AFTER", "x"),
             ("HOST", "x"),
             ("PORT", "x"),
         ] {

@@ -93,6 +93,16 @@ impl Repos {
         &self.roots
     }
 
+    /// All that are open, by name.
+    pub fn all_open(&self) -> Vec<(String, Arc<Repo>)> {
+        let known = lock(&self.known);
+        let open = known.iter().filter_map(|(name, found)| match found {
+            Found::Open(repo) => Some((name.clone(), repo.clone())),
+            _ => None,
+        });
+        open.collect()
+    }
+
     /// Look up `<org>/<repo>`.
     pub fn find(&self, name: &str) -> Found {
         lock(&self.known)
@@ -173,6 +183,7 @@ fn open(dir: &Path, roots: &[PublicKey]) -> Result<Repo, String> {
         );
     }
     let repo = Repo::new(store, roots.to_vec()).map_err(|e| e.to_string())?;
+    repo.tell_of_cut_off_pack().map_err(|e| e.to_string())?;
     for oid in repo.members().map_err(|e| e.to_string())?.unverified {
         crate::log(
             "warning",

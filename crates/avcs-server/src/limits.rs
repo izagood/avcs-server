@@ -20,6 +20,8 @@ pub const OTHER_COPIES: usize = 128;
 pub const OTHER_COPIES_PER_MINUTE: usize = 60;
 /// Redactions in one request. Each one rewrites a blob and waits for the disk.
 pub const REDACTIONS: usize = 128;
+/// Bytes of loose objects that are packed at once. A pack holds them in memory.
+pub const PACK_BYTES: u64 = 256 * 1024 * 1024;
 /// Names in one `POST /landed`.
 pub const LANDED_NAMES: usize = 4096;
 /// Names in the landed set of a repository.

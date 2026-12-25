@@ -8,6 +8,7 @@
 //! - [`members`]: who is a member, by memberships that a configured root key signed
 //! - [`repo`]: one repository, as plain functions from request to [`Answer`](answer::Answer)
 //! - [`repos`]: all repositories under the data directory, and how they are opened
+//! - [`upkeep`]: packing, and what a revocation leaves behind
 //! - [`http`]: the axum binding
 
 pub mod answer;
@@ -18,6 +19,7 @@ pub mod limits;
 pub mod members;
 pub mod repo;
 pub mod repos;
+pub mod upkeep;
 
 /// Write a line to the log, which is standard error.
 pub(crate) fn log(level: &str, message: std::fmt::Arguments<'_>) {

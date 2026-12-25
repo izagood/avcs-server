@@ -27,7 +27,7 @@ const PROTOCOL: u32 = 5;
 const MATERIALIZER: &str = "avcs-text3/0.4.0";
 
 struct Server {
-    repos: Repos,
+    repos: Arc<Repos>,
     read: ReadAccess,
     nonces: Mutex<Nonces>,
     bodies: Arc<Semaphore>,
@@ -46,7 +46,7 @@ struct Received {
 /// Serve until `stop` resolves. Waiting `/events` are answered then.
 pub async fn serve(
     listener: TcpListener,
-    repos: Repos,
+    repos: Arc<Repos>,
     read: ReadAccess,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
@@ -191,6 +191,7 @@ impl Server {
                 ("/sync", _) => Ok(Answer::ok(json!({ "oids": [], "cursor": 0 }))),
                 ("/refs", _) => Ok(Answer::ok(json!({ "refs": {} }))),
                 ("/landed", _) => Ok(Answer::ok(json!({ "landed": [] }))),
+                ("/unconfirmed", _) => Ok(Answer::ok(json!({ "oids": [] }))),
                 ("/objects/fetch", _) if fetches => {
                     Ok(Answer::ok(json!({ "objects": [], "truncated": false })))
                 }
@@ -202,6 +203,7 @@ impl Server {
             ("/sync", _) => repo.sync(since),
             ("/refs", _) => repo.refs(),
             ("/landed", _) => repo.landed(),
+            ("/unconfirmed", _) => repo.unconfirmed_oids(),
             ("/objects/fetch", _) if fetches => repo.fetch(&body.bytes),
             (_, Some(oid)) => repo.object(&oid),
             _ => Err(Answer::not_found()),
@@ -224,6 +226,13 @@ impl Server {
         });
         if let Found::Open(repo) = found {
             let unapplied = repo.unapplied_redactions().len();
+            let unconfirmed = repo.unconfirmed().len();
+            if unconfirmed > 0 {
+                body["unconfirmedObjects"] = unconfirmed.into();
+            }
+            if repo.pack_failed() {
+                body["packFailed"] = true.into();
+            }
             let members = blocking(move || Ok(repo.members()?)).await?;
             if !members.unverified.is_empty() {
                 body["unverifiedMemberships"] = members.unverified.len().into();

@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,6 +24,7 @@ const REPO: &str = "/acme/web";
 struct Server {
     address: SocketAddr,
     root: Keypair,
+    repos: Option<Arc<Repos>>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -30,6 +32,7 @@ struct Server {
 impl Drop for Server {
     fn drop(&mut self) {
         drop(self.stop.take());
+        drop(self.repos.take());
         if let Some(t) = self.thread.take() {
             _ = t.join();
         }
@@ -44,7 +47,8 @@ struct Reply {
 
 fn start_as(data: &Path, root: Keypair, read: ReadAccess) -> Server {
     let roots = [PublicKey::from_pem(&root.public_key).unwrap()];
-    let repos = Repos::open(data, &roots).unwrap();
+    let repos = Arc::new(Repos::open(data, &roots).unwrap());
+    let served = repos.clone();
     let (stop, stopped) = oneshot::channel::<()>();
     let (tell, told) = std::sync::mpsc::channel();
     let thread = thread::spawn(move || {
@@ -52,7 +56,7 @@ fn start_as(data: &Path, root: Keypair, read: ReadAccess) -> Server {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             tell.send(listener.local_addr().unwrap()).unwrap();
             let stop = async { _ = stopped.await };
-            avcs_server::http::serve(listener, repos, read, stop)
+            avcs_server::http::serve(listener, served, read, stop)
                 .await
                 .unwrap();
         });
@@ -60,6 +64,7 @@ fn start_as(data: &Path, root: Keypair, read: ReadAccess) -> Server {
     Server {
         address: told.recv().unwrap(),
         root,
+        repos: Some(repos),
         stop: Some(stop),
         thread: Some(thread),
     }
@@ -92,9 +97,10 @@ fn credential(
 }
 
 impl Server {
-    fn send(&self, method: &str, path: &str, auth: Option<&str>, body: &str) -> Reply {
-        let mut s = TcpStream::connect(self.address).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    /// `None` if the server does not answer.
+    fn try_send(&self, method: &str, path: &str, auth: Option<&str>, body: &str) -> Option<Reply> {
+        let mut s = TcpStream::connect(self.address).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(30))).ok()?;
         let auth = auth
             .map(|a| format!("authorization: {a}\r\n"))
             .unwrap_or_default();
@@ -102,18 +108,22 @@ impl Server {
         let head = format!(
             "{method} {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n{auth}content-length: {length}\r\n\r\n"
         );
-        s.write_all(head.as_bytes()).unwrap();
+        s.write_all(head.as_bytes()).ok()?;
         // The server may answer without reading a body that it refuses.
         _ = s.write_all(body.as_bytes());
         let mut raw = Vec::new();
         _ = s.read_to_end(&mut raw);
-        let raw = String::from_utf8(raw).unwrap();
-        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
-        Reply {
-            status: head.split(' ').nth(1).unwrap().parse().unwrap(),
+        let raw = String::from_utf8(raw).ok()?;
+        let (head, body) = raw.split_once("\r\n\r\n")?;
+        Some(Reply {
+            status: head.split(' ').nth(1)?.parse().ok()?,
             head: head.to_lowercase(),
-            body: serde_json::from_str(body).unwrap(),
-        }
+            body: serde_json::from_str(body).ok()?,
+        })
+    }
+
+    fn send(&self, method: &str, path: &str, auth: Option<&str>, body: &str) -> Reply {
+        self.try_send(method, path, auth, body).unwrap()
     }
 
     fn get(&self, path: &str) -> Reply {
@@ -755,11 +765,13 @@ fn a_restart_keeps_everything_and_finishes_what_was_cut_off() {
     let log = fs::read_to_string(avcs.join("objlog")).unwrap();
     let lines: Vec<_> = log.lines().collect();
     fs::write(avcs.join("objlog"), format!("{}\n", lines[0])).unwrap();
+    let packing = avcs.with_file_name(".avcs-server.packing");
+    fs::write(&packing, "").unwrap();
     for r in fs::read_dir(avcs.join("refs")).unwrap() {
         fs::remove_file(r.unwrap().path()).unwrap();
     }
     let s = start_as(data.path(), root, ReadAccess::Public);
-    assert!(!left.exists());
+    assert!(!left.exists() && !packing.exists());
     assert_eq!(s.get("/sync").body["oids"].as_array().unwrap().len(), 2);
     assert!(s.get("/refs").body["refs"]["member:human:a"].is_string());
     assert_eq!(s.post("human:a", &a, "/objects", &intent("y")).status, 200);
@@ -1059,5 +1071,314 @@ fn a_better_copy_of_every_signed_kind_is_told_again() {
         assert_eq!(s.post("human:c", &c, "/objects", &good).status, 200);
         assert_eq!(s.get("/sync").body["cursor"], cursor);
         assert_eq!(get(), good["sig"]["sig"]);
+    }
+}
+
+impl Server {
+    fn look_after(&self) {
+        self.repos.as_ref().unwrap().look_after(Some(1));
+    }
+}
+
+fn loose(avcs: &Path) -> Vec<String> {
+    let shards = fs::read_dir(avcs.join("objects")).unwrap();
+    let files = shards.flat_map(|d| fs::read_dir(d.unwrap().path()).unwrap());
+    let names = files.map(|f| f.unwrap().file_name().into_string().unwrap());
+    names.collect()
+}
+
+#[test]
+fn a_pack_takes_in_what_is_loose_and_a_better_copy_still_wins() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let (one, op) = (blob("one"), operation("human:a", 1));
+    let avcs = data.path().join("acme/web/.avcs");
+    let store = ObjectStore::new(data.path().join("acme/web"));
+    store.put(&op.clone().into()).unwrap();
+    assert_eq!(
+        s.post(
+            "human:a",
+            &a,
+            "/objects/batch",
+            &json!({ "objects": [one, intent("x")] })
+        )
+        .status,
+        200
+    );
+    let have = |s: &Server| {
+        let mut have: Vec<String> = serde_json::from_value(s.get("/have").body).unwrap();
+        have.sort();
+        have
+    };
+    let before = have(&s);
+    s.look_after();
+    // Blobs stay loose.
+    assert_eq!(loose(&avcs), [format!("{}.json", oid(&one))]);
+    assert_eq!(have(&s), before);
+    let better = signed(op.clone(), "human:a", &a);
+    assert_eq!(s.post("human:a", &a, "/objects", &better).status, 200);
+    // Without the root keys, the copy that is packed already would be the one that is read.
+    s.look_after();
+    let sig = |s: &Server| s.get(&format!("/objects/{}", oid(&op))).body["sig"]["sig"].clone();
+    assert_eq!(
+        (loose(&avcs).len(), sig(&s)),
+        (1, better["sig"]["sig"].clone())
+    );
+    let root = s.root.clone();
+    drop(s);
+    let s = start_as(data.path(), root, ReadAccess::Public);
+    assert_eq!((have(&s), sig(&s)), (before, better["sig"]["sig"].clone()));
+    assert!(!avcs.with_file_name(".avcs-server.packing").exists());
+}
+
+#[test]
+fn a_pack_that_fails_is_told() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let packs = data.path().join("acme/web/.avcs/packs");
+    _ = fs::remove_dir_all(&packs);
+    fs::write(&packs, "").unwrap();
+    s.look_after();
+    assert_eq!(s.get("/version").body["packFailed"], true);
+    fs::remove_file(&packs).unwrap();
+    assert_eq!(s.post("human:a", &a, "/objects", &intent("x")).status, 200);
+    let (name, repo) = s.repos.as_ref().unwrap().all_open().remove(0);
+    assert_eq!(repo.pack(&name).unwrap(), 2);
+    assert!(s.get("/version").body.get("packFailed").is_none());
+}
+
+#[test]
+fn what_rested_on_a_revoked_key_can_be_sent_again() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let old = s.enlist("human:a", "proposer");
+    let new = s.enlist("human:a", "proposer");
+    let ops: Vec<_> = (0..3).map(|n| operation("human:a", n)).collect();
+    let with = |key| -> Vec<_> {
+        ops.iter()
+            .map(|o| signed(o.clone(), "human:a", key))
+            .collect()
+    };
+    let mut first = with(&old);
+    first[2] = signed(ops[2].clone(), "human:a", &new);
+    assert_eq!(
+        s.post(
+            "human:a",
+            &old,
+            "/objects/batch",
+            &json!({ "objects": first })
+        )
+        .status,
+        200
+    );
+    s.look_after();
+    assert_eq!(s.get("/unconfirmed").body, json!({ "oids": [] }));
+    let ended = revocation("human:a", &old, "proposer", &s.root);
+    assert_eq!(s.post("root", &s.root, "/objects", &ended).status, 200);
+    s.look_after();
+    let mut lost = vec![oid(&ops[0]), oid(&ops[1])];
+    lost.sort();
+    assert_eq!(s.get("/unconfirmed").body, json!({ "oids": lost }));
+    assert_eq!(s.get("/version").body["unconfirmedObjects"], 2);
+    // They stay, and a copy with a key that counts takes their place.
+    let at = format!("/objects/{}", oid(&ops[0]));
+    assert_eq!(s.get(&at).body["sig"], first[0]["sig"]);
+    let again = json!({ "objects": with(&new) });
+    let cursor = s.get("/sync").body["cursor"].clone();
+    assert_eq!(
+        s.post("human:a", &new, "/objects/batch", &again).status,
+        200
+    );
+    let mut told: Vec<String> =
+        serde_json::from_value(s.get(&format!("/sync?since={cursor}")).body["oids"].clone())
+            .unwrap();
+    told.sort();
+    assert_eq!(told, lost);
+    s.look_after();
+    assert_eq!(s.get(&at).body["sig"], again["objects"][0]["sig"]);
+    assert_eq!(s.get("/unconfirmed").body, json!({ "oids": [] }));
+}
+
+const CHILD: &str = "AVCS_TEST_CHILD";
+
+/// Not a test: the server of the next one, which packs all the time.
+#[test]
+#[ignore = "run by another test, in a process of its own"]
+fn child() {
+    let Ok(dir) = std::env::var(CHILD) else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    let public_key = fs::read_to_string(dir.join("root.pem")).unwrap();
+    let root = Keypair {
+        public_key,
+        private_key: String::new(),
+    };
+    let s = start_as(&dir.join("data"), root, ReadAccess::Public);
+    fs::write(dir.join("address.new"), s.address.to_string()).unwrap();
+    fs::rename(dir.join("address.new"), dir.join("address")).unwrap();
+    loop {
+        s.look_after();
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Write while the server packs, kill it at any moment, and see whether all is there that it said
+/// was stored. `AVCS_TEST_KILLS` tells how often.
+#[test]
+fn what_was_stored_while_packing_outlives_a_kill() {
+    let kills = std::env::var("AVCS_TEST_KILLS").map_or(6, |n| n.parse().unwrap());
+    let dir = TempDir::new().unwrap();
+    let root = generate_keypair().unwrap();
+    fs::write(dir.path().join("root.pem"), &root.public_key).unwrap();
+    let begin = || {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "child"])
+            .env(CHILD, dir.path())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let file = dir.path().join("address");
+        let address = loop {
+            if let Ok(a) = fs::read_to_string(&file) {
+                break a.parse().unwrap();
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        fs::remove_file(file).unwrap();
+        let s = Server {
+            address,
+            root: root.clone(),
+            repos: None,
+            stop: None,
+            thread: None,
+        };
+        (child, s)
+    };
+    let stored = std::sync::Mutex::new(Vec::<(String, Json)>::new());
+    let ended = std::sync::Mutex::new(Vec::<(String, Keypair)>::new());
+    let (busy, cut_off) = (AtomicU64::new(0), AtomicU64::new(0));
+    let (mut child, mut s) = begin();
+    let a = s.enlist("human:a", "proposer");
+    for round in 0..kills {
+        let killed = std::sync::atomic::AtomicBool::new(false);
+        thread::scope(|scope| {
+            for w in 0..4u32 {
+                let (s, a, root, stored, ended, busy, killed) =
+                    (&s, &a, &root, &stored, &ended, &busy, &killed);
+                scope.spawn(move || {
+                    for n in 0u32.. {
+                        let who = format!("human:{round}-{w}-{n}");
+                        let key = generate_keypair().unwrap();
+                        let op = signed(
+                            operation("human:a", (round * 4 + w) * 100_000 + n),
+                            "human:a",
+                            a,
+                        );
+                        let batches = [
+                            json!([op, blob(&who), membership(&who, &key, "admin", root)]),
+                            json!([revocation(&who, &key, "admin", root)]),
+                        ];
+                        for objects in batches {
+                            let body = json!({ "objects": objects }).to_string();
+                            let auth =
+                                credential("root", root, "POST", REPO, "/objects/batch", &body);
+                            let Some(r) =
+                                s.try_send("POST", "/acme/web/objects/batch", Some(&auth), &body)
+                            else {
+                                assert!(
+                                    killed.load(Ordering::SeqCst),
+                                    "no answer from a server that runs"
+                                );
+                                return;
+                            };
+                            if r.status == 503 {
+                                busy.fetch_add(1, Ordering::Relaxed);
+                                break;
+                            }
+                            for (o, r) in objects
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .zip(r.body["results"].as_array().unwrap())
+                            {
+                                assert_eq!(r["status"], "stored", "{r}");
+                                stored.lock().unwrap().push((oid(o), o["sig"].clone()));
+                                if !o["revokedAt"].is_null() {
+                                    ended.lock().unwrap().push((who.clone(), key.clone()));
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            // Different moments, without a random source.
+            thread::sleep(Duration::from_millis(150 + u64::from(round) * 37 % 311));
+            killed.store(true, Ordering::SeqCst);
+            child.kill().unwrap();
+        });
+        child.wait().unwrap();
+        let avcs = dir.path().join("data/acme/web/.avcs");
+        cut_off.fetch_add(
+            u64::from(avcs.with_file_name(".avcs-server.packing").exists()),
+            Ordering::Relaxed,
+        );
+        // It would expire by itself, but that takes half a minute.
+        _ = fs::remove_dir_all(avcs.join("locks"));
+        (child, s) = begin();
+        let have: std::collections::HashSet<String> =
+            serde_json::from_value(s.get("/have").body).unwrap();
+        let told: std::collections::HashSet<String> =
+            serde_json::from_value(s.get("/sync").body["oids"].clone()).unwrap();
+        let mut stored = stored.lock().unwrap();
+        for (oid, sig) in stored.iter() {
+            assert!(have.contains(oid) && told.contains(oid), "{oid} is gone");
+            assert_eq!(s.get(&format!("/objects/{oid}")).body["sig"], *sig, "{oid}");
+        }
+        // The next round looks at its own ones, and at some of these.
+        stored.truncate(200);
+        for (who, key) in ended.lock().unwrap().drain(..).take(20) {
+            assert_eq!(s.post(&who, &key, "/objects", &intent("x")).status, 401);
+        }
+        assert!(s.get("/version").body.get("packFailed").is_none());
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    println!(
+        "{kills} kills, {} in a pack, {} times busy, {} objects at the end",
+        cut_off.into_inner(),
+        busy.into_inner(),
+        s_len(&dir)
+    );
+}
+
+fn s_len(dir: &TempDir) -> usize {
+    let store = ObjectStore::new(dir.path().join("data/acme/web"));
+    store.list_oids(None).unwrap().len()
+}
+
+#[test]
+fn a_repository_is_served_again_with_its_pack_from_a_backup() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    s.post("human:a", &a, "/objects", &intent("x"));
+    s.look_after();
+    let root = s.root.clone();
+    drop(s);
+    let packs = data.path().join("acme/web/.avcs/packs");
+    for name in ["pack-0.pack", "pack-0.idx"] {
+        let backup = fs::read(packs.join(name)).unwrap();
+        fs::write(packs.join(name), &backup[..backup.len() / 2]).unwrap();
+        let s = start_as(data.path(), root.clone(), ReadAccess::Public);
+        assert_eq!(s.get("/have").status, 503, "{name}");
+        drop(s);
+        fs::write(packs.join(name), backup).unwrap();
+        let s = start_as(data.path(), root.clone(), ReadAccess::Public);
+        assert_eq!(s.get("/have").body.as_array().unwrap().len(), 2, "{name}");
+        let r = s.post("human:a", &a, "/objects", &intent("x"));
+        assert_eq!(r.status, 200, "{name}");
     }
 }
