@@ -19,6 +19,10 @@ pub enum Key {
     Address(IpAddr),
     /// Requests to one repository.
     Repo(String),
+    /// Those of one address to one repository. They have as many places as the repository.
+    /// Put first, it keeps those who wait for the repository from using up what the address
+    /// has for others.
+    AddressInRepo(IpAddr, String),
 }
 
 /// How many places there are.
@@ -86,7 +90,7 @@ impl Places {
     fn wanted(&self, key: &Key) -> (Wanted, usize) {
         let most = match key {
             Key::Address(_) => self.share.address,
-            Key::Repo(_) => self.share.repo,
+            Key::Repo(_) | Key::AddressInRepo(..) => self.share.repo,
         };
         let mut keys = lock(&self.keys);
         let share = keys
@@ -163,6 +167,39 @@ mod tests {
         assert_eq!(lock(&places.keys).len(), 4);
         drop((_two, _three, _five));
         assert!(places.take(&[from(9)], 100, now).await.is_some());
+        assert!(lock(&places.keys).is_empty());
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_repository_leaves_places_of_the_address_for_others() {
+        let places = Places::new(Share {
+            total: 4,
+            address: 2,
+            repo: 1,
+        });
+        let take = |n: u8, repo: &str, wait| {
+            let ip = IpAddr::from([10, 0, 0, n]);
+            let keys = [
+                Key::AddressInRepo(ip, repo.into()),
+                Key::Address(ip),
+                Key::Repo(repo.into()),
+            ];
+            let places = &places;
+            async move { places.take(&keys, 1, wait).await }
+        };
+        let now = Duration::from_millis(5);
+        let long = Duration::from_secs(5);
+        let held = take(1, "a", now).await.unwrap();
+        let mut one = Box::pin(take(2, "a", long));
+        let mut two = Box::pin(take(2, "a", long));
+        for waiting in [&mut one, &mut two] {
+            assert!(timeout(now, waiting).await.is_err());
+        }
+        drop(take(2, "b", now).await.unwrap());
+        // Whoever gives up while waiting leaves nothing behind.
+        drop(one);
+        drop(held);
+        drop(two.await.unwrap());
         assert!(lock(&places.keys).is_empty());
     }
 }

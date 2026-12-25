@@ -588,6 +588,41 @@ fn writes_of_one_address_to_many_repositories_leave_places_for_the_others() {
 }
 
 #[test]
+fn writes_that_wait_for_one_repository_leave_places_for_other_repositories() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let op = operation("human:a", 1);
+    let better = signed(op.clone(), "human:a", &a);
+    let store = ObjectStore::new(data.path().join("acme/web"));
+    store.put(&op.into()).unwrap();
+    // Choosing between two copies waits for this lock.
+    let lock = store.lock("pack", &Default::default()).unwrap();
+    thread::scope(|scope| {
+        let write = |address| {
+            let (s, better) = (&s, &better);
+            let write = scope.spawn(move || s.write_from(address, REPO, better));
+            // One after the other, so that the first one has the turn.
+            thread::sleep(Duration::from_millis(200));
+            write
+        };
+        let mut waiting = vec![write("1.1.1.1")];
+        waiting.extend((0..STORING.address).map(|_| write("2.2.2.2")));
+        for title in ["x", "y"] {
+            let begin = Instant::now();
+            let status = s.write_from("2.2.2.2", "/acme/other", &intent(title));
+            assert_eq!(status, "200");
+            assert!(begin.elapsed() < PLACE_TIME);
+        }
+        assert!(waiting.iter().all(|w| !w.is_finished()));
+        drop(lock);
+        for w in waiting {
+            assert_eq!(w.join().unwrap(), "200");
+        }
+    });
+}
+
+#[test]
 fn waiters_of_one_address_leave_places_for_the_others() {
     let data = TempDir::new().unwrap();
     let s = start(&data);

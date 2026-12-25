@@ -503,8 +503,13 @@ impl Server {
             place: received,
         } = body;
         drop(received);
-        // The share of the address comes first here too: whoever waits for it does not keep the
-        // others from writing to the same repository.
+        // The share of the address comes before the turn in the repository: whoever waits for it
+        // does not keep the others from writing to the same repository. And only one write of an
+        // address waits for that turn, so that the address can go on writing to others.
+        let mut keys = Vec::from(keys);
+        if let [Key::Address(ip), Key::Repo(repo)] = &keys[..] {
+            keys.insert(0, Key::AddressInRepo(*ip, repo.clone()));
+        }
         let turn = self.storing.take(&keys, 1, Duration::MAX).await;
         let turn = turn.ok_or_else(busy)?;
         blocking(move || {
