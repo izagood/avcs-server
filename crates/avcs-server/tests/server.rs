@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use avcs_core::identity::{Keypair, PublicKey, generate_keypair, sign_message};
 use avcs_core::{Value, compute_oid, sha256_hex};
 use avcs_server::config::ReadAccess;
-use avcs_server::limits::BODIES;
+use avcs_server::limits::{PLACE_TIME, RECEIVING, SENDING, STOP_TIME, STORING, WAITING, WRITING};
 use avcs_server::repos::Repos;
 use avcs_store::ObjectStore;
 use serde_json::{Value as Json, json};
@@ -50,6 +50,7 @@ fn start_as(data: &Path, root: Keypair, read: ReadAccess) -> Server {
     let roots = [PublicKey::from_pem(&root.public_key).unwrap()];
     let repos = Arc::new(Repos::open(data, &roots).unwrap());
     let served = repos.clone();
+    let proxies = vec!["127.0.0.1".parse().unwrap()];
     let (stop, stopped) = oneshot::channel::<()>();
     let (tell, told) = std::sync::mpsc::channel();
     let thread = thread::spawn(move || {
@@ -57,7 +58,7 @@ fn start_as(data: &Path, root: Keypair, read: ReadAccess) -> Server {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             tell.send(listener.local_addr().unwrap()).unwrap();
             let stop = async { _ = stopped.await };
-            avcs_server::http::serve(listener, served, read, stop)
+            avcs_server::http::serve(listener, served, read, proxies, stop)
                 .await
                 .unwrap();
         });
@@ -274,13 +275,11 @@ fn writes_need_a_member_who_may_write() {
         assert_eq!(s.post("human:r", &a, path, &body).status, 401);
     }
     assert_eq!(s.post("human:r", &reader, "/objects", &body).status, 403);
-    let r = s.post(
-        "human:r",
-        &reader,
-        "/objects/batch",
-        &json!({ "objects": [body] }),
-    );
-    assert_eq!(r.body["results"][0]["status"], "rejected");
+    let heavy = json!({ "objects": vec![json!({}); 100_000] });
+    for body in [json!({ "objects": [body] }), heavy] {
+        let r = s.post("human:r", &reader, "/objects/batch", &body);
+        assert_eq!(r.status, 403);
+    }
     let r = s.post(
         "human:r",
         &reader,
@@ -339,37 +338,270 @@ fn a_credential_works_once_whatever_name_it_gives() {
     }
 }
 
+impl Server {
+    /// Send only a part of a request, as a client with this address behind the proxy.
+    fn begin(&self, address: &str, request: &str) -> TcpStream {
+        let mut s = TcpStream::connect(self.address).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let (line, rest) = request.split_once("\r\n").unwrap();
+        write!(
+            s,
+            "{line}\r\nhost: x\r\nx-forwarded-for: {address}\r\n{rest}"
+        )
+        .unwrap();
+        s
+    }
+
+    /// A write by the root to `repo`, as a client with this address.
+    fn write_from(&self, address: &str, repo: &str, body: &Json) -> String {
+        let body = body.to_string();
+        let auth = credential("root", &self.root, "POST", repo, "/objects", &body);
+        let length = body.len();
+        let request = format!(
+            "POST {repo}/objects HTTP/1.1\r\nauthorization: {auth}\r\ncontent-length: {length}\r\n\r\n{body}"
+        );
+        self.status_from(address, &request)
+    }
+
+    fn status_from(&self, address: &str, request: &str) -> String {
+        let mut s = self.begin(address, request);
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            s.read_exact(&mut byte).unwrap();
+            head.extend(byte);
+        }
+        let head = String::from_utf8(head).unwrap().to_lowercase();
+        let status = head[9..12].to_owned();
+        assert!(status != "503" || head.contains("retry-after: "));
+        status
+    }
+}
+
+const FETCH: &str = "POST /acme/web/objects/fetch HTTP/1.1\r\ncontent-length: 11\r\n\r\n";
+
 #[test]
-fn requests_with_a_body_count_until_they_are_done() {
+fn bodies_of_one_address_leave_places_for_the_others() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    s.enlist("human:a", "proposer");
+    let slow: Vec<_> = (0..RECEIVING.address)
+        .map(|_| s.begin("1.1.1.1", FETCH))
+        .collect();
+    thread::sleep(Duration::from_millis(300));
+    let whole = format!("{FETCH}{{\"oids\":[]}}");
+    assert_eq!(s.status_from("2.2.2.2", &whole), "200");
+    assert_eq!(s.status_from("1.1.1.1", &whole), "503");
+    // Reads without a body go on.
+    let have = "GET /acme/web/have HTTP/1.1\r\n\r\n";
+    assert_eq!(s.status_from("1.1.1.1", have), "200");
+    drop(slow);
+    assert_eq!(s.status_from("1.1.1.1", &whole), "200");
+}
+
+#[test]
+fn a_request_waits_longer_while_its_body_is_not_read() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    s.enlist("human:a", "proposer");
+    let slow: Vec<_> = (0..RECEIVING.address)
+        .map(|_| s.begin("1.1.1.1", FETCH))
+        .collect();
+    thread::sleep(Duration::from_millis(300));
+    thread::scope(|scope| {
+        let whole = format!("{FETCH}{{\"oids\":[]}}");
+        let s = &s;
+        let waits = scope.spawn(move || s.status_from("1.1.1.1", &whole));
+        thread::sleep(PLACE_TIME + Duration::from_secs(1));
+        assert!(!waits.is_finished());
+        drop(slow);
+        assert_eq!(waits.join().unwrap(), "200");
+    });
+}
+
+#[test]
+fn writes_to_one_repository_leave_places_for_the_others() {
     let data = TempDir::new().unwrap();
     let s = start(&data);
     let a = s.enlist("human:a", "proposer");
+    let m = membership("human:a", &a, "proposer", &s.root);
+    let other = || s.write_from("2.2.2.2", "/acme/other", &m);
+    assert_eq!(other(), "200");
     let op = operation("human:a", 1);
     let store = ObjectStore::new(data.path().join("acme/web"));
     store.put(&op.clone().into()).unwrap();
     // Choosing between two copies waits for this lock.
     let lock = store.lock("pack", &Default::default()).unwrap();
     let op = signed(op, "human:a", &a);
+    let write = |n| s.write_from(&format!("3.3.3.{n}"), REPO, &op);
     thread::scope(|scope| {
-        let write = || s.post("human:a", &a, "/objects", &op).status;
-        let waiting: Vec<_> = (0..BODIES).map(|_| scope.spawn(write)).collect();
-        let ask = || s.send("POST", "/acme/web/objects/fetch", None, r#"{"oids":[]}"#);
-        let begin = Instant::now();
-        let mut r = ask();
-        while r.status == 200 && begin.elapsed() < Duration::from_secs(5) {
-            thread::sleep(Duration::from_millis(20));
-            r = ask();
-        }
-        // Reads without a body go on.
-        assert_eq!(s.get("/have").status, 200);
+        let write = &write;
+        let waiting: Vec<_> = (0..WRITING.repo + 4)
+            .map(|n| scope.spawn(move || write(n)))
+            .collect();
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(other(), "200");
+        thread::sleep(PLACE_TIME);
         drop(lock);
-        assert_eq!(r.status, 503);
-        assert!(r.head.contains("retry-after: 1"));
-        for w in waiting {
-            assert!(matches!(w.join().unwrap(), 200 | 503));
-        }
-        assert_eq!(ask().status, 200);
+        let got: Vec<_> = waiting.into_iter().map(|w| w.join().unwrap()).collect();
+        let count = |status| got.iter().filter(|s| *s == status).count();
+        assert_eq!((count("200"), count("503")), (WRITING.repo, 4));
+        assert_eq!(write(0), "200");
     });
+}
+
+#[test]
+fn writes_of_one_address_leave_places_for_the_others() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let m = membership("human:a", &a, "proposer", &s.root);
+    let op = operation("human:a", 1);
+    let better = signed(op.clone(), "human:a", &a);
+    let repos = ["/acme/one", "/acme/two"];
+    let stores = repos.map(|repo| {
+        assert_eq!(s.write_from("1.1.1.1", repo, &m), "200");
+        let store = ObjectStore::new(data.path().join(&repo[1..]));
+        store.put(&op.clone().into()).unwrap();
+        store
+    });
+    // Choosing between two copies waits for these locks.
+    let locks = stores
+        .each_ref()
+        .map(|store| store.lock("pack", &Default::default()).unwrap());
+    let write = |repo| s.write_from("1.1.1.1", repo, &better);
+    thread::scope(|scope| {
+        let write = &write;
+        let waiting: Vec<_> = (0..2 * WRITING.repo)
+            .map(|n| scope.spawn(move || write(repos[n % 2])))
+            .collect();
+        thread::sleep(Duration::from_secs(1));
+        let begin = Instant::now();
+        assert_eq!(s.write_from("2.2.2.2", REPO, &m), "200");
+        assert!(begin.elapsed() < PLACE_TIME);
+        drop(locks);
+        for w in waiting {
+            assert_eq!(w.join().unwrap(), "200");
+        }
+    });
+}
+
+#[test]
+fn writes_of_one_address_to_many_repositories_leave_places_for_the_others() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let m = membership("human:a", &a, "proposer", &s.root);
+    let op = operation("human:a", 1);
+    let better = signed(op.clone(), "human:a", &a);
+    let repos: Vec<_> = (0..STORING.total + 2)
+        .map(|n| format!("/acme/r{n}"))
+        .collect();
+    let stores: Vec<_> = repos
+        .iter()
+        .map(|repo| {
+            assert_eq!(s.write_from("1.1.1.1", repo, &m), "200");
+            let store = ObjectStore::new(data.path().join(&repo[1..]));
+            store.put(&op.clone().into()).unwrap();
+            store
+        })
+        .collect();
+    // Choosing between two copies waits for these locks.
+    let locks: Vec<_> = stores
+        .iter()
+        .map(|store| store.lock("pack", &Default::default()).unwrap())
+        .collect();
+    let write = |repo: &str| s.write_from("1.1.1.1", repo, &better);
+    thread::scope(|scope| {
+        let write = &write;
+        let mut waiting = Vec::new();
+        for repo in &repos {
+            waiting.push(scope.spawn(move || write(repo)));
+            // One after the other, so that the last ones are those that wait for a place.
+            thread::sleep(Duration::from_millis(100));
+        }
+        thread::sleep(Duration::from_millis(500));
+        // To a new repository, and to one that the first address waits to write to.
+        for repo in [REPO, &repos[STORING.total + 1]] {
+            let begin = Instant::now();
+            assert_eq!(s.write_from("2.2.2.2", repo, &intent("x")), "200", "{repo}");
+            assert!(begin.elapsed() < PLACE_TIME, "{repo}");
+        }
+        drop(locks);
+        for w in waiting {
+            assert_eq!(w.join().unwrap(), "200");
+        }
+    });
+}
+
+#[test]
+fn waiters_of_one_address_leave_places_for_the_others() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    s.enlist("human:a", "proposer");
+    let wait = "GET /acme/web/events?since=1&timeoutMs=20000 HTTP/1.1\r\n\r\n";
+    let _waiting: Vec<_> = (0..WAITING.address)
+        .map(|_| s.begin("1.1.1.1", wait))
+        .collect();
+    thread::sleep(Duration::from_millis(500));
+    let look = "GET /acme/web/events?since=1&timeoutMs=10 HTTP/1.1\r\n\r\n";
+    assert_eq!(s.status_from("1.1.1.1", look), "503");
+    assert_eq!(s.status_from("2.2.2.2", look), "200");
+}
+
+#[test]
+fn a_large_answer_that_nobody_takes_uses_the_share_of_its_address() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let large = json!({ "type": "blob", "data": "eHh4".repeat(1_900_000), "encoding": "base64" });
+    assert_eq!(s.post("human:a", &a, "/objects", &large).status, 200);
+    let get = format!("GET /acme/web/objects/{} HTTP/1.1\r\n\r\n", oid(&large));
+    let n = SENDING.address * 1024 / 7_600_000;
+    let _held: Vec<_> = (0..n).map(|_| s.begin("1.1.1.1", &get)).collect();
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(s.status_from("1.1.1.1", &get), "503");
+    assert_eq!(s.status_from("2.2.2.2", &get), "200");
+    let small = "GET /acme/web/have HTTP/1.1\r\n\r\n";
+    assert_eq!(s.status_from("1.1.1.1", small), "200");
+    assert_eq!(
+        s.get(&format!("/objects/{}", oid(&large))).body["data"],
+        large["data"]
+    );
+}
+
+#[test]
+fn a_body_that_takes_much_memory_is_refused() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let heavy = json!({ "type": "x", "list": vec![json!({ "": 0 }); 60_000] });
+    for (path, body) in [
+        ("/objects", heavy.clone()),
+        ("/objects/batch", json!({ "objects": [heavy] })),
+    ] {
+        let r = s.post("human:a", &a, path, &body);
+        assert_eq!((r.status, &r.body["limit"]), (413, &json!("bodyMemory")));
+    }
+    // A list of as many oids as fit in a body.
+    let list: Vec<_> = (0..180_000)
+        .map(|n| format!("operation_{n:032x}"))
+        .collect();
+    let long = json!({ "type": "x", "list": list });
+    assert_eq!(s.post("human:a", &a, "/objects", &long).status, 200);
+    let got = s.get(&format!("/objects/{}", oid(&long))).body;
+    assert_eq!(got["list"], long["list"]);
+}
+
+#[test]
+fn the_server_ends_with_a_request_that_is_never_finished() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let _half = s.begin("1.1.1.1", "GET /acme/web/have HTTP/1.1\r\nx-more: ");
+    thread::sleep(Duration::from_millis(200));
+    let begin = Instant::now();
+    drop(s);
+    assert!(begin.elapsed() < STOP_TIME + Duration::from_secs(5));
 }
 
 #[test]

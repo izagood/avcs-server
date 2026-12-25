@@ -13,16 +13,19 @@ publish = false
 avcs-core = { git = "https://github.com/izagood/avcs", rev = "f39d7d8ec3232c8522dbed149e8dae695d7a1224" }
 avcs-store = { git = "https://github.com/izagood/avcs", rev = "f39d7d8ec3232c8522dbed149e8dae695d7a1224" }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 time = { version = "0.3", features = ["parsing"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "parsing"] }
+tokio = { version = "1", features = ["test-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"

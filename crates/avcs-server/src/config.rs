@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 use avcs_core::identity::PublicKey;
 
+use crate::connection::Network;
+
 /// Who may read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadAccess {
@@ -26,6 +28,8 @@ pub struct Config {
     pub roots: Vec<PublicKey>,
     /// Who may read.
     pub read: ReadAccess,
+    /// The proxies in front, which tell who the client is.
+    pub proxies: Vec<Network>,
     /// Pack a repository that has this many loose objects. `None`: never.
     pub pack_after: Option<usize>,
 }
@@ -54,6 +58,12 @@ impl Config {
             Some("members") => ReadAccess::Members,
             Some(v) => return Err(format!("AVCS_SERVER_READ is public or members, not {v}")),
         };
+        let proxies = var("AVCS_SERVER_PROXIES").unwrap_or_default();
+        let proxies = proxies.split(',').filter(|p| !p.trim().is_empty());
+        let proxies = proxies
+            .map(|p| p.trim().parse())
+            .collect::<Result<_, String>>()
+            .map_err(|e| format!("AVCS_SERVER_PROXIES: {e}"))?;
         let pack_after = match var("AVCS_SERVER_PACK_AFTER") {
             None => 1000,
             Some(n) => n
@@ -70,6 +80,7 @@ impl Config {
             listen: SocketAddr::new(host, port),
             roots: root_keys(&pem).map_err(|e| format!("{file}: {e}"))?,
             read,
+            proxies,
             pack_after: Some(pack_after).filter(|n| *n > 0),
         })
     }
@@ -117,6 +128,9 @@ mod tests {
             (c.listen.port(), c.roots.len(), c.read, c.pack_after),
             (8420, 2, ReadAccess::Public, Some(1000))
         );
+        assert!(c.proxies.is_empty());
+        let two = read(&[("AVCS_SERVER_PROXIES", "127.0.0.1, 10.0.0.0/8")]).unwrap();
+        assert_eq!(two.proxies.len(), 2);
         let never = read(&[("AVCS_SERVER_PACK_AFTER", "0")]).unwrap();
         assert_eq!(never.pack_after, None);
         assert!(read(&[("AVCS_SERVER_GATED", "1")]).is_ok());
@@ -126,6 +140,7 @@ mod tests {
             ("AVCS_SERVER_GATED", "0"),
             ("AVCS_SERVER_READ", "all"),
             ("AVCS_SERVER_PACK_AFTER", "x"),
+            ("AVCS_SERVER_PROXIES", "127.0.0.1, proxy"),
             ("HOST", "x"),
             ("PORT", "x"),
         ] {

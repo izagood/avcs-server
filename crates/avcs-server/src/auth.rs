@@ -109,6 +109,8 @@ impl Credential {
 /// Why a credential that verifies is still not accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Spent {
+    /// It is not fresh any more: the body took too long.
+    Late,
     /// It was used before.
     Used,
     /// Its key used too many lately.
@@ -148,8 +150,12 @@ impl Share {
 }
 
 impl Nonces {
-    /// Take note of a credential, once. `key` is the one that verified it.
+    /// Take note of a credential, once. `key` is the one that verified it. `now` is the time
+    /// at which it is used.
     pub fn spend(&mut self, c: &Credential, key: &PublicKey, now: i64) -> Result<(), Spent> {
+        if (now - c.at).abs() > WINDOW_MS {
+            return Err(Spent::Late);
+        }
         if self.total >= NONCES {
             for share in self.keys.values_mut() {
                 self.total -= share.forget(now);
@@ -234,7 +240,10 @@ mod tests {
         assert_eq!(nonces.spend(&c, &key, now), Ok(()));
         assert_eq!(nonces.spend(&c, &key, now), Err(Spent::Used));
         assert_eq!(nonces.spend(&c, &key, now + 8 * 60_000), Err(Spent::Used));
-        assert_eq!(nonces.spend(&c, &key, now + 10 * 60_000), Ok(()));
+        // Nor when it is forgotten.
+        for late in [9 * 60_000 + 1, 10 * 60_000] {
+            assert_eq!(nonces.spend(&c, &key, now + late), Err(Spent::Late));
+        }
         assert_eq!(nonces.total, 1);
     }
 

@@ -9,17 +9,21 @@
 //! - [`repo`]: one repository, as plain functions from request to [`Answer`](answer::Answer)
 //! - [`repos`]: all repositories under the data directory, and how they are opened
 //! - [`upkeep`]: packing, and what a revocation leaves behind
+//! - [`places`], [`weight`], [`connection`]: what keeps one client from using up the server
 //! - [`http`]: the axum binding
 
 pub mod answer;
 pub mod auth;
 pub mod config;
+pub mod connection;
 pub mod http;
 pub mod limits;
 pub mod members;
+pub mod places;
 pub mod repo;
 pub mod repos;
 pub mod upkeep;
+pub mod weight;
 
 /// Write a line to the log, which is standard error.
 pub(crate) fn log(level: &str, message: std::fmt::Arguments<'_>) {

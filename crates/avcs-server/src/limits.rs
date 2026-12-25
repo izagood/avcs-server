@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use crate::places::Share;
+
 /// Bytes in the body of a write. Advertised as `batchMaxBytes`.
 pub const BODY_BYTES: usize = 8 * 1024 * 1024;
 /// Bytes in the body of `POST /objects/fetch`, which needs no login: enough for the longest list.
@@ -28,11 +30,72 @@ pub const LANDED_NAMES: usize = 4096;
 pub const LANDED_TOTAL: usize = 65_536;
 /// Bytes in one landed name.
 pub const LANDED_NAME_BYTES: usize = 256;
-/// Requests with a body at once, from receiving it until they are done.
-pub const BODIES: usize = 64;
-/// How long another one waits for a place before it is asked to try again.
-pub const PLACE_TIME: Duration = Duration::from_secs(5);
+/// Bytes of memory that the JSON of a write may take once it is parsed, by a rough estimate; see
+/// [`weight`](crate::weight). Lists of oids that fill a whole body take about 18 MiB.
+pub const BODY_MEMORY: usize = 32 * 1024 * 1024;
+
+/// Bodies that are received at once. Whoever sends one waits here until it can be worked on.
+pub const RECEIVING: Share = Share {
+    total: 64,
+    address: 16,
+    repo: 48,
+};
+/// Writes that are received and wait for their turn in the repository, or have it.
+/// One address has enough to keep its share of [`STORING`] at work.
+pub const WRITING: Share = Share {
+    total: 32,
+    address: 8,
+    repo: 16,
+};
+/// Writes that are parsed and stored at once. Each may take some four times [`BODY_MEMORY`].
+pub const STORING: Share = Share {
+    total: 4,
+    address: 2,
+    // Writes to one repository rely on being alone.
+    repo: 1,
+};
+/// Reads that work at once.
+pub const READING: Share = Share {
+    total: 8,
+    address: 4,
+    repo: 6,
+};
+/// KiB of answers that wait to be sent, not counting small ones.
+pub const SENDING: Share = Share {
+    total: 256 * 1024,
+    address: 64 * 1024,
+    repo: 192 * 1024,
+};
+/// Up to this many bytes an answer is small: it goes into the buffer of its connection.
+pub const SMALL_ANSWER: usize = 64 * 1024;
 /// `GET /events` requests waiting at once.
-pub const WAITERS: usize = 1024;
-/// How long a body may take to arrive.
-pub const BODY_TIME: Duration = Duration::from_secs(60);
+pub const WAITING: Share = Share {
+    total: 1024,
+    address: 128,
+    repo: 1024,
+};
+/// How long a request waits for a place before it is asked to try again.
+pub const PLACE_TIME: Duration = Duration::from_secs(5);
+/// The same for a request whose body is not read yet: it takes nothing but its connection, and
+/// many may come from one address at once.
+pub const BODY_PLACE_TIME: Duration = Duration::from_secs(8);
+/// The same for those who waited for news and have to look what it is.
+pub const WAKE_TIME: Duration = Duration::from_secs(30);
+
+/// Connections at once. More wait until one ends.
+pub const CONNECTIONS: usize = 4096;
+/// Bytes of a request before its body, and of an answer on its way.
+pub const HEAD_BYTES: usize = 64 * 1024;
+/// How long a connection may take for that, or be idle. Longer than proxies keep idle ones, which
+/// is a minute as a rule, so that none is closed while a proxy is about to use it.
+pub const HEAD_TIME: Duration = Duration::from_secs(75);
+/// How long a body may take to arrive, and in addition for each [`BODY_RATE`] bytes of it.
+pub const BODY_TIME: Duration = Duration::from_secs(10);
+/// Bytes of a body that have to arrive in a second.
+pub const BODY_RATE: usize = 128 * 1024;
+/// Whoever takes less than [`SEND_BYTES`] of an answer in this time is cut off.
+pub const SEND_TIME: Duration = Duration::from_secs(30);
+/// See [`SEND_TIME`]: 16 KiB in a second.
+pub const SEND_BYTES: usize = 16 * 1024 * 30;
+/// How long requests may go on after the server was told to stop.
+pub const STOP_TIME: Duration = Duration::from_secs(10);
