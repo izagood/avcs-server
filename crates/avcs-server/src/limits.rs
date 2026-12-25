@@ -132,6 +132,7 @@ pub const FOLDS_WAITING: Share = Share {
 };
 /// How long each of them waits: longer than a reduction may take.
 pub const FOLD_WAIT: Duration = Duration::from_secs(45);
+const _: () = assert!(FOLD_WAIT.as_secs() > FOLD_TIME.as_secs() + FOLD_GRACE.as_secs());
 /// Bytes of a reduction that is held while the view is reduced again.
 pub const FOLD_SPARE: usize = 64 * 1024 * 1024;
 /// Bytes of reductions that are kept. The largest one fits.

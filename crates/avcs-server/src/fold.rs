@@ -473,14 +473,19 @@ impl Repo {
         if outcome.result.is_err() && notes.is_empty() {
             return outcome;
         }
-        let digest = sha256_hex(format!("{notes:?}"));
-        let old = lock(&self.told).insert(view.to_owned(), digest.clone());
-        if old.as_ref() != Some(&digest) {
+        if self.is_news(view, &notes) {
             for (level, note) in notes {
                 crate::log(level, format_args!("{}: view {view}: {note}", self.name()));
             }
         }
         outcome
+    }
+
+    /// Whether the log did not say just this about `view` the last time. From now on it did.
+    fn is_news(&self, view: &str, notes: &[(&'static str, String)]) -> bool {
+        let digest = sha256_hex(format!("{notes:?}"));
+        let old = lock(&self.told).insert(view.to_owned(), digest.clone());
+        old != Some(digest)
     }
 }
 
@@ -777,21 +782,18 @@ mod tests {
     fn the_log_says_the_same_only_once() {
         let dir = tempfile::tempdir().unwrap();
         let repo = repo(dir.path());
-        let told = || lock(&repo.told).get("main").cloned();
         let op = write(&repo, "a", &"x".repeat(1000), &[]);
         let fold = || fold_view_until(&repo.store, "main", &FoldOptions::default(), &|| false);
         let notes = notes_of(&fold().unwrap());
         assert!(notes[0].1.contains(&op) && notes[0].1.len() < 200);
         repo.reduce("main", &|| false).unwrap();
-        let first = told();
+        assert!(!repo.is_news("main", &notes) && repo.is_news("other", &notes));
         write(&repo, "b", "put_file", &[]);
         assert_eq!(notes_of(&fold().unwrap()), notes);
-        repo.reduce("main", &|| false).unwrap();
-        assert_eq!(told(), first);
         write(&repo, "c", "put_file", &[ABSENT]);
         assert_ne!(notes_of(&fold().unwrap()), notes);
         repo.reduce("main", &|| false).unwrap();
-        assert_ne!(told(), first);
+        assert!(repo.is_news("main", &notes));
     }
 
     #[test]

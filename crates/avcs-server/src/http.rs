@@ -829,7 +829,7 @@ mod tests {
     async fn one_view_is_reduced_at_a_time_and_only_so_many_wait() {
         let data = tempfile::tempdir().unwrap();
         let repos = Arc::new(Repos::open(data.path(), &[]).unwrap());
-        let (_tell, stopping) = watch::channel(false);
+        let (tell, stopping) = watch::channel(false);
         let server = Arc::new(Server {
             repos: repos.clone(),
             read: ReadAccess::Public,
@@ -897,12 +897,21 @@ mod tests {
         assert_eq!(made.status, 200);
         let shared = after.await.unwrap();
         assert_eq!(shared.body.as_ptr(), made.body.as_ptr());
-        let _turn = server
+        let turn = server
             .folds
             .line
             .take(way(9).address, Key::Repo("c/d".into()), FOLD_WAIT)
             .await
             .unwrap();
         assert_eq!(ask(2).await, made);
+        drop(turn);
+        // What the end of the server cut off is not held against the view.
+        let intent = json!({ "type": "intent", "title": "x" });
+        repo.store.put(&intent.into()).unwrap();
+        tell.send(true).unwrap();
+        let cut_off = ask(2).await;
+        assert_eq!((cut_off.status, cut_off.retry_after), (503, Some(5)));
+        tell.send(false).unwrap();
+        assert_eq!(ask(2).await.status, 200);
     }
 }
