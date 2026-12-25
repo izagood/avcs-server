@@ -10,6 +10,7 @@
 //! - `fold`: the state of a view, and what is kept of it
 //! - [`repos`]: all repositories under the data directory, and how they are opened
 //! - [`upkeep`]: packing, and what a revocation leaves behind
+//! - `usage`: how much each member takes up
 //! - [`places`], [`weight`], [`connection`]: what keeps one client from using up the server
 //! - [`http`]: the axum binding
 
@@ -26,6 +27,7 @@ pub mod places;
 pub mod repo;
 pub mod repos;
 pub mod upkeep;
+mod usage;
 pub mod weight;
 
 /// Write the first few of `lines` to the log, and how many more there are: others may have sent

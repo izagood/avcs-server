@@ -137,9 +137,17 @@ const _: () = assert!(FOLD_WAIT.as_secs() > FOLD_TIME.as_secs() + FOLD_GRACE.as_
 pub const FOLD_SPARE: usize = 64 * 1024 * 1024;
 /// Bytes of reductions that are kept. The largest one fits.
 pub const FOLDS_KEPT_BYTES: usize = 384 * 1024 * 1024;
-/// Bytes of memory that the evidence of one member in a repository may take, by an estimate: a
-/// third of what a reduction takes on. A usual piece takes about 4 KiB.
-pub const MEMBER_EVIDENCE: u64 = 512 * 1024 * 1024;
+/// Bytes of memory that what one member signed in a repository may take, by an estimate: a third of
+/// what a reduction takes on. Operations that were built on the same ones share that list.
+pub const MEMBER_BYTES: u64 = 512 * 1024 * 1024;
+/// Operations of one member in a repository. To be raised with the limit of a reduction.
+pub const MEMBER_OPERATIONS: u64 = 50_000;
+/// How many operations those of one member may name as what they were built on, counting each time.
+pub const MEMBER_DEPS: u64 = 30_000_000;
+/// Operations that one names as what it was built on.
+pub const OPERATION_DEPS: usize = 16_384;
+/// Bytes that each of them takes in a reduction. To be changed with the crates that reduce.
+pub const OPERATION_DEP_BYTES: u64 = 140;
 
 /// Connections at once. More wait until one ends.
 pub const CONNECTIONS: usize = 4096;
