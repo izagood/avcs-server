@@ -13,6 +13,8 @@ use avcs_core::identity::PublicKey;
 use avcs_core::{Value, compute_oid};
 use avcs_store::{ObjectStore, StoreError};
 
+use crate::errors::Failure;
+
 /// What a member may do. Each role includes the ones before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
@@ -374,9 +376,9 @@ pub(crate) fn see_to_revocations(
     store: &ObjectStore,
     roots: &[PublicKey],
     revocations: &[String],
-) -> Result<(), StoreError> {
+) -> Result<(), Failure> {
     for oid in revocations {
-        let m = store.get(oid)?;
+        let m = store.get(oid).map_err(Failure::of_memberships)?;
         let is_signed = signature("membership", &m).is_some_and(|(content, _)| content == *oid)
             && is_endorsed(roots, &m);
         if !is_signed {
@@ -387,11 +389,11 @@ pub(crate) fn see_to_revocations(
 }
 
 /// That a membership is not there any more.
-pub(crate) fn gone(oid: &str) -> StoreError {
-    StoreError::Corrupt {
+pub(crate) fn gone(oid: &str) -> Failure {
+    Failure::of_memberships(StoreError::Corrupt {
         oid: oid.to_owned(),
         reason: "it was there before, and is not any more".into(),
-    }
+    })
 }
 
 /// [`Members`], read again when the object log tells of another membership. It does so also when
@@ -423,11 +425,13 @@ impl Watched {
         store: &ObjectStore,
         roots: &[PublicKey],
         decided: &Decided,
-    ) -> Result<Arc<Members>, StoreError> {
+    ) -> Result<Arc<Members>, Failure> {
         let path = store.root().join("objlog");
-        let io = |source| StoreError::Io {
-            path: path.clone(),
-            source,
+        let io = |source| {
+            Failure::of_memberships(StoreError::Io {
+                path: path.clone(),
+                source,
+            })
         };
         let (mut len, mut news) = (0, true);
         match File::open(&path) {
@@ -453,7 +457,8 @@ impl Watched {
         let members = match self.members.take() {
             Some(members) => members,
             None => {
-                let members = Members::load(store, roots, decided)?;
+                let members =
+                    Members::load(store, roots, decided).map_err(Failure::of_memberships)?;
                 let is_there = |oid: &&String| members.revoked.binary_search(oid).is_ok();
                 if let Some(oid) = self.revoked.iter().find(|oid| !is_there(oid)) {
                     return Err(gone(oid));

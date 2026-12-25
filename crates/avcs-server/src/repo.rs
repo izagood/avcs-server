@@ -24,6 +24,7 @@ use tokio::sync::watch;
 
 use crate::answer::{Answer, UNUSABLE};
 use crate::auth::{Credential, Nonces, Signed, Spent};
+use crate::errors::Failure;
 use crate::limits::{
     BATCH_OBJECTS, BODY_MEMORY, FETCH_BYTES, FETCH_OIDS, LANDED_NAME_BYTES, LANDED_NAMES,
     LANDED_TOTAL, MEMBERSHIPS, OPERATION_DEPS, OTHER_COPIES, OTHER_COPIES_PER_MINUTE, REDACTIONS,
@@ -201,7 +202,7 @@ impl Repo {
         store: ObjectStore,
         roots: Vec<PublicKey>,
         decided: Decided,
-    ) -> Result<Self, StoreError> {
+    ) -> Result<Self, Failure> {
         let repo = Self {
             store,
             roots,
@@ -227,7 +228,7 @@ impl Repo {
         if let Some(first) = done.damaged.first.into_iter().next() {
             // What it says to evict may still be there.
             let (oid, reason) = (first.oid, first.reason);
-            return Err(StoreError::Corrupt { oid, reason });
+            return Err(StoreError::Corrupt { oid, reason }.into());
         }
         // Otherwise it is counted later, as it may take a while.
         if repo.countable()?.is_empty() {
@@ -245,14 +246,14 @@ impl Repo {
     /// after everything of a request is stored, as who is an admin may depend on it, and for
     /// whoever does not hold `writing`. If a revocation is not there any more, this fails and
     /// evicts nothing.
-    fn redact(&self) -> Result<Redactions, StoreError> {
+    fn redact(&self) -> Result<Redactions, Failure> {
         self.redact_after(|| ())
     }
 
     /// [`redact`](Self::redact), calling `loaded` whenever the memberships were read.
-    fn redact_after(&self, mut loaded: impl FnMut()) -> Result<Redactions, StoreError> {
+    fn redact_after(&self, mut loaded: impl FnMut()) -> Result<Redactions, Failure> {
         let mut load = || {
-            let roster = Roster::load(&self.store);
+            let roster = Roster::load(&self.store).map_err(Failure::of_memberships);
             loaded();
             roster
         };
@@ -272,9 +273,9 @@ impl Repo {
                 }
             }
             // Another program stores one after the other.
-            Err(StoreError::LockTimeout("memberships".into()))
+            Err(StoreError::LockTimeout("memberships".into()).into())
         };
-        let (_alone, done) = attempts().inspect_err(|_| lock(&self.members).forget())?;
+        let (_alone, done) = attempts().inspect_err(|_: &Failure| lock(&self.members).forget())?;
         if done.applied > 0 {
             // Nobody else writes or packs, so whatever is temporary is of a writer that is gone,
             // and may hold what was just redacted.
@@ -307,10 +308,10 @@ impl Repo {
 
     /// Apply the redactions by `roster`, for whoever holds `writing`. `None` if it lacks a
     /// membership that is there by now; nothing was changed then.
-    fn redact_by(&self, roster: &Roster) -> Result<Option<Redactions>, StoreError> {
+    fn redact_by(&self, roster: &Roster) -> Result<Option<Redactions>, Failure> {
         // Before asking whether the list is current: then one that it lacks was there before.
         let known = lock(&self.members).revoked().to_vec();
-        if !roster.is_current()? {
+        if !roster.is_current().map_err(Failure::of_memberships)? {
             return Ok(None);
         }
         let there = roster.revocations();
@@ -321,13 +322,13 @@ impl Repo {
             // Whoever asks who is a member goes by the same revocations from now on.
             lock(&self.members).forget();
         }
-        roster.apply_redactions()
+        Ok(roster.apply_redactions()?)
     }
 
     /// Compare all copies of each object that needs a signature, if memberships came in, and see to
     /// it that the best one is read. This can take long and does not keep others from writing.
     /// Tells whether an object may have lost its signature.
-    pub(crate) fn compare_copies(&self) -> Result<bool, StoreError> {
+    pub(crate) fn compare_copies(&self) -> Result<bool, Failure> {
         if !self.compare.swap(false, Ordering::Relaxed) {
             return Ok(false);
         }
@@ -338,7 +339,8 @@ impl Repo {
         }
         // Until all of it succeeds, it is still to be done. A request that applies a redaction may
         // take a temporary file away from this.
-        let result = self.store.compare_copies().and_then(|done| {
+        let result = self.store.compare_copies().map_err(Failure::from);
+        let result = result.and_then(|done| {
             if done.replaced > 0 {
                 // One of them may be a redaction that counts now.
                 self.redact()?;
@@ -397,7 +399,7 @@ impl Repo {
 
     /// Count what was there at the start, if that is not done yet. Writes go on meanwhile, and are
     /// added to it. What cannot be used counts nothing.
-    pub(crate) fn count_usage(&self) -> Result<(), StoreError> {
+    pub(crate) fn count_usage(&self) -> Result<(), Failure> {
         let (is_first, there, members) = {
             let _alone = lock(&self.writing);
             if lock(&self.usage).is_complete() {
@@ -433,7 +435,7 @@ impl Repo {
         crate::log_first("warning", &self.name(), damaged.into_iter());
         lock(&self.usage).end(unread);
         // Said once, however often it is tried.
-        error.filter(|_| is_first).map_or(Ok(()), Err)
+        error.filter(|_| is_first).map_or(Ok(()), |e| Err(e.into()))
     }
 
     /// Add something new to what its member has, if there is room for it.
@@ -460,7 +462,7 @@ impl Repo {
     }
 
     /// Who signed the most operations, for the log.
-    pub(crate) fn most_operations(&self) -> Result<Vec<String>, StoreError> {
+    pub(crate) fn most_operations(&self) -> Result<Vec<String>, Failure> {
         let members = self.members()?;
         let usage = lock(&self.usage);
         if !usage.is_counted() {
@@ -474,7 +476,7 @@ impl Repo {
     }
 
     /// How the repository is, for `/version`: what an operator or a member may have to look after.
-    pub(crate) fn state(&self) -> Result<Json, StoreError> {
+    pub(crate) fn state(&self) -> Result<Json, Failure> {
         Ok(json!({
             "packFailed": self.pack_failed(),
             "unappliedRedactions": lock(&self.unapplied).count,
@@ -490,13 +492,13 @@ impl Repo {
     }
 
     /// The members as of now.
-    pub fn members(&self) -> Result<Arc<Members>, StoreError> {
+    pub fn members(&self) -> Result<Arc<Members>, Failure> {
         lock(&self.members).get(&self.store, &self.roots, &self.decided)
     }
 
     /// Fail if a revocation that was there is not there any more, or not as a root signed it. This
     /// keeps nobody else from asking who is a member.
-    pub(crate) fn see_to_revocations(&self) -> Result<(), StoreError> {
+    pub(crate) fn see_to_revocations(&self) -> Result<(), Failure> {
         see_to_revocations(&self.store, &self.roots, &self.members()?.revoked)
     }
 
@@ -1392,6 +1394,7 @@ pub(crate) fn is_oid(oid: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::errors::Kind;
     use crate::limits::{MEMBER_BYTES, MEMBER_DEPS, MEMBER_OPERATIONS};
     use crate::usage::memory;
     use std::cell::Cell;
@@ -2132,12 +2135,55 @@ mod tests {
         let file = files.find(|f| f.exists()).unwrap();
         let bytes = std::fs::read(&file).unwrap();
         std::fs::remove_file(&file).unwrap();
-        assert!(matches!(repo.redact(), Err(StoreError::Corrupt { .. })));
+        let failed = repo.redact().unwrap_err();
+        assert!(matches!(failed.error, StoreError::Corrupt { .. }));
+        assert_eq!(failed.kind, Kind::Membership);
         assert!(!is_evicted(&repo, &blob));
         repo.members().unwrap_err();
         std::fs::write(&file, &bytes).unwrap();
         assert_eq!(repo.redact().unwrap().refused.len(), 1);
         assert_eq!(repo.members().unwrap().revoked.len(), 1);
+    }
+
+    #[test]
+    fn a_redaction_tells_what_is_wrong_with_the_members() {
+        use std::os::unix::fs::PermissionsExt;
+        let file_of = |repo: &Repo, oid: &str| {
+            let shards = std::fs::read_dir(repo.store.root().join("objects")).unwrap();
+            let mut files = shards.map(|s| s.unwrap().path().join(format!("{oid}.json")));
+            files.find(|f| f.exists()).unwrap()
+        };
+        // Before the list is read, and after it.
+        for at in [0, 1] {
+            for (is_damaged, kind) in [(true, Kind::Membership), (false, Kind::Check)] {
+                let dir = tempfile::tempdir().unwrap();
+                let (repo, revocation, blob, _) = with_redaction(dir.path());
+                let spoil = || {
+                    let oid = repo.store.put(&revocation).unwrap();
+                    let file = file_of(&repo, &oid);
+                    match is_damaged {
+                        true => std::fs::write(&file, "{").unwrap(),
+                        false => {
+                            let nobody = std::fs::Permissions::from_mode(0o000);
+                            std::fs::set_permissions(&file, nobody).unwrap();
+                        }
+                    }
+                };
+                if at == 0 {
+                    spoil();
+                }
+                let mut loads = 0;
+                let failed = repo.redact_after(|| {
+                    loads += 1;
+                    if loads == at {
+                        spoil();
+                    }
+                });
+                assert_eq!(failed.unwrap_err().kind, kind, "{at}, {is_damaged}");
+                assert_eq!(loads, 1);
+                assert!(!is_evicted(&repo, &blob));
+            }
+        }
     }
 
     #[test]
@@ -2164,7 +2210,8 @@ mod tests {
             let key = generate_keypair().unwrap();
             repo.store.put(&member("n", &key, &root, None)).unwrap();
         });
-        assert!(matches!(failed, Err(StoreError::LockTimeout(_))));
+        let failed = failed.unwrap_err();
+        assert!(matches!(failed.error, StoreError::LockTimeout(_)));
         assert!(repo.writing.try_lock().is_ok());
         repo.members().unwrap();
     }

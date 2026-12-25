@@ -23,7 +23,7 @@ use crate::answer::Answer;
 use crate::auth::{Credential, Nonces, Signed, now};
 use crate::config::ReadAccess;
 use crate::connection::{self, Doubt, Network, client};
-use crate::errors::Errors;
+use crate::errors::{Errors, Kind};
 use crate::fold::{Folds, Reduced, not_modified, stopped};
 use crate::limits::{
     ASKING, BODY_BYTES, BODY_PLACE_TIME, BODY_RATE, BODY_TIME, FETCH_BODY_BYTES, FOLD_AGAIN,
@@ -249,15 +249,15 @@ impl Server {
         let (errors, name) = (self.errors.clone(), repo.to_owned());
         let work = move || {
             f().map_err(|mut answer| {
-                if let Some(why) = answer.fault.take() {
-                    errors.tell(&name, &why);
+                if let Some((kind, why)) = answer.fault.take() {
+                    errors.tell(&name, kind, &why);
                 }
                 answer
             })
         };
         tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| {
             // Where it panicked is in the log already.
-            self.errors.tell(repo, "a request failed");
+            self.errors.tell(repo, Kind::Other, "a request failed");
             Err(Answer::error(500, "internal error"))
         })
     }
