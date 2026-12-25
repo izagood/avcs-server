@@ -557,6 +557,22 @@ fn bodies_that_need_no_login_leave_places_for_writes() {
 }
 
 #[test]
+fn bodies_of_a_few_addresses_leave_places_in_their_repository() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    s.enlist("human:a", "proposer");
+    let slow: Vec<_> = (0..8 * ASKING.address)
+        .map(|n| s.begin(&format!("1.1.1.{}", n / ASKING.address), FETCH))
+        .collect();
+    thread::sleep(Duration::from_millis(300));
+    let begin = Instant::now();
+    let whole = format!("{FETCH}{{\"oids\":[]}}");
+    assert_eq!(s.status_from("2.2.2.2", &whole), "200");
+    assert!(begin.elapsed() < PLACE_TIME);
+    drop(slow);
+}
+
+#[test]
 fn a_fetch_from_no_repository_is_answered_before_its_body() {
     let data = TempDir::new().unwrap();
     let s = start(&data);
