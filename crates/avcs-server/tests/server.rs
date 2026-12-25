@@ -352,11 +352,29 @@ impl Server {
         s
     }
 
+    /// A write by the root to `repo`, as a client with this address.
+    fn write_from(&self, address: &str, repo: &str, body: &Json) -> String {
+        let body = body.to_string();
+        let auth = credential("root", &self.root, "POST", repo, "/objects", &body);
+        let length = body.len();
+        let request = format!(
+            "POST {repo}/objects HTTP/1.1\r\nauthorization: {auth}\r\ncontent-length: {length}\r\n\r\n{body}"
+        );
+        self.status_from(address, &request)
+    }
+
     fn status_from(&self, address: &str, request: &str) -> String {
         let mut s = self.begin(address, request);
-        let mut start = [0; 12];
-        s.read_exact(&mut start).unwrap();
-        String::from_utf8_lossy(&start[9..]).into()
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            s.read_exact(&mut byte).unwrap();
+            head.extend(byte);
+        }
+        let head = String::from_utf8(head).unwrap().to_lowercase();
+        let status = head[9..12].to_owned();
+        assert!(status != "503" || head.contains("retry-after: "));
+        status
     }
 }
 
@@ -386,37 +404,65 @@ fn writes_to_one_repository_leave_places_for_the_others() {
     let data = TempDir::new().unwrap();
     let s = start(&data);
     let a = s.enlist("human:a", "proposer");
-    let m = membership("human:a", &a, "proposer", &s.root).to_string();
-    let other = || {
-        let auth = credential("root", &s.root, "POST", "/acme/other", "/objects", &m);
-        s.send("POST", "/acme/other/objects", Some(&auth), &m)
-            .status
-    };
-    assert_eq!(other(), 200);
+    let m = membership("human:a", &a, "proposer", &s.root);
+    let other = || s.write_from("2.2.2.2", "/acme/other", &m);
+    assert_eq!(other(), "200");
     let op = operation("human:a", 1);
     let store = ObjectStore::new(data.path().join("acme/web"));
     store.put(&op.clone().into()).unwrap();
     // Choosing between two copies waits for this lock.
     let lock = store.lock("pack", &Default::default()).unwrap();
     let op = signed(op, "human:a", &a);
+    let write = |n| s.write_from(&format!("3.3.3.{n}"), REPO, &op);
     thread::scope(|scope| {
-        let write = || s.post("human:a", &a, "/objects", &op);
-        let waiting: Vec<_> = (0..WRITING.repo + 4).map(|_| scope.spawn(write)).collect();
+        let write = &write;
+        let waiting: Vec<_> = (0..WRITING.repo + 4)
+            .map(|n| scope.spawn(move || write(n)))
+            .collect();
         thread::sleep(Duration::from_millis(500));
-        assert_eq!(other(), 200);
-        let mut busy = 0;
+        assert_eq!(other(), "200");
         thread::sleep(PLACE_TIME);
         drop(lock);
+        let got: Vec<_> = waiting.into_iter().map(|w| w.join().unwrap()).collect();
+        let count = |status| got.iter().filter(|s| *s == status).count();
+        assert_eq!((count("200"), count("503")), (WRITING.repo, 4));
+        assert_eq!(write(0), "200");
+    });
+}
+
+#[test]
+fn writes_of_one_address_leave_places_for_the_others() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let m = membership("human:a", &a, "proposer", &s.root);
+    let op = operation("human:a", 1);
+    let better = signed(op.clone(), "human:a", &a);
+    let repos = ["/acme/one", "/acme/two"];
+    let stores = repos.map(|repo| {
+        assert_eq!(s.write_from("1.1.1.1", repo, &m), "200");
+        let store = ObjectStore::new(data.path().join(&repo[1..]));
+        store.put(&op.clone().into()).unwrap();
+        store
+    });
+    // Choosing between two copies waits for these locks.
+    let locks = stores
+        .each_ref()
+        .map(|store| store.lock("pack", &Default::default()).unwrap());
+    let write = |repo| s.write_from("1.1.1.1", repo, &better);
+    thread::scope(|scope| {
+        let write = &write;
+        let waiting: Vec<_> = (0..2 * WRITING.repo)
+            .map(|n| scope.spawn(move || write(repos[n % 2])))
+            .collect();
+        thread::sleep(Duration::from_secs(1));
+        let begin = Instant::now();
+        assert_eq!(s.write_from("2.2.2.2", REPO, &m), "200");
+        assert!(begin.elapsed() < PLACE_TIME);
+        drop(locks);
         for w in waiting {
-            let r = w.join().unwrap();
-            assert!(matches!(r.status, 200 | 503));
-            if r.status == 503 {
-                busy += 1;
-                assert!(r.head.contains("retry-after: 1"));
-            }
+            assert_eq!(w.join().unwrap(), "200");
         }
-        assert_eq!(busy, 4);
-        assert_eq!(write().status, 200);
     });
 }
 
