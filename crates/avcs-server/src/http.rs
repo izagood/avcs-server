@@ -26,7 +26,7 @@ use crate::limits::{
     READING, RECEIVING, SENDING, SMALL_ANSWER, STORING, WAITING, WAKE_TIME, WRITING,
 };
 use crate::members::Members;
-use crate::places::{Key, Place, Places};
+use crate::places::{Key, Place, Places, Turns};
 use crate::repo::{Repo, Sender, asked, authenticate, lock};
 use crate::repos::{Found, Repos, is_name};
 
@@ -47,7 +47,7 @@ struct Server {
     receiving: Places,
     asking: Places,
     writing: Places,
-    storing: Places,
+    storing: Turns,
     reading: Places,
     sending: Places,
     waiting: Places,
@@ -94,7 +94,7 @@ pub async fn serve(
         receiving: Places::new(RECEIVING),
         asking: Places::new(ASKING),
         writing: Places::new(WRITING),
-        storing: Places::new(STORING),
+        storing: Turns::new(STORING),
         reading: Places::new(READING),
         sending: Places::new(SENDING),
         waiting: Places::new(WAITING),
@@ -503,14 +503,10 @@ impl Server {
             place: received,
         } = body;
         drop(received);
-        // The share of the address comes before the turn in the repository: whoever waits for it
-        // does not keep the others from writing to the same repository. And only one write of an
-        // address waits for that turn, so that the address can go on writing to others.
-        let mut keys = Vec::from(keys);
-        if let [Key::Address(ip), Key::Repo(repo)] = &keys[..] {
-            keys.insert(0, Key::AddressInRepo(*ip, repo.clone()));
-        }
-        let turn = self.storing.take(&keys, 1, Duration::MAX).await;
+        // Whoever waits for this has no share of it yet, neither of the address nor of the
+        // repository, so the others go on writing.
+        let [address, repo_key] = keys;
+        let turn = self.storing.take(address, repo_key).await;
         let turn = turn.ok_or_else(busy)?;
         blocking(move || {
             // Moved in here: the write goes on when the client leaves and this future is dropped.

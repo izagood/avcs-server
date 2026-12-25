@@ -592,22 +592,32 @@ fn writes_that_wait_for_one_repository_leave_places_for_other_repositories() {
     let data = TempDir::new().unwrap();
     let s = start(&data);
     let a = s.enlist("human:a", "proposer");
+    let m = membership("human:a", &a, "proposer", &s.root);
     let op = operation("human:a", 1);
     let better = signed(op.clone(), "human:a", &a);
-    let store = ObjectStore::new(data.path().join("acme/web"));
-    store.put(&op.into()).unwrap();
-    // Choosing between two copies waits for this lock.
-    let lock = store.lock("pack", &Default::default()).unwrap();
+    let repos = [REPO, "/acme/two"];
+    let stores = repos.map(|repo| {
+        assert_eq!(s.write_from("1.1.1.1", repo, &m), "200");
+        let store = ObjectStore::new(data.path().join(&repo[1..]));
+        store.put(&op.clone().into()).unwrap();
+        store
+    });
+    // Choosing between two copies waits for these locks.
+    let locks = stores
+        .each_ref()
+        .map(|store| store.lock("pack", &Default::default()).unwrap());
     thread::scope(|scope| {
-        let write = |address| {
+        let write = |address, repo| {
             let (s, better) = (&s, &better);
-            let write = scope.spawn(move || s.write_from(address, REPO, better));
+            let write = scope.spawn(move || s.write_from(address, repo, better));
             // One after the other, so that the first one has the turn.
             thread::sleep(Duration::from_millis(200));
             write
         };
-        let mut waiting = vec![write("1.1.1.1")];
-        waiting.extend((0..STORING.address).map(|_| write("2.2.2.2")));
+        let mut waiting: Vec<_> = repos.map(|repo| write("1.1.1.1", repo)).into();
+        for repo in repos {
+            waiting.extend((0..STORING.address).map(|_| write("2.2.2.2", repo)));
+        }
         for title in ["x", "y"] {
             let begin = Instant::now();
             let status = s.write_from("2.2.2.2", "/acme/other", &intent(title));
@@ -615,7 +625,7 @@ fn writes_that_wait_for_one_repository_leave_places_for_other_repositories() {
             assert!(begin.elapsed() < PLACE_TIME);
         }
         assert!(waiting.iter().all(|w| !w.is_finished()));
-        drop(lock);
+        drop(locks);
         for w in waiting {
             assert_eq!(w.join().unwrap(), "200");
         }
