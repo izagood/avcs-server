@@ -3246,6 +3246,90 @@ fn a_view_is_reduced_only_with_all_revocations() {
     }
 }
 
+/// The server as a process of its own, on `data`, with its log in a file.
+fn start_apart(data: &Path, root: &Keypair) -> (Server, std::process::Child, PathBuf) {
+    let [keys, log] = ["root.pem", "log"].map(|name| data.join(name));
+    fs::write(&keys, &root.public_key).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_avcs-server"))
+        .env("AVCS_SERVER_ROOT_KEYS", keys)
+        .env("AVCS_SERVER_DATA", data)
+        .env("PORT", "0")
+        .stdout(Stdio::piped())
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    out.read_line(&mut line).unwrap();
+    let address = line.split_once("http://").unwrap().1;
+    let address = address.split_whitespace().next().unwrap();
+    let server = Server {
+        address: address.parse().unwrap(),
+        root: root.clone(),
+        repos: None,
+        stop: None,
+        thread: None,
+    };
+    (server, child, log)
+}
+
+#[test]
+fn the_log_tells_of_an_error_once_and_not_for_each_request() {
+    for (pack, names) in [(1, "membership_"), (0, "pack-0.")] {
+        let data = TempDir::new().unwrap();
+        let (s, [a, _], _) = two_packs(&data);
+        let content = blob("content");
+        let r = s.post("human:a", &a, "/objects", &content);
+        assert_eq!(r.status, 200, "{}", r.body);
+        let root = s.root.clone();
+        drop(s);
+        // Two with the same objects, so their errors are the same.
+        let web = data.path().join("acme/web");
+        for (path, bytes) in files(&web) {
+            let to = data.path().join("acme/app");
+            let to = to.join(path.strip_prefix(&web).unwrap());
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::write(to, bytes).unwrap();
+        }
+        let (s, mut child, log) = start_apart(data.path(), &root);
+        for repo in ["web", "app"] {
+            let repo = data.path().join("acme").join(repo);
+            for kind in ["idx", "pack"] {
+                fs::remove_file(repo.join(format!(".avcs/packs/pack-{pack}.{kind}"))).unwrap();
+            }
+            fs::write(file_of(&repo, &oid(&content)), "{").unwrap();
+        }
+        let ask = |repo: &str, path: &str, n: usize| {
+            for _ in 0..n {
+                let r = s.send("GET", &format!("/acme/{repo}{path}"), None, "");
+                let says = json!({ "error": "the repository could not be read or written" });
+                assert_eq!((r.status, r.body), (500, says), "{repo}{path}");
+            }
+        };
+        let object = format!("/objects/{}", oid(&content));
+        ask("web", "/reduced", 1000);
+        // Neither another request nor another repository is kept from telling of its own.
+        ask("web", &object, 100);
+        ask("app", "/reduced", 1);
+        ask("app", &object, 1);
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let log = fs::read_to_string(log).unwrap();
+        let count = |repo: &str, what: &str| {
+            let start = format!("avcs-server error: acme/{repo}: ");
+            let lines = log.lines().filter(|l| l.starts_with(&start));
+            lines.filter(|l| l.contains(what)).count()
+        };
+        // Twice if it took more than a minute.
+        for what in [names, &oid(&content)] {
+            assert!((1..=2).contains(&count("web", what)), "{what}: {log}");
+            assert!((1..=2).contains(&count("app", what)), "{what}: {log}");
+        }
+        assert!(log.lines().count() <= 8, "{log}");
+    }
+}
+
 #[test]
 fn a_view_is_reduced_only_with_all_packs() {
     for last in ["decision", "reviewer", "proposer", "operation"] {
