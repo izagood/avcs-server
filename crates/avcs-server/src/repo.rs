@@ -159,7 +159,7 @@ struct Taken {
 /// hold for longer.
 #[derive(Debug, Default)]
 struct Unsettled {
-    /// Changes whenever one of the others is set.
+    /// Changes whenever one of the others is set, and when there are other members than before.
     count: u64,
     writing: bool,
     comparing: bool,
@@ -479,7 +479,14 @@ impl Repo {
 
     /// The members as of now.
     pub fn members(&self) -> Result<Arc<Members>, Failure> {
-        lock(&self.members).get(&self.store, &self.roots, &self.decided)
+        let mut watched = lock(&self.members);
+        let before = watched.changes();
+        let members = watched.get(&self.store, &self.roots, &self.decided)?;
+        if watched.changes() != before {
+            // Before anybody else goes by the new ones: what the old ones made is out of date.
+            lock(&self.unsettled).count += 1;
+        }
+        Ok(members)
     }
 
     /// Fail if a revocation that was there is not there any more, or not as a root signed it. This

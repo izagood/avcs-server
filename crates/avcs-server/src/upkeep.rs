@@ -117,7 +117,7 @@ impl Repo {
     }
 
     /// Read the memberships again if there are others than those that were read last.
-    fn look_at_members(&self, name: &str) -> Result<(), Failure> {
+    pub(crate) fn look_at_members(&self, name: &str) -> Result<(), Failure> {
         if self.has_all_members()? {
             return Ok(());
         }

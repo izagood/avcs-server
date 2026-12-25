@@ -1400,6 +1400,70 @@ fn the_members_are_up_to_date_after_a_look() {
 }
 
 #[test]
+fn a_key_that_ended_stays_so_after_each_look() {
+    let data = TempDir::new().unwrap();
+    let (s, a, b) = with_a_longer_log(&data);
+    let write =
+        |who, key: &Keypair, title: &str| s.post(who, key, "/objects", &intent(title)).status;
+    let repo = data.path().join("acme/web");
+    let end = unsigned(revocation("human:a", &a, "proposer", &s.root));
+    let file = file_of(&repo, &oid(&end));
+    replace_copy(&repo, &end);
+    s.look_at_members();
+    assert_eq!(write("human:a", &a, "one"), 401);
+    let text = fs::read(&file).unwrap();
+    fs::remove_file(&file).unwrap();
+    s.look_at_members();
+    assert_eq!(write("human:a", &a, "two"), 500);
+    // Whatever else there is.
+    let c = generate_keypair().unwrap();
+    replace_copy(&repo, &membership("human:c", &c, "proposer", &s.root));
+    s.look_at_members();
+    assert_eq!(write("human:a", &a, "three"), 500);
+    let d = generate_keypair().unwrap();
+    let new = membership("human:d", &d, "proposer", &s.root);
+    assert_eq!(s.post("root", &s.root, "/objects", &new).status, 500);
+    assert_eq!(write("human:a", &a, "four"), 500);
+
+    fs::write(&file, text).unwrap();
+    assert_eq!(write("human:a", &a, "five"), 401);
+    assert_eq!(write("human:b", &b, "five"), 200);
+    assert_eq!(write("human:c", &c, "five"), 200);
+    // Once a root says the same, that is enough.
+    let mut signed_later = revocation("human:a", &a, "reader", &s.root);
+    signed_later["createdAt"] = "2026-01-03T00:00:00.000Z".into();
+    signed_later.as_object_mut().unwrap().remove("sig");
+    let signed_later = signed(signed_later, "root", &s.root);
+    assert_eq!(
+        s.post("root", &s.root, "/objects", &signed_later).status,
+        200
+    );
+    fs::remove_file(&file).unwrap();
+    s.look_at_members();
+    assert_eq!(write("human:a", &a, "six"), 401);
+    assert_eq!(write("human:b", &b, "six"), 200);
+}
+
+#[test]
+fn what_somebody_decided_to_ignore_is_not_missed() {
+    let data = TempDir::new().unwrap();
+    let root = generate_keypair().unwrap();
+    let a = generate_keypair().unwrap();
+    let member = membership("human:a", &a, "proposer", &root);
+    let end = unsigned(revocation("human:a", &a, "proposer", &root));
+    other_program(data.path(), &[end.clone(), member.clone()], false);
+    let decisions = json!({ "ignore": [oid(&end)], "count": [oid(&member)] });
+    adopt(&data, &root, "acme/web", decisions).unwrap();
+    let s = start_as(data.path(), root.clone(), ReadAccess::Public);
+    let write = |title: &str| s.post("human:a", &a, "/objects", &intent(title)).status;
+    s.look_at_members();
+    assert_eq!(write("one"), 200);
+    fs::remove_file(file_of(&data.path().join("acme/web"), &oid(&end))).unwrap();
+    s.look_at_members();
+    assert_eq!(write("two"), 200);
+}
+
+#[test]
 fn a_cursor_counts_lines_that_are_left_out() {
     let data = TempDir::new().unwrap();
     let s = start(&data);
@@ -2814,10 +2878,13 @@ fn a_better_copy_of_every_signed_kind_is_told_again() {
 }
 
 impl Server {
+    fn look_at_members(&self) {
+        self.repos.as_ref().unwrap().look_at_members();
+    }
+
     fn look_after(&self) {
-        let repos = self.repos.as_ref().unwrap();
-        repos.look_at_members();
-        repos.look_after(Some(1));
+        self.look_at_members();
+        self.repos.as_ref().unwrap().look_after(Some(1));
     }
 }
 
