@@ -4,6 +4,9 @@ use avcs_store::StoreError;
 use axum::body::Bytes;
 use serde_json::{Value as Json, json};
 
+/// All that a client learns when the repository cannot be used.
+pub(crate) const UNUSABLE: &str = "the repository could not be read or written";
+
 /// A status and a JSON body.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Answer {
@@ -15,6 +18,8 @@ pub struct Answer {
     pub retry_after: Option<u64>,
     /// The `ETag` header.
     pub etag: Option<String>,
+    /// What went wrong, for the log only.
+    pub(crate) fault: Option<String>,
 }
 
 impl Answer {
@@ -30,6 +35,7 @@ impl Answer {
             body: body.into(),
             retry_after: None,
             etag: None,
+            fault: None,
         }
     }
 
@@ -40,6 +46,15 @@ impl Answer {
             body: json!({ "error": reason.into() }).to_string().into(),
             retry_after: None,
             etag: None,
+            fault: None,
+        }
+    }
+
+    /// Something is wrong with the server or what it stores: `why` is for the operator.
+    pub(crate) fn fault(status: u16, reason: &str, why: String) -> Self {
+        Self {
+            fault: Some(why),
+            ..Self::error(status, reason)
         }
     }
 
@@ -52,6 +67,7 @@ impl Answer {
                 .into(),
             retry_after: None,
             etag: None,
+            fault: None,
         }
     }
 
@@ -70,14 +86,11 @@ impl Answer {
 }
 
 impl From<StoreError> for Answer {
-    /// Paths stay in the log.
+    /// Paths are for the log only.
     fn from(e: StoreError) -> Self {
         match e {
             StoreError::LockTimeout(_) => Self::again(503, "the repository is busy", 5),
-            e => {
-                crate::log("error", format_args!("{e}"));
-                Self::error(500, "the repository could not be read or written")
-            }
+            e => Self::fault(500, UNUSABLE, e.to_string()),
         }
     }
 }

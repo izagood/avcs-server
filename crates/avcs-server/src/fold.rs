@@ -244,6 +244,7 @@ impl Reduced {
             body: self.body.clone(),
             retry_after: None,
             etag: Some(self.etag.clone()),
+            fault: None,
         }
     }
 
@@ -297,6 +298,7 @@ pub(crate) fn not_modified(etag: &str) -> Answer {
         body: Bytes::new(),
         retry_after: None,
         etag: Some(etag.to_owned()),
+        fault: None,
     }
 }
 

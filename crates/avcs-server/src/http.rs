@@ -23,6 +23,7 @@ use crate::answer::Answer;
 use crate::auth::{Credential, Nonces, Signed, now};
 use crate::config::ReadAccess;
 use crate::connection::{self, Doubt, Network, client};
+use crate::errors::Errors;
 use crate::fold::{Folds, Reduced, not_modified, stopped};
 use crate::limits::{
     ASKING, BODY_BYTES, BODY_PLACE_TIME, BODY_RATE, BODY_TIME, FETCH_BODY_BYTES, FOLD_AGAIN,
@@ -43,6 +44,8 @@ const BODY_HASH: &str = "avcs-content-sha256";
 const TOLD: usize = 16;
 /// Long enough for a place that is free, and too short to wait for one.
 const NOW: Duration = Duration::from_millis(1);
+/// All that a client learns of a repository that is not served.
+const CLOSED: &str = "this repository needs its operator";
 
 struct Server {
     repos: Arc<Repos>,
@@ -61,6 +64,7 @@ struct Server {
     stopping: watch::Receiver<bool>,
     /// What was said already about the settings of proxies.
     told: Mutex<HashSet<(Doubt, IpAddr)>>,
+    errors: Arc<Errors>,
 }
 
 /// A body, with its place among those that are received at once.
@@ -109,6 +113,7 @@ pub async fn serve(
         folds: Arc::default(),
         stopping: stopping.clone(),
         told: Mutex::default(),
+        errors: Arc::default(),
     });
     tokio::spawn(async move {
         stop.await;
@@ -205,16 +210,6 @@ fn busy() -> Answer {
     Answer::again(503, "too many requests at once", 1)
 }
 
-/// Run something that blocks.
-async fn blocking<T: Send + 'static>(
-    f: impl FnOnce() -> Result<T, Answer> + Send + 'static,
-) -> Result<T, Answer> {
-    tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| {
-        crate::log("error", format_args!("a request failed: {e}"));
-        Err(Answer::error(500, "internal error"))
-    })
-}
-
 /// The value of `name` in a query string. The values used here need no decoding.
 fn query<'q>(query: Option<&'q str>, name: &str) -> Option<&'q str> {
     let mut pairs = query?.split('&').filter_map(|p| p.split_once('='));
@@ -244,6 +239,29 @@ fn position(raw: Option<&str>) -> usize {
 }
 
 impl Server {
+    /// Run something that blocks, for a request to `repo`. If it fails, the log says why, also when
+    /// the client left.
+    async fn blocking<T: Send + 'static>(
+        &self,
+        repo: &str,
+        f: impl FnOnce() -> Result<T, Answer> + Send + 'static,
+    ) -> Result<T, Answer> {
+        let (errors, name) = (self.errors.clone(), repo.to_owned());
+        let work = move || {
+            f().map_err(|mut answer| {
+                if let Some(why) = answer.fault.take() {
+                    errors.tell(&name, &why);
+                }
+                answer
+            })
+        };
+        tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| {
+            // Where it panicked is in the log already.
+            self.errors.tell(repo, "a request failed");
+            Err(Answer::error(500, "internal error"))
+        })
+    }
+
     async fn route(self: Arc<Self>, address: Key, request: Request) -> Routed {
         let (parts, body) = request.into_parts();
         let raw_path = parts.uri.path().to_owned();
@@ -283,7 +301,7 @@ impl Server {
             return small(self.version(found, auth, &name).await?, way);
         }
         if matches!(found, Found::Closed) {
-            return Err(Answer::error(503, "this repository needs its operator"));
+            return Err(Answer::error(503, CLOSED));
         }
         let post = parts.method == Method::POST;
         let writes = matches!(path.as_str(), "/objects" | "/objects/batch" | "/landed");
@@ -337,13 +355,13 @@ impl Server {
                     None => Ok(Vec::new()),
                 }
             };
-            blocking(read).await?
+            self.blocking(&name, read).await?
         };
         let since = position(query(parts.uri.query(), "since"));
         if path == "/events" {
             let wait = query(parts.uri.query(), "timeoutMs");
             let wait = wait.and_then(|s| s.parse().ok()).unwrap_or(30_000);
-            return self.events(way, repo, since, wait).await;
+            return self.events(way, &name, repo, since, wait).await;
         }
         let blob = path.strip_prefix("/reduced/blob/").map(str::to_owned);
         if path == "/reduced" || blob.is_some() {
@@ -383,7 +401,7 @@ impl Server {
             _ => Err(Answer::not_found()),
         };
         let read = move || Ok((read()?, false));
-        let ((answer, _), room) = self.look(&way, PLACE_TIME, read).await?;
+        let ((answer, _), room) = self.look(&way, &name, PLACE_TIME, read).await?;
         Ok((answer, Out { way, room }))
     }
 
@@ -395,6 +413,7 @@ impl Server {
     async fn look(
         &self,
         way: &Way,
+        name: &str,
         wait: Duration,
         read: impl Fn() -> Result<(Answer, bool), Answer> + Send + Sync + 'static,
     ) -> Result<((Answer, bool), Option<Place>), Answer> {
@@ -407,7 +426,8 @@ impl Server {
             let read = read.clone();
             // Moved in and out again: it is taken until the work is done, also when the client
             // leaves.
-            let (found, place) = blocking(move || Ok((read()?, place))).await?;
+            let work = move || Ok((read()?, place));
+            let (found, place) = self.blocking(name, work).await?;
             if found.0.body.len() <= SMALL_ANSWER {
                 return Ok((found, None));
             }
@@ -452,18 +472,18 @@ impl Server {
                 let place = place.ok_or_else(busy)?;
                 let tag = {
                     let (repo, view) = (repo.clone(), view.clone());
-                    blocking(move || {
+                    let tag = move || {
                         let _place = place;
                         repo.tag(&view)
-                    })
-                    .await?
+                    };
+                    self.blocking(&name, tag).await?
                 };
                 if blob.is_none() && known.as_ref() == Some(&tag.etag) {
                     return Ok((not_modified(&tag.etag), Out { way, room: None }));
                 }
                 match self.folds.find(&name, &view, &tag) {
                     Some(found) => found?,
-                    None => self.fold(&way, name, repo, view.clone()).await?,
+                    None => self.fold(&way, name.clone(), repo, view.clone()).await?,
                 }
             }
         };
@@ -482,7 +502,7 @@ impl Server {
         };
         // The room is moved in and out: it is taken until this is done, also when the client leaves.
         let make = move || Ok((reduced.blob(&oid, &view, known.as_deref()), room));
-        let (answer, room) = blocking(make).await?;
+        let (answer, room) = self.blocking(&name, make).await?;
         Ok((answer, Out { way, room }))
     }
 
@@ -499,7 +519,8 @@ impl Server {
         let turn = line.take(way.address.clone(), Key::Repo(name.clone()), FOLD_WAIT);
         let turn = turn.await.ok_or_else(full)?;
         let (folds, stopping) = (self.folds.clone(), self.stopping.clone());
-        let work = blocking(move || {
+        let repo_name = name.clone();
+        let work = self.blocking(&repo_name, move || {
             let _turn = turn;
             // Somebody who waited, too, may have been first.
             if let Some(found) = folds.find(&name, &view, &repo.tag(&view)?) {
@@ -546,7 +567,7 @@ impl Server {
         let credential = credential(auth.as_deref(), name).ok();
         if let (Found::Open(repo), Some(credential)) = (found, credential) {
             let server = self.clone();
-            let state = blocking(move || {
+            let state = self.blocking(name, move || {
                 let request = Signed {
                     method: "GET",
                     path: "/version",
@@ -637,7 +658,7 @@ impl Server {
                     Ok((sender, hash))
                 };
                 // This spends the credential, so it is good for one place only.
-                Some(blocking(admit).await?)
+                Some(self.blocking(&name, admit).await?)
             }
             None => None,
         };
@@ -646,28 +667,29 @@ impl Server {
             None => &self.unproven,
         };
         let body = receive(places, way, headers, body, BODY_BYTES).await?;
-        let server = self.clone();
+        let (server, repo_name) = (self.clone(), name.clone());
         let key = Key::Repo(name.clone());
-        let (sender, repo, path, body) = blocking(move || {
-            let hash = sha256_hex(&body.bytes);
-            let sender = match known {
-                Some((sender, claimed)) if claimed == hash => sender,
-                Some(_) => {
-                    let reason = format!("the body is not the one that {BODY_HASH} tells");
-                    return Err(Answer::error(400, reason));
-                }
-                None => server.writer(repo.as_deref(), &credential, &path, &hash)?,
-            };
-            // Without members, only a root gets here.
-            let repo = match repo {
-                Some(repo) => repo,
-                None => server.create(&name)?,
-            };
-            // Also when that was so before the body, as the key may be revoked since.
-            sender.may_write(&repo)?;
-            Ok((sender, repo, path, body))
-        })
-        .await?;
+        let (sender, repo, path, body) = self
+            .blocking(&name, move || {
+                let hash = sha256_hex(&body.bytes);
+                let sender = match known {
+                    Some((sender, claimed)) if claimed == hash => sender,
+                    Some(_) => {
+                        let reason = format!("the body is not the one that {BODY_HASH} tells");
+                        return Err(Answer::error(400, reason));
+                    }
+                    None => server.writer(repo.as_deref(), &credential, &path, &hash)?,
+                };
+                // Without members, only a root gets here.
+                let repo = match repo {
+                    Some(repo) => repo,
+                    None => server.create(&repo_name)?,
+                };
+                // Also when that was so before the body, as the key may be revoked since.
+                sender.may_write(&repo)?;
+                Ok((sender, repo, path, body))
+            })
+            .await?;
         let keys = [way.address.clone(), key];
         let place = self.writing.take(&keys, 1, PLACE_TIME).await;
         let place = place.ok_or_else(busy)?;
@@ -682,7 +704,7 @@ impl Server {
         let [address, repo_key] = keys;
         let turn = self.storing.take(address, repo_key).await;
         let turn = turn.ok_or_else(busy)?;
-        blocking(move || {
+        self.blocking(&name, move || {
             // Moved in here: the write goes on when the client leaves and this future is dropped.
             let _held = (place, turn);
             match path.as_str() {
@@ -697,16 +719,24 @@ impl Server {
     fn create(&self, name: &str) -> Result<Arc<Repo>, Answer> {
         match self.repos.find_or_create(name) {
             Ok(Found::Open(repo)) => Ok(repo),
-            Ok(_) => Err(Answer::error(503, "this repository needs its operator")),
-            Err(e) => {
-                crate::log("error", format_args!("{name} cannot be made: {e}"));
-                Err(Answer::error(503, "this repository needs its operator"))
-            }
+            Ok(_) => Err(Answer::error(503, CLOSED)),
+            Err(e) => Err(Answer::fault(
+                503,
+                CLOSED,
+                format!("it cannot be made: {e}"),
+            )),
         }
     }
 
     /// `GET /events`: answer when there is news, or after `wait` milliseconds.
-    async fn events(&self, way: Way, repo: Option<Arc<Repo>>, since: usize, wait: u64) -> Routed {
+    async fn events(
+        &self,
+        way: Way,
+        name: &str,
+        repo: Option<Arc<Repo>>,
+        since: usize,
+        wait: u64,
+    ) -> Routed {
         let wait = Duration::from_millis(wait.clamp(10, 120_000));
         let place = self.waiting.take(&way.keys(), 1, NOW).await;
         let _place =
@@ -722,7 +752,7 @@ impl Server {
         let mut changes = repo.changes();
         let look = |wait| {
             let repo = repo.clone();
-            self.look(&way, wait, move || repo.events(since))
+            self.look(&way, name, wait, move || repo.events(since))
         };
         let ((answer, news), room) = look(PLACE_TIME).await?;
         if news {
@@ -846,6 +876,7 @@ mod tests {
             folds: Arc::default(),
             stopping,
             told: Mutex::default(),
+            errors: Arc::default(),
         });
         let Ok(Found::Open(repo)) = repos.find_or_create("a/b") else {
             panic!()

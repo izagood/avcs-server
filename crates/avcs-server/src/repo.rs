@@ -22,7 +22,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value as Json, json};
 use tokio::sync::watch;
 
-use crate::answer::Answer;
+use crate::answer::{Answer, UNUSABLE};
 use crate::auth::{Credential, Nonces, Signed, Spent};
 use crate::limits::{
     BATCH_OBJECTS, BODY_MEMORY, FETCH_BYTES, FETCH_OIDS, LANDED_NAME_BYTES, LANDED_NAMES,
@@ -543,6 +543,7 @@ impl Repo {
                     body: text,
                     retry_after,
                     etag: None,
+                    fault: None,
                 },
                 news,
             ));
@@ -702,8 +703,8 @@ impl Repo {
         let data = base64::decode_lenient(blob.str_field("data").unwrap_or_default());
         // An error, not an empty set: the next write would make that the set.
         serde_json::from_slice(&data).map_err(|e| {
-            crate::log("error", format_args!("{LANDED} points at {oid}: {e}"));
-            Answer::error(500, "the set of landed workspaces cannot be read")
+            let why = format!("{LANDED} points at {oid}: {e}");
+            Answer::fault(500, "the set of landed workspaces cannot be read", why)
         })
     }
 
@@ -1247,10 +1248,8 @@ fn list(oids: &[String]) -> String {
 
 /// An object as JSON.
 fn text(object: &Value) -> Result<String, Answer> {
-    canonicalize(object).map_err(|e| {
-        crate::log("error", format_args!("a stored object is no JSON: {e}"));
-        Answer::error(500, "the repository could not be read or written")
-    })
+    canonicalize(object)
+        .map_err(|e| Answer::fault(500, UNUSABLE, format!("a stored object is no JSON: {e}")))
 }
 
 fn parse(body: &[u8]) -> Result<Value, Answer> {
