@@ -15,7 +15,8 @@ use avcs_core::identity::{Keypair, PublicKey, generate_keypair, sign_message};
 use avcs_core::{Value, compute_oid, sha256_hex};
 use avcs_server::config::ReadAccess;
 use avcs_server::limits::{
-    BODY_TIME, PACK_BYTES, PLACE_TIME, READING, RECEIVING, SENDING, STOP_TIME, WAITING, WRITING,
+    BODY_TIME, PACK_BYTES, PLACE_TIME, READING, RECEIVING, SENDING, STOP_TIME, STORING, WAITING,
+    WRITING,
 };
 use avcs_server::repos::Repos;
 use avcs_store::ObjectStore;
@@ -490,6 +491,54 @@ fn writes_of_one_address_leave_places_for_the_others() {
         let begin = Instant::now();
         assert_eq!(s.write_from("2.2.2.2", REPO, &m), "200");
         assert!(begin.elapsed() < PLACE_TIME);
+        drop(locks);
+        for w in waiting {
+            assert_eq!(w.join().unwrap(), "200");
+        }
+    });
+}
+
+#[test]
+fn writes_of_one_address_to_many_repositories_leave_places_for_the_others() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let m = membership("human:a", &a, "proposer", &s.root);
+    let op = operation("human:a", 1);
+    let better = signed(op.clone(), "human:a", &a);
+    let repos: Vec<_> = (0..STORING.total + 2)
+        .map(|n| format!("/acme/r{n}"))
+        .collect();
+    let stores: Vec<_> = repos
+        .iter()
+        .map(|repo| {
+            assert_eq!(s.write_from("1.1.1.1", repo, &m), "200");
+            let store = ObjectStore::new(data.path().join(&repo[1..]));
+            store.put(&op.clone().into()).unwrap();
+            store
+        })
+        .collect();
+    // Choosing between two copies waits for these locks.
+    let locks: Vec<_> = stores
+        .iter()
+        .map(|store| store.lock("pack", &Default::default()).unwrap())
+        .collect();
+    let write = |repo: &str| s.write_from("1.1.1.1", repo, &better);
+    thread::scope(|scope| {
+        let write = &write;
+        let mut waiting = Vec::new();
+        for repo in &repos {
+            waiting.push(scope.spawn(move || write(repo)));
+            // One after the other, so that the last ones are those that wait for a place.
+            thread::sleep(Duration::from_millis(100));
+        }
+        thread::sleep(Duration::from_millis(500));
+        // To a new repository, and to one that the first address waits to write to.
+        for repo in [REPO, &repos[STORING.total + 1]] {
+            let begin = Instant::now();
+            assert_eq!(s.write_from("2.2.2.2", repo, &intent("x")), "200", "{repo}");
+            assert!(begin.elapsed() < PLACE_TIME, "{repo}");
+        }
         drop(locks);
         for w in waiting {
             assert_eq!(w.join().unwrap(), "200");

@@ -146,8 +146,6 @@ pub struct Repo {
     pub(crate) packing: Mutex<()>,
     /// Changes with every write.
     changed: watch::Sender<u64>,
-    /// Held during a write.
-    pub(crate) writing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Repo {
@@ -163,7 +161,6 @@ impl Repo {
             recent: Mutex::default(),
             packing: Mutex::default(),
             changed: watch::Sender::new(0),
-            writing: Arc::default(),
         };
         // A server that was killed may have stored a membership and not its ref.
         repo.point_at_members(&repo.members()?)?;
