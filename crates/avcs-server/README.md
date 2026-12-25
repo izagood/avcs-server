@@ -118,6 +118,7 @@ If there is no answer, `code` says why. The log has the details, such as whose k
 | 409 | `incomplete` | Something that a protected head was built on is not here. Send it |
 | 422 | `too_much` | The view is over a limit, which is named in `limit` and `max` |
 | 422 | `malformed`, `unknown_kind` | The view rests on an object that cannot be used, or on a damaged copy |
+| 500 | none | The repository could not be read, or a revocation that was there is not there any more. See [below](#repair-a-damaged-pack) |
 | 503 | `stopped` | It took longer than 30 seconds. It is not tried again for five minutes |
 | 503 | none | Too many wait, or the repository changed meanwhile. Ask again |
 
@@ -198,7 +199,8 @@ a proxy that is not named sends no header at all.
   into one file under `.avcs/packs`. Blobs stay loose. Requests go on meanwhile; a write that has to
   choose between two copies of an object can get a 503 if it waits for more than ten seconds. If
   packing fails, the log says why, `/version` says `packFailed`, and it is tried again after ten
-  minutes. If the server is killed on the way, the next start puts things right and says so. A pack that
+  minutes. While a pack is missing that was there before, nothing is packed: go on
+  [as below](#repair-a-damaged-pack). If the server is killed on the way, the next start puts things right and says so. A pack that
   it had not finished is then in `.avcs/damaged`, if all that is in it is elsewhere, too. Nothing reads it
   there. More than
   256 MiB of loose objects are not packed, as they would have to fit into memory: the log and `/version`
@@ -225,6 +227,10 @@ a proxy that is not named sends no header at all.
    list every key that it ever revoked in this repository, from its own records, and sign a
    revocation for each of which it has none any more. `adopt` cannot tell in every case that one is
    missing. Stop the Node server, and see to it that nothing else writes to its data directory.
+   Look at the numbers of the packs in `.avcs/packs` of each repository, too: `pack-0`, `pack-1` and so on.
+   If one is left out, a pack may be missing. Compare with the backups that you have, and put back what is
+   missing [as below](#repair-a-damaged-pack), before you go on. If no backup has it, the pack may never have
+   been finished, which does no harm. If the last pack is missing, the numbers do not show it.
 2. Make a backup of the data directory, and keep it until everything below is confirmed. The next step
    changes the repositories.
 3. Run this with the settings that the server will have, for one repository after the other. In
@@ -314,7 +320,8 @@ pack, or a pack `pack-<n>.pack` that has no index though something in it is nowh
 missing or damaged, it can also name an object that *may have lost its signature*, or memberships that
 *the object log names* but that are not there. The other repositories go on.
 
-**Do not delete, edit or rename anything in `.avcs`**, not even a file that the log names. There is no
+**Do not delete, edit or rename anything in `.avcs`**, not even a file that the log names, unless a step
+below says so. There is no
 command yet that saves what is left in a damaged pack, so put the files back from a backup.
 
 1. Stop the server. Copy the whole directory `<data>/<org>/<repo>` to another disk, and work on the
@@ -329,6 +336,17 @@ command yet that saves what is left in a damaged pack, so put the files back fro
    | One is as in the backup, the other is missing or differs | Put **both** back under their names |
    | Both are missing | Put **both** back under their names |
    | Anything else: none is as in the backup, and at least one is there | **Replace nothing.** Copy both from the backup under a new number, the same for both, that is higher than every number in either directory: `pack-7.pack` and `pack-7.idx` |
+
+   **If both files are damaged**, that is the last row, too. Go on in this order:
+   1. Copy both files from the backup under the new number, and start the server. If it serves the
+      repository, the files under the old name were another pack, and you are done.
+   2. If the log still names the pack under the **old** name, stop the server. Look whether both files from
+      step 1 are there under the new number. Only then move the two files with the old name out of
+      `.avcs/packs`. This is the one case in which you take something out of `.avcs`.
+   3. Start the server where nobody else can reach it. If it now says that memberships are missing, the
+      damaged pack had something that the backup lacks: go on with step 3 below.
+   4. Otherwise compare `/have` with `.avcs/objlog`, and the revocations with the records of the root. Have
+      members send again what is missing, before you let others reach the server.
 
    The number of a pack can be used again when both of its files are gone, so another pack may have the
    name now, which is needed as well. Always take both files of a pack from the same backup. Begin with the newest one, and do the same with an older one if something is still missing: its

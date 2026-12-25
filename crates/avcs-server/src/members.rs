@@ -368,6 +368,31 @@ fn known_by_ref(
     Ok(key.map(|key| (key, role)))
 }
 
+/// See to it that each of `revocations`, which a root signed when they were read, still is what is
+/// read under its oid. A revocation is never deleted.
+pub(crate) fn see_to_revocations(
+    store: &ObjectStore,
+    roots: &[PublicKey],
+    revocations: &[String],
+) -> Result<(), StoreError> {
+    for oid in revocations {
+        let m = store.get(oid)?;
+        let is_signed = signature("membership", &m).is_some_and(|(content, _)| content == *oid)
+            && is_endorsed(roots, &m);
+        if !is_signed {
+            return Err(gone(oid));
+        }
+    }
+    Ok(())
+}
+
+fn gone(oid: &str) -> StoreError {
+    StoreError::Corrupt {
+        oid: oid.to_owned(),
+        reason: "it was there before, and is not any more".into(),
+    }
+}
+
 /// [`Members`], read again when the object log tells of another membership. It does so also when
 /// another process stored it.
 #[derive(Debug, Default)]
@@ -431,10 +456,7 @@ impl Watched {
                 let members = Members::load(store, roots, decided)?;
                 let is_there = |oid: &&String| members.revoked.binary_search(oid).is_ok();
                 if let Some(oid) = self.revoked.iter().find(|oid| !is_there(oid)) {
-                    return Err(StoreError::Corrupt {
-                        oid: oid.clone(),
-                        reason: "it was there before, and is not any more".into(),
-                    });
+                    return Err(gone(oid));
                 }
                 self.revoked.clone_from(&members.revoked);
                 Arc::new(members)

@@ -1,6 +1,7 @@
 //! What the server does to its repositories on its own: packing, and looking for objects that
 //! nobody vouches for any more.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -30,6 +31,8 @@ pub(crate) struct Upkeep {
     failed: Option<Instant>,
     /// Whether the last look found more loose objects than can be packed at once.
     too_large: bool,
+    /// The files of the packs that were there. A pack is never deleted.
+    packs: BTreeSet<String>,
     /// The revocations at the last look for unconfirmed objects.
     revoked: Vec<String>,
     /// Objects whose stored copy is not signed by a member of now.
@@ -129,13 +132,17 @@ impl Repo {
         // Not while temporary files are removed: some may be of this pack.
         let _alone = lock(&self.packing);
         let note = self.packing_note();
-        let packed = fs::write(&note, "")
-            .map_err(|source| StoreError::Io {
+        // The number of a pack that is gone would be given to another one.
+        let packed = self.see_to_packs().and_then(|()| {
+            fs::write(&note, "").map_err(|source| StoreError::Io {
                 path: note.clone(),
                 source,
-            })
-            .and_then(|()| self.store.pack());
-        _ = fs::remove_file(&note);
+            })?;
+            let packed = self.store.pack();
+            _ = fs::remove_file(&note);
+            self.see_to_packs()?;
+            packed
+        });
         match &packed {
             Ok(n) => crate::log("info", format_args!("{name}: {n} objects packed")),
             Err(e) => crate::log(
@@ -145,6 +152,38 @@ impl Repo {
         }
         lock(&self.upkeep).failed = packed.is_err().then(Instant::now);
         packed
+    }
+
+    /// Remember the packs that are there. Fails if one is gone, or a file of it, until it is back.
+    pub(crate) fn see_to_packs(&self) -> Result<(), StoreError> {
+        let dir = self.store.root().join("packs");
+        let io = |source| StoreError::Io {
+            path: dir.clone(),
+            source,
+        };
+        let mut there = BTreeSet::new();
+        match fs::read_dir(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io(e)),
+            Ok(files) => {
+                for file in files {
+                    there.extend(file.map_err(io)?.file_name().into_string().ok());
+                }
+            }
+        }
+        let mut upkeep = lock(&self.upkeep);
+        if let Some(gone) = upkeep.packs.difference(&there).next() {
+            return Err(StoreError::Io {
+                path: dir.join(gone),
+                source: io::Error::other("it was there before, and is not any more"),
+            });
+        }
+        // Without an index, a pack counts for nothing yet, and is moved away if it never gets one.
+        let packs = there.iter().filter_map(|f| f.strip_suffix(".idx"));
+        let files = packs.flat_map(|p| [format!("{p}.idx"), format!("{p}.pack")]);
+        let files: Vec<_> = files.filter(|f| there.contains(f)).collect();
+        upkeep.packs.extend(files);
+        Ok(())
     }
 
     /// Tell of a pack that was cut off when the server was killed. What it left was put right

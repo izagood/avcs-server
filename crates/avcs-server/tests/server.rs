@@ -3211,6 +3211,223 @@ fn redactions_are_applied_only_in_a_whole_repository() {
     }
 }
 
+/// Write a file with the key of `human:g` in [`two_packs`], which was revoked before that.
+fn written_too_late(s: &Server, repo: &Path, gone: &Keypair) -> Json {
+    let content = json!({ "type": "blob", "data": "eAo=", "encoding": "base64" });
+    let op = write_file("human:g", gone, "g.txt", &oid(&content), &[]);
+    let store = ObjectStore::new(repo).with_roots(root_of(&s.root));
+    let objects = [content.into(), op.clone().into()];
+    store.put_many(&objects).unwrap();
+    op
+}
+
+#[test]
+fn a_view_is_reduced_only_with_all_revocations() {
+    for lost in LOST {
+        let data = TempDir::new().unwrap();
+        let (s, [a, gone], _) = two_packs(&data);
+        let repo = data.path().join("acme/web");
+        let op = written_too_late(&s, &repo, &gone);
+        let packs = repo.join(".avcs/packs");
+        let backup = files(&packs);
+        lose(&repo, lost);
+        for _ in 0..2 {
+            let r = s.get("/reduced");
+            assert_eq!(r.status, 500, "{lost:?}: {}", r.body);
+            assert!(!r.body.to_string().contains("membership_"), "{}", r.body);
+        }
+        // Nothing was kept of it.
+        put_all(&backup);
+        let r = s.get("/reduced");
+        assert_eq!((r.status, &r.body["tree"]), (200, &json!({})), "{lost:?}");
+        assert_ne!(r.body["statuses"][oid(&op)], "accepted", "{lost:?}");
+        assert_eq!(s.post("human:a", &a, "/objects", &intent("x")).status, 200);
+        assert_eq!(s.get("/reduced").status, 200);
+    }
+}
+
+#[test]
+fn a_revocation_counts_for_a_view_only_as_the_root_signed_it() {
+    let data = TempDir::new().unwrap();
+    let (s, [_, gone], end) = two_packs(&data);
+    let repo = data.path().join("acme/web");
+    written_too_late(&s, &repo, &gone);
+    replace_copy(&repo, &unsigned(end.clone()));
+    assert_eq!(s.get("/reduced").status, 500);
+    fs::remove_file(file_of(&repo, &oid(&end))).unwrap();
+    assert_eq!(s.get("/reduced").status, 200);
+}
+
+#[test]
+fn a_view_is_reduced_where_nobody_was_revoked() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    s.look_after();
+    let content = json!({ "type": "blob", "data": "eAo=", "encoding": "base64" });
+    let op = write_file("human:a", &a, "a.txt", &oid(&content), &[]);
+    let batch = json!({ "objects": [content, op] });
+    assert_eq!(s.post("human:a", &a, "/objects/batch", &batch).status, 200);
+    for _ in 0..2 {
+        let r = s.get("/reduced");
+        let status = &r.body["statuses"][oid(&op)];
+        assert_eq!((r.status, status), (200, &json!("accepted")));
+    }
+}
+
+/// `object` with another role in it.
+fn spoilt(object: &[u8]) -> Vec<u8> {
+    let at = object.windows(8).position(|w| w == b"proposer").unwrap();
+    let mut spoilt = object.to_vec();
+    spoilt[at] = b'P';
+    spoilt
+}
+
+fn put_all(files: &BTreeMap<PathBuf, Vec<u8>>) {
+    for (path, bytes) in files {
+        fs::write(path, bytes).unwrap();
+    }
+}
+
+#[test]
+fn copies_stay_as_they_are_while_a_membership_is_missing() {
+    // The last one is there, and cannot be read.
+    for lost in LOST.into_iter().chain([&["changed"][..]]) {
+        let data = TempDir::new().unwrap();
+        let s = start(&data);
+        let a = s.enlist("human:a", "proposer");
+        s.look_after();
+        let n = s.enlist("human:n", "proposer");
+        s.look_after();
+        let root = s.root.clone();
+        drop(s);
+        let repo = data.path().join("acme/web");
+        // Of two copies, the one that a member signed waits next to its place.
+        let op = signed(operation("human:n", 1), "human:n", &n);
+        let stranger = generate_keypair().unwrap();
+        replace_copy(
+            &repo,
+            &signed(operation("human:n", 1), "human:n", &stranger),
+        );
+        leave_aside(&repo, &op);
+        let [objects, packs] = ["objects", "packs"].map(|d| repo.join(".avcs").join(d));
+        let (before, backup) = (files(&objects), files(&packs));
+        match lost {
+            ["changed"] => {
+                let pack = packs.join("pack-1.pack");
+                fs::write(&pack, spoilt(&fs::read(&pack).unwrap())).unwrap();
+            }
+            _ => lose(&repo, lost),
+        }
+        let s = start_as(data.path(), root.clone(), ReadAccess::Public);
+        assert_eq!(s.get("/have").status, 503, "{lost:?}");
+        drop(s);
+        // Only the name of the one that waits may be another one.
+        let copies = |files: BTreeMap<_, Vec<u8>>| files.into_values().collect::<BTreeSet<_>>();
+        assert!(copies(files(&objects)) == copies(before), "{lost:?}");
+        put_all(&backup);
+        let s = start_as(data.path(), root, ReadAccess::Public);
+        let stored = s.get(&format!("/objects/{}", oid(&op))).body;
+        assert_eq!(stored["sig"], op["sig"], "{lost:?}");
+        assert_eq!(s.post("human:a", &a, "/objects", &intent("x")).status, 200);
+    }
+}
+
+#[test]
+fn a_membership_that_waits_next_to_its_place_is_not_missing() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let key = generate_keypair().unwrap();
+    let member = membership("human:a", &key, "proposer", &s.root);
+    assert_eq!(s.post("root", &s.root, "/objects", &member).status, 200);
+    let root = s.root.clone();
+    drop(s);
+    let repo = data.path().join("acme/web");
+    leave_aside(&repo, &member);
+    fs::remove_file(file_of(&repo, &oid(&member))).unwrap();
+    let s = start_as(data.path(), root, ReadAccess::Public);
+    assert_eq!(
+        s.post("human:a", &key, "/objects", &intent("x")).status,
+        200
+    );
+}
+
+/// The README, under "Repair a damaged pack": both files of a pack are damaged.
+#[test]
+fn a_damaged_pack_can_be_taken_out_once_its_copy_is_there() {
+    let data = TempDir::new().unwrap();
+    let (s, [a, gone], end) = two_packs(&data);
+    let root = s.root.clone();
+    drop(s);
+    let packs = data.path().join("acme/web/.avcs/packs");
+    let backup = files(&packs);
+    let old = ["pack", "idx"].map(|kind| packs.join(format!("pack-1.{kind}")));
+    for file in &old {
+        fs::write(file, &backup[file][..backup[file].len() / 2]).unwrap();
+    }
+    put_back(&backup, &packs);
+    assert!(packs.join("pack-2.idx").exists());
+    let s = start_as(data.path(), root.clone(), ReadAccess::Public);
+    assert_eq!(s.get("/have").status, 503);
+    drop(s);
+    for file in &old {
+        fs::remove_file(file).unwrap();
+    }
+    let s = start_as(data.path(), root, ReadAccess::Public);
+    let have = s.get("/have").body;
+    assert!(have.as_array().unwrap().contains(&json!(oid(&end))));
+    let put = |who: &str, key| s.post(who, key, "/objects", &intent("x")).status;
+    assert_eq!((put("human:a", &a), put("human:g", &gone)), (200, 401));
+}
+
+#[test]
+fn nothing_is_packed_while_a_pack_is_missing() {
+    for restarted in [false, true] {
+        for lost in LOST {
+            let case = format!("{lost:?}, restarted: {restarted}");
+            let data = TempDir::new().unwrap();
+            let s = start(&data);
+            let a = s.enlist("human:a", "proposer");
+            s.look_after();
+            // One that says nothing about members.
+            let put = |s: &Server, title: &str| {
+                let r = s.post("human:a", &a, "/objects", &intent(title));
+                assert_eq!(r.status, 200, "{case}");
+            };
+            put(&s, "1");
+            s.look_after();
+            let s = match restarted {
+                false => s,
+                true => {
+                    let root = s.root.clone();
+                    drop(s);
+                    start_as(data.path(), root, ReadAccess::Public)
+                }
+            };
+            let repo = data.path().join("acme/web");
+            let packs = repo.join(".avcs/packs");
+            let backup = files(&packs);
+            lose(&repo, lost);
+            let left = files(&packs);
+            put(&s, "2");
+            s.look_after();
+            assert_eq!(s.state("human:a", &a)["packFailed"], true, "{case}");
+            assert_eq!(files(&packs), left, "{case}");
+            assert!(!repo.join(".avcs-server.packing").exists());
+
+            put_all(&backup);
+            let (name, open) = s.repos.as_ref().unwrap().all_open().remove(0);
+            assert_eq!(open.pack(&name).unwrap(), 1, "{case}");
+            assert_eq!(s.state("human:a", &a)["packFailed"], false, "{case}");
+            assert!(packs.join("pack-2.idx").exists(), "{case}");
+            // The new one is known from now on.
+            fs::remove_file(packs.join("pack-2.idx")).unwrap();
+            put(&s, "3");
+            open.pack(&name).unwrap_err();
+        }
+    }
+}
+
 #[test]
 fn a_repository_without_a_membership_that_its_log_names_is_not_served() {
     for lost in LOST {
