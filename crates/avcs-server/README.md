@@ -103,6 +103,7 @@ They are there only if there is something to tell, and the reference client pass
 |---|---|---|
 | `unknownOperations` | `oid`, `kind` | Operations that this version does not know |
 | `missingContents` | `operation`, `oid` | Operations that wait for the blob `oid` |
+| `pendingOperations` | oids | Operations that wait for another operation, or were built on one that waits. Those in the two lists above are not named again |
 | `malformedObjects` | oids | Objects that were left out, as they lack the form of their type |
 | `absentElsewhere` | `oid`, `namedBy` | What the protected heads of other views were built on and is not here |
 
@@ -117,11 +118,13 @@ If there is no answer, `code` says why. The log has the details, such as whose k
 | 422 | `too_much` | The view is over a limit, which is named in `limit` and `max` |
 | 422 | `malformed`, `unknown_kind` | The view rests on an object that cannot be used, or on a damaged copy |
 | 503 | `stopped` | It took longer than 30 seconds. It is not tried again for five minutes |
-| 503 | none | Too many wait. Ask again |
+| 503 | none | Too many wait, or the repository changed meanwhile. Ask again |
 
 One view is reduced at a time in the whole server, and nobody else is kept from reading or writing
-meanwhile. Up to 32 requests wait up to 15 seconds for their turn. The answer is kept until something
-changes. **Give the server 6 GB of memory**, as a single reduction may need most of that.
+meanwhile. Up to 32 requests wait up to 45 seconds for their turn. The next one is for the repository that
+had the least time lately. So an answer can take 80 seconds: let the proxy wait for that long. If something
+is written while a view is reduced, it is reduced again as long as there is time, and otherwise the answer
+is the state from before that, with its `cursor`. The answer is kept until something changes. **Give the server 6 GB of memory**, as a single reduction may need most of that.
 
 ## Limits
 
@@ -134,8 +137,10 @@ The evidence that one member has in a repository may take 512 MiB of memory (`me
 that counts about 4 KiB for a usual piece: enough for some 130,000 of them. All keys of the member that
 count are added up, and evidence that is stored stays. Over it, new evidence of this member is refused
 with 413, the log names them once, and all else is taken. To make room, revoke the key and enlist a new
-one: the old evidence counts no more. After a start, what is there is counted in the background, and until
-then nothing is refused.
+one: the old evidence counts no more. **Every `pass` that was signed with that key stops counting, too**, so
+what needs one may have to be tested again before it can be finalized. After a start, what is there is
+counted in the background, and until then nothing is refused. Evidence that is damaged is left out, and the
+log names it.
 
 Receiving the bodies of writes with and without `AVCS-Content-SHA256`, receiving those of `/objects/fetch`, writing, reading, sending large
 answers and waiting for `/events` each have their own places: so many in all, for each address and for

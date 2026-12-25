@@ -140,12 +140,18 @@ try {
   const { sig: _, oid: __, ...op } = { ...known, body: { ...known.body, kind: "later" } } as Json;
   const later = computeOid("operation", op);
   const sig = { keyId: "human:a", alg: "ed25519", sig: signMessage(one!.privateKey, later) };
-  await (await Repo.open(join(data, name))).store.put({ ...op, sig } as never);
+  const { store } = await Repo.open(join(data, name));
+  await store.put({ ...op, sig } as never);
+  const { sig: ___, oid: ____, ...plain } = known;
+  const waits = { ...plain, causalDeps: [`operation_${"0".repeat(32)}`] } as Json;
+  const waiting = computeOid("operation", waits);
+  await store.put({ ...waits, sig: { ...sig, sig: signMessage(one!.privateKey, waiting) } } as never);
   server = await serve();
   const told = await hubReduced(rust, "main", { signer: a!.signWith });
   assert(told?.status === "ok");
   const body = told.body as unknown as Json;
   assert.deepEqual(body.unknownOperations, { count: 1, first: [{ oid: later, kind: "later" }] });
+  assert.deepEqual(body.pendingOperations, { count: 1, first: [waiting] });
   assert.equal(body.treeHash, (await repo.materialize("main")).treeHash);
   console.log("ok");
 } finally {

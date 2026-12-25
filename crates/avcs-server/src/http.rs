@@ -495,12 +495,9 @@ impl Server {
         view: String,
     ) -> Result<Arc<Reduced>, Answer> {
         let full = || Answer::again(503, "too many requests for a reduction", 5);
-        let waiting = self.folds.waiting.take(&way.keys(), 1, NOW).await;
-        let waiting = waiting.ok_or_else(full)?;
-        let turn = self.folds.turn.clone().acquire_owned();
-        let turn = timeout(FOLD_WAIT, turn).await.map_err(|_| full())?;
-        let turn = turn.map_err(|_| full())?;
-        drop(waiting);
+        let line = &self.folds.line;
+        let turn = line.take(way.address.clone(), Key::Repo(name.clone()), FOLD_WAIT);
+        let turn = turn.await.ok_or_else(full)?;
         let (folds, stopping) = (self.folds.clone(), self.stopping.clone());
         let work = blocking(move || {
             let _turn = turn;
@@ -510,6 +507,10 @@ impl Server {
             }
             let end = Instant::now() + FOLD_TIME;
             let outcome = repo.reduce(&view, &|| Instant::now() >= end || *stopping.borrow())?;
+            if outcome.stopped && *stopping.borrow() {
+                // The view may be as quick as any.
+                return Err(Answer::again(503, "the server is stopping", 5));
+            }
             folds.keep(&name, &view, &outcome);
             outcome.result
         });
@@ -862,7 +863,12 @@ mod tests {
             }
         };
         // Somebody has the turn.
-        let turn = server.folds.turn.clone().acquire_owned().await.unwrap();
+        let turn = server
+            .folds
+            .line
+            .take(way(9).address, Key::Repo("c/d".into()), FOLD_WAIT)
+            .await
+            .unwrap();
         let most = crate::limits::FOLDS_WAITING;
         let start = tokio::time::Instant::now();
         let waiting: Vec<_> = (0..most.address).map(|_| tokio::spawn(ask(1))).collect();
@@ -891,7 +897,12 @@ mod tests {
         assert_eq!(made.status, 200);
         let shared = after.await.unwrap();
         assert_eq!(shared.body.as_ptr(), made.body.as_ptr());
-        let _turn = server.folds.turn.clone().acquire_owned().await.unwrap();
+        let _turn = server
+            .folds
+            .line
+            .take(way(9).address, Key::Repo("c/d".into()), FOLD_WAIT)
+            .await
+            .unwrap();
         assert_eq!(ask(2).await, made);
     }
 }

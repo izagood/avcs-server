@@ -150,6 +150,8 @@ struct Evidence {
     by: HashMap<PublicKey, u64>,
     /// Whether what is stored from now on has to be added.
     adding: bool,
+    /// Of what was there at the start, what the disk did not give. It is tried again.
+    unread: Vec<String>,
     /// The keys that the log named because they have no more room.
     told: HashSet<PublicKey>,
 }
@@ -176,6 +178,8 @@ pub struct Repo {
     unapplied: Mutex<Unapplied>,
     unsettled: Mutex<Unsettled>,
     evidence: Mutex<Evidence>,
+    /// What the log said last about each view, as a hash.
+    pub(crate) told: Mutex<HashMap<String, String>>,
     pub(crate) upkeep: Mutex<Upkeep>,
     /// Answers of a moment ago, for others who ask the same.
     recent: Mutex<Vec<Recent>>,
@@ -207,6 +211,7 @@ impl Repo {
             unapplied: Mutex::default(),
             unsettled: Mutex::default(),
             evidence: Mutex::default(),
+            told: Mutex::default(),
             upkeep: Mutex::default(),
             recent: Mutex::default(),
             packing: Mutex::default(),
@@ -309,52 +314,84 @@ impl Repo {
         (u.writing || u.comparing).then_some(u.count)
     }
 
+    /// The same for as long as no redaction or membership comes in, and `None` while one of them
+    /// may still have to be applied.
+    pub(crate) fn settled(&self) -> Option<u64> {
+        let u = lock(&self.unsettled);
+        (!u.writing && !u.comparing).then_some(u.count)
+    }
+
+    /// Begin or end a write that may let a redaction count.
+    #[cfg(test)]
+    pub(crate) fn unsettle(&self, writing: bool) {
+        let mut u = lock(&self.unsettled);
+        u.count += u64::from(writing);
+        u.writing = writing;
+    }
+
     /// The root keys, as text.
     pub(crate) fn root_keys(&self) -> Vec<String> {
         self.roots.iter().map(PublicKey::to_pem).collect()
     }
 
     /// Count the evidence that was there at the start, if that is not done yet. Writes go on
-    /// meanwhile, and are added to it.
+    /// meanwhile, and are added to it. What cannot be used counts nothing.
     pub(crate) fn count_evidence(&self) -> Result<(), StoreError> {
-        let there = {
+        let (is_first, there) = {
             let _alone = lock(&self.writing);
-            if std::mem::replace(&mut lock(&self.evidence).adding, true) {
+            let mut evidence = lock(&self.evidence);
+            if evidence.adding && evidence.unread.is_empty() {
                 return Ok(());
             }
-            self.store.list_oids(Some("evidence"))
+            let is_first = !std::mem::replace(&mut evidence.adding, true);
+            let unread = std::mem::take(&mut evidence.unread);
+            drop(evidence);
+            let there = match is_first {
+                true => self.store.list_oids(Some("evidence")),
+                false => Ok(unread),
+            };
+            (is_first, there)
         };
-        let count = |there: Vec<String>| {
-            let members = self.members()?;
-            let mut sums: HashMap<_, u64> = HashMap::new();
-            for oid in there {
-                if let Some(mut object) = self.find(&oid)?
-                    && let Some(key) = evidence_key(&members, &object)
-                {
+        let members = there.and_then(|there| Ok((there, self.members()?)));
+        let (there, members) = match members {
+            Ok(found) => found,
+            Err(e) => {
+                // From the beginning the next time.
+                *lock(&self.evidence) = Evidence::default();
+                return Err(e);
+            }
+        };
+        let mut sums: HashMap<_, u64> = HashMap::new();
+        let (mut damaged, mut unread) = (Vec::new(), Vec::new());
+        let mut error = None;
+        for oid in there {
+            match self.find(&oid) {
+                Ok(object) => {
+                    let Some(mut object) = object else { continue };
+                    let Some(key) = evidence_key(&members, &object) else {
+                        continue;
+                    };
                     // Counted like one that comes in, which has none.
                     if let Value::Obj(map) = &mut object {
                         map.remove("oid");
                     }
                     *sums.entry(key).or_default() += memory(&object);
                 }
-            }
-            Ok::<_, StoreError>(sums)
-        };
-        let sums = there.and_then(count);
-        let mut evidence = lock(&self.evidence);
-        match sums {
-            Ok(sums) => {
-                for (key, sum) in sums {
-                    *evidence.by.entry(key).or_default() += sum;
+                Err(e @ (StoreError::Io { .. } | StoreError::LockTimeout(_))) => {
+                    unread.push(oid);
+                    error.get_or_insert(e);
                 }
-                Ok(())
-            }
-            Err(e) => {
-                // From the beginning the next time.
-                *evidence = Evidence::default();
-                Err(e)
+                Err(e) => damaged.push(format!("evidence that cannot be used is not counted: {e}")),
             }
         }
+        crate::log_first("warning", &self.name(), damaged.into_iter());
+        let mut evidence = lock(&self.evidence);
+        for (key, sum) in sums {
+            *evidence.by.entry(key).or_default() += sum;
+        }
+        evidence.unread = unread;
+        // Said once, however often it is tried.
+        error.filter(|_| is_first).map_or(Ok(()), Err)
     }
 
     /// Add a new piece of evidence to what its member has, if there is room for it.
@@ -1425,6 +1462,59 @@ mod tests {
         let key = PublicKey::from_pem(&a.public_key).unwrap();
         let by = &lock(&repo.evidence).by;
         assert_eq!(by, &HashMap::from([(key, 4 * memory(&there[0]))]));
+    }
+
+    #[test]
+    fn evidence_that_cannot_be_read_keeps_nothing_else_from_being_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = generate_keypair().unwrap();
+        let made = with_members(dir.path(), &[("a", &a)]);
+        let there = [0, 1, 2].map(|n| evidence("a", n, &a));
+        let files = there.each_ref().map(|e| {
+            let oid = made.store.put(e).unwrap();
+            let mut found = Vec::new();
+            for shard in std::fs::read_dir(made.store.root().join("objects")).unwrap() {
+                let file = shard.unwrap().path().join(format!("{oid}.json"));
+                found.extend(file.exists().then_some(file));
+            }
+            found.remove(0)
+        });
+        std::fs::write(&files[1], "{").unwrap();
+        let allow = |mode| {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            std::fs::set_permissions(&files[2], mode).unwrap();
+        };
+        allow(0);
+        if std::fs::read(&files[2]).is_ok() {
+            // Root may read everything.
+            return;
+        }
+        let repo = Repo::new(made.store, made.roots, Decided::default()).unwrap();
+        let size = memory(&there[0]);
+        let key = PublicKey::from_pem(&a.public_key).unwrap();
+        let sum = || lock(&repo.evidence).by.get(&key).copied();
+        // Said the first time only.
+        assert!(repo.count_evidence().is_err());
+        assert!(repo.count_evidence().is_ok());
+        assert_eq!(sum(), Some(size));
+        lock(&repo.evidence)
+            .by
+            .insert(key, MEMBER_EVIDENCE - size + 1);
+        let sender = Sender {
+            actor: "root".into(),
+            key: None,
+        };
+        let verdicts = repo.store_all(&sender, vec![evidence("a", 3, &a)]).unwrap();
+        assert_eq!(
+            verdicts[0].as_ref().unwrap().as_ref().unwrap_err().status,
+            413
+        );
+        // What the disk gives later is added, once.
+        allow(0o600);
+        for _ in 0..2 {
+            repo.count_evidence().unwrap();
+            assert_eq!(sum(), Some(MEMBER_EVIDENCE + 1));
+        }
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub mod connection;
 mod fold;
 pub mod http;
 pub mod limits;
+pub mod line;
 pub mod members;
 pub mod places;
 pub mod repo;
@@ -32,15 +33,21 @@ pub mod weight;
 pub(crate) fn log_first(
     level: &str,
     name: &dyn std::fmt::Display,
-    mut lines: impl Iterator<Item = String>,
+    lines: impl Iterator<Item = String>,
 ) {
-    for line in lines.by_ref().take(20) {
+    for line in first(lines) {
         log(level, format_args!("{name}: {line}"));
     }
-    match lines.count() {
-        0 => {}
-        more => log(level, format_args!("{name}: and {more} more like this")),
+}
+
+/// The first few of `lines`, and how many more there are.
+pub(crate) fn first(mut lines: impl Iterator<Item = String>) -> Vec<String> {
+    let mut few: Vec<_> = lines.by_ref().take(20).collect();
+    let more = lines.count();
+    if more > 0 {
+        few.push(format!("and {more} more like this"));
     }
+    few
 }
 
 /// Write a line to the log, which is standard error.

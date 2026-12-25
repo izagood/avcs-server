@@ -3,7 +3,7 @@
 //! The reduction itself is the business of `avcs-repo`. Here is what one may cost, what is kept of
 //! it, and how it is told, in the form that the reference implementation has.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,13 +16,12 @@ use avcs_store::StoreError;
 use axum::body::Bytes;
 use serde::Serialize;
 use serde_json::json;
-use tokio::sync::Semaphore;
 
 use crate::answer::Answer;
 use crate::limits::{
-    FOLD_AGAIN, FOLDS_KEPT_BYTES, FOLDS_WAITING, NOTICES, REDUCED_BYTES, REDUCED_TREE,
+    FOLD_AGAIN, FOLD_SPARE, FOLDS_KEPT_BYTES, FOLDS_WAITING, NOTICES, REDUCED_BYTES, REDUCED_TREE,
 };
-use crate::places::Places;
+use crate::line::Line;
 use crate::repo::{Repo, lock};
 
 /// Goes into every tag. To be changed when the same objects give another answer than before, as
@@ -76,6 +75,8 @@ struct Body<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     missing_contents: Option<Notice<MissingContent<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pending_operations: Option<Notice<&'a String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     malformed_objects: Option<Notice<&'a String>>,
     /// Only if it is false: then everything was taken at its word.
     #[serde(skip_serializing_if = "Clone::clone")]
@@ -115,6 +116,21 @@ struct MissingContent<'a> {
     oid: &'a str,
 }
 
+/// The operations that wait for another operation, and not for anything else that is told.
+fn waiting(fold: &Fold) -> Vec<&String> {
+    let missing = fold.missing.iter().map(|m| &m.operation);
+    let told: HashSet<_> = missing
+        .chain(fold.unknown.iter().map(|u| &u.operation))
+        .collect();
+    let pending = fold.pending.iter();
+    pending.filter(|oid| !told.contains(oid)).collect()
+}
+
+/// The name of a kind, of which whoever made it chose the length.
+fn short(kind: &str) -> String {
+    kind.chars().take(64).collect()
+}
+
 /// Grows up to a size, and fails then.
 struct Bounded {
     bytes: Vec<u8>,
@@ -137,13 +153,13 @@ impl io::Write for Bounded {
 
 impl Reduced {
     fn new(view: &str, tag: &Tag, fold: Fold, max: usize) -> Result<Self, Answer> {
-        let r = fold.reduction;
+        let pending = waiting(&fold);
+        let r = &fold.reduction;
         let has_room = r.tree.len() <= REDUCED_TREE;
         let statuses = r.statuses.iter();
         let unknown = fold.unknown.iter().map(|u| UnknownOperation {
             oid: &u.operation,
-            // Whoever made it chose the name.
-            kind: u.kind.chars().take(64).collect(),
+            kind: short(&u.kind),
         });
         let elsewhere = &fold.absent_elsewhere;
         let absent = elsewhere.first.iter();
@@ -170,6 +186,7 @@ impl Reduced {
             unknown_operations: Notice::of(fold.unknown.len(), unknown),
             absent_elsewhere: Notice::of(elsewhere.count, absent),
             missing_contents: Notice::of(fold.missing.len(), missing),
+            pending_operations: Notice::of(pending.len(), pending.iter().copied()),
             malformed_objects: Notice::of(malformed.count, malformed.first.iter()),
             governed: fold.governed,
         };
@@ -182,7 +199,7 @@ impl Reduced {
         Ok(Self {
             etag: tag.etag.clone(),
             body: text.bytes.into(),
-            synth: r.synth_blobs,
+            synth: fold.reduction.synth_blobs,
         })
     }
 
@@ -358,9 +375,11 @@ pub(crate) struct Outcome {
     tag: Tag,
     /// Whether it holds for as long as the tag is the same.
     keep: bool,
-    /// Whether it was given up.
+    /// Whether it was given up, although it had all the time that there is.
     pub stopped: bool,
     pub result: Result<Arc<Reduced>, Answer>,
+    /// For the log, with the level of each.
+    notes: Vec<(&'static str, String)>,
 }
 
 impl Repo {
@@ -384,88 +403,133 @@ impl Repo {
     }
 
     /// Reduce `view`, until `stop` says that it takes too long. Nobody is kept from writing
-    /// meanwhile, so it is done again if the repository changed, but not without end.
+    /// meanwhile, so it is done again if the repository changed, but not without end. If there is
+    /// no time for that, what was made before is the answer, and is not kept.
     pub(crate) fn reduce(&self, view: &str, stop: &dyn Fn() -> bool) -> Result<Outcome, Answer> {
-        let mut before = self.tag(view)?;
+        let mut last: Option<(Option<u64>, Outcome)> = None;
         for attempt in 1.. {
+            // Before anything is read.
+            let settled = self.settled();
+            let before = self.tag(view)?;
             let fold = fold_view_until(&self.store, view, &FoldOptions::default(), stop);
+            let stopped = fold.as_ref().is_err_and(RepoError::is_stopped);
+            if stopped && let Some((settled, outcome)) = last {
+                return Ok(self.finish(view, self.if_settled(settled, outcome)));
+            }
             let after = self.tag(view)?;
             let is_same = before == after;
-            if !is_same && attempt < ATTEMPTS && !stop() {
-                before = after;
-                continue;
+            let mut tag = before;
+            if !is_same {
+                // It may have some of what came meanwhile, so it is the state of neither.
+                tag.etag = etag(&(tag.etag + &after.etag));
             }
-            let stopped = fold.as_ref().is_err_and(RepoError::is_stopped);
             // What the disk or a lock did may be over the next time.
             let passes = fold.as_ref().is_err_and(may_pass);
-            let result = match fold {
-                Ok(fold) => {
-                    self.tell_of(view, &fold);
-                    Reduced::new(view, &before, fold, REDUCED_BYTES).map(Arc::new)
-                }
-                Err(e) => {
-                    self.tell_why(view, &e);
-                    Err(refused(view, &e))
-                }
+            let notes = match &fold {
+                Ok(fold) => notes_of(fold),
+                Err(e) => why_not(e),
             };
-            return Ok(Outcome {
-                tag: before,
+            let result = match fold {
+                Ok(fold) => Reduced::new(view, &tag, fold, REDUCED_BYTES).map(Arc::new),
+                Err(e) => Err(refused(view, &e)),
+            };
+            let outcome = Outcome {
+                tag,
                 keep: is_same && !passes,
                 stopped,
                 result,
-            });
+                notes,
+            };
+            if is_same || stopped {
+                return Ok(self.finish(view, outcome));
+            }
+            let outcome = self.if_settled(settled, outcome);
+            // One that is large is not held while another one is made.
+            let size = outcome.result.as_ref().map_or(0, |r| r.bytes());
+            if attempt == ATTEMPTS || size > FOLD_SPARE {
+                return Ok(self.finish(view, outcome));
+            }
+            last = Some((settled, outcome));
         }
         unreachable!("the last attempt returns")
     }
 
-    fn tell_of(&self, view: &str, fold: &Fold) {
-        let name = format!("{}: view {view}", self.name());
-        let unknown = fold.unknown.iter();
-        let unknown = unknown.map(|u| format!("{} has the unknown kind {:?}", u.operation, u.kind));
-        crate::log_first("warning", &name, unknown);
-        let elsewhere = &fold.absent_elsewhere;
-        if let Some(first) = elsewhere.first.first() {
-            let (oid, by, n) = (&first.oid, &first.named_by, elsewhere.count);
-            crate::log(
-                "warning",
-                format_args!(
-                    "{name}: heads of other views lack {n} objects, such as {oid}, named by {by}"
-                ),
-            );
+    /// An outcome that is out of date by now, unless a redaction or a membership came since it
+    /// was `settled`: it may hold what nobody should read any more, or count what does not count.
+    fn if_settled(&self, settled: Option<u64>, outcome: Outcome) -> Outcome {
+        if settled.is_some() && self.settled() == settled {
+            return outcome;
         }
-        if let Some(first) = fold.missing.first() {
-            let (oid, by, n) = (&first.blob, &first.operation, fold.missing.len());
-            crate::log(
-                "warning",
-                format_args!("{name}: {n} operations lack a content, such as {by}: {oid}"),
-            );
-        }
-        if !fold.governed {
-            crate::log(
-                "warning",
-                format_args!("{name}: there are no members, so nothing is checked"),
-            );
-        }
-        if let Some(first) = fold.malformed.first.first() {
-            let n = fold.malformed.count;
-            crate::log(
-                "warning",
-                format_args!("{name}: {n} objects are malformed, such as {first}"),
-            );
+        Outcome {
+            result: Err(Answer::again(503, "the repository changed meanwhile", 5)),
+            notes: Vec::new(),
+            ..outcome
         }
     }
 
-    fn tell_why(&self, view: &str, e: &RepoError) {
-        let name = format!("{}: view {view}", self.name());
-        crate::log("error", format_args!("{name} is not reduced: {e}"));
-        if let RepoError::TooMuch { shares, .. } = e {
-            let shares = shares.iter().map(|s| {
-                let (actor, key, bytes) = (&s.actor, &s.public_key, s.bytes);
-                format!("{bytes} bytes are signed by {actor} with the key {key}")
-            });
-            crate::log_first("error", &name, shares);
+    /// Write the notes to the log, if they are not the same as the last time.
+    fn finish(&self, view: &str, mut outcome: Outcome) -> Outcome {
+        let notes = std::mem::take(&mut outcome.notes);
+        if outcome.result.is_err() && notes.is_empty() {
+            return outcome;
         }
+        let digest = sha256_hex(format!("{notes:?}"));
+        let old = lock(&self.told).insert(view.to_owned(), digest.clone());
+        if old.as_ref() != Some(&digest) {
+            for (level, note) in notes {
+                crate::log(level, format_args!("{}: view {view}: {note}", self.name()));
+            }
+        }
+        outcome
     }
+}
+
+/// What to tell the operator about a state.
+fn notes_of(fold: &Fold) -> Vec<(&'static str, String)> {
+    let unknown = fold.unknown.iter();
+    let unknown =
+        unknown.map(|u| format!("{} has the unknown kind {:?}", u.operation, short(&u.kind)));
+    let mut notes = crate::first(unknown);
+    let elsewhere = &fold.absent_elsewhere;
+    if let Some(first) = elsewhere.first.first() {
+        let (oid, by, n) = (&first.oid, &first.named_by, elsewhere.count);
+        notes.push(format!(
+            "heads of other views lack {n} objects, such as {oid}, named by {by}"
+        ));
+    }
+    if let Some(first) = fold.missing.first() {
+        let (oid, by, n) = (&first.blob, &first.operation, fold.missing.len());
+        notes.push(format!(
+            "{n} operations lack a content, such as {by}: {oid}"
+        ));
+    }
+    let pending = waiting(fold);
+    if let Some(first) = pending.first() {
+        let n = pending.len();
+        notes.push(format!(
+            "{n} operations wait for another one, such as {first}"
+        ));
+    }
+    if !fold.governed {
+        notes.push("there are no members, so nothing is checked".into());
+    }
+    if let Some(first) = fold.malformed.first.first() {
+        let n = fold.malformed.count;
+        notes.push(format!("{n} objects are malformed, such as {first}"));
+    }
+    notes.into_iter().map(|note| ("warning", note)).collect()
+}
+
+/// What to tell the operator when there is no state.
+fn why_not(e: &RepoError) -> Vec<(&'static str, String)> {
+    let mut notes = vec![format!("it is not reduced: {e}")];
+    if let RepoError::TooMuch { shares, .. } = e {
+        notes.extend(crate::first(shares.iter().map(|s| {
+            let (actor, key, bytes) = (&s.actor, &s.public_key, s.bytes);
+            format!("{bytes} bytes are signed by {actor} with the key {key}")
+        })));
+    }
+    notes.into_iter().map(|note| ("error", note)).collect()
 }
 
 /// An outcome that is kept.
@@ -483,16 +547,14 @@ struct Kept {
 pub(crate) struct Folds {
     /// The oldest first, one for each view.
     kept: Mutex<Vec<Kept>>,
-    pub waiting: Places,
-    pub turn: Arc<Semaphore>,
+    pub line: Line,
 }
 
 impl Default for Folds {
     fn default() -> Self {
         Self {
             kept: Mutex::default(),
-            waiting: Places::new(FOLDS_WAITING),
-            turn: Arc::new(Semaphore::new(1)),
+            line: Line::new(FOLDS_WAITING),
         }
     }
 }
@@ -627,6 +689,111 @@ mod tests {
         assert_eq!(ask(all).result.unwrap().body, whole.body);
     }
 
+    /// Reduce `main`, and `act` while the first reduction is at its end. There is no time for
+    /// another one, unless `again`.
+    fn while_writing(repo: &Repo, again: bool, act: impl Fn()) -> Outcome {
+        let asked = Cell::new(0);
+        let count = || {
+            asked.set(asked.get() + 1);
+            false
+        };
+        repo.reduce("main", &count).unwrap();
+        let all = asked.replace(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            if asked.get() == all {
+                act();
+            }
+            !again && asked.get() > all
+        };
+        repo.reduce("main", &stop).unwrap()
+    }
+
+    #[test]
+    fn what_was_made_is_the_answer_if_there_is_no_time_for_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        write(&repo, "a", "put_file", &[]);
+        let before = repo.tag("main").unwrap();
+        let plain = repo.reduce("main", &|| false).unwrap().result.unwrap();
+        let outcome = while_writing(&repo, false, || drop(write(&repo, "b", "put_file", &[])));
+        // Another try would have its time, and nothing is kept.
+        assert!(!outcome.stopped && !outcome.keep);
+        let made = outcome.result.clone().unwrap();
+        assert_eq!(made.body, plain.body);
+        assert_eq!(json(&made.answer(None))["cursor"], before.cursor);
+        // Nobody is told later that this is still the state.
+        let after = repo.tag("main").unwrap();
+        assert!(made.etag != before.etag && made.etag != after.etag);
+        let folds = Folds::default();
+        folds.keep("a/b", "main", &outcome);
+        assert!(folds.find("a/b", "main", &after).is_none());
+        // With time, it is what is there now.
+        let outcome = while_writing(&repo, true, || drop(write(&repo, "c", "put_file", &[])));
+        let made = outcome.result.unwrap();
+        assert_eq!(
+            json(&made.answer(None))["tree"].as_object().unwrap().len(),
+            3
+        );
+        assert_eq!(made.etag, repo.tag("main").unwrap().etag);
+        assert!(outcome.keep);
+    }
+
+    #[test]
+    fn what_was_made_before_a_redaction_or_a_membership_is_no_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        write(&repo, "a", "put_file", &[]);
+        let n = Cell::new(0);
+        let change = || {
+            n.set(n.get() + 1);
+            write(&repo, &format!("b{}", n.get()), "put_file", &[]);
+        };
+        let is_refused = |outcome: Outcome| {
+            assert!(!outcome.stopped && !outcome.keep);
+            let refused = outcome.result.unwrap_err();
+            assert_eq!((refused.status, refused.retry_after), (503, Some(5)));
+        };
+        // Whether it is done by then or not.
+        for ends in [true, false] {
+            is_refused(while_writing(&repo, false, || {
+                repo.unsettle(true);
+                change();
+                if ends {
+                    repo.unsettle(false);
+                }
+            }));
+        }
+        // Or it had begun before, and ends meanwhile.
+        is_refused(while_writing(&repo, false, || {
+            change();
+            repo.unsettle(false);
+        }));
+        change();
+        assert!(while_writing(&repo, false, change).result.is_ok());
+    }
+
+    #[test]
+    fn the_log_says_the_same_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let told = || lock(&repo.told).get("main").cloned();
+        let op = write(&repo, "a", &"x".repeat(1000), &[]);
+        let fold = || fold_view_until(&repo.store, "main", &FoldOptions::default(), &|| false);
+        let notes = notes_of(&fold().unwrap());
+        assert!(notes[0].1.contains(&op) && notes[0].1.len() < 200);
+        repo.reduce("main", &|| false).unwrap();
+        let first = told();
+        write(&repo, "b", "put_file", &[]);
+        assert_eq!(notes_of(&fold().unwrap()), notes);
+        repo.reduce("main", &|| false).unwrap();
+        assert_eq!(told(), first);
+        write(&repo, "c", "put_file", &[ABSENT]);
+        assert_ne!(notes_of(&fold().unwrap()), notes);
+        repo.reduce("main", &|| false).unwrap();
+        assert_ne!(told(), first);
+    }
+
     #[test]
     fn a_view_that_took_too_long_is_not_tried_again_at_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -695,6 +862,7 @@ mod tests {
                 keep: true,
                 stopped: false,
                 result: Ok(Arc::new(reduced)),
+                notes: Vec::new(),
             };
             folds.keep("a/b", view, &outcome);
             // Used, so that it stays longer than the next one.
@@ -836,7 +1004,12 @@ mod tests {
         write(&repo, "a", "put_file", &[]);
         let plain = ask();
         assert!(plain.get("unknownOperations").is_none());
-        for list in ["absentElsewhere", "missingContents", "malformedObjects"] {
+        for list in [
+            "absentElsewhere",
+            "missingContents",
+            "malformedObjects",
+            "pendingOperations",
+        ] {
             assert!(plain.get(list).is_none());
         }
         // Nobody has members here.
@@ -869,6 +1042,18 @@ mod tests {
         assert_eq!(
             told["malformedObjects"],
             json!({ "count": 1, "first": [malformed] })
+        );
+        assert_eq!(told["tree"], plain["tree"]);
+        // Those that are told of already do not wait for another operation.
+        assert!(told.get("pendingOperations").is_none());
+        let first = write(&repo, "d", "put_file", &[ABSENT]);
+        let second = write(&repo, "e", "put_file", &[&first]);
+        let mut both = [first, second];
+        both.sort();
+        let told = ask();
+        assert_eq!(
+            told["pendingOperations"],
+            json!({ "count": 2, "first": both })
         );
         assert_eq!(told["tree"], plain["tree"]);
     }

@@ -130,8 +130,10 @@ pub const FOLDS_WAITING: Share = Share {
     address: 8,
     repo: 16,
 };
-/// How long each of them waits.
-pub const FOLD_WAIT: Duration = Duration::from_secs(15);
+/// How long each of them waits: longer than a reduction may take.
+pub const FOLD_WAIT: Duration = Duration::from_secs(45);
+/// Bytes of a reduction that is held while the view is reduced again.
+pub const FOLD_SPARE: usize = 64 * 1024 * 1024;
 /// Bytes of reductions that are kept. The largest one fits.
 pub const FOLDS_KEPT_BYTES: usize = 384 * 1024 * 1024;
 /// Bytes of memory that the evidence of one member in a repository may take, by an estimate: a
