@@ -952,6 +952,10 @@ fn redactions_are_applied_only_when_all_is_stored() {
     let op = operation("human:c", 1);
     let store = ObjectStore::new(data.path().join("acme/web"));
     store.put(&op.clone().into()).unwrap();
+    // Stored but not applied, as by a server that was killed in between.
+    store
+        .put(&redaction(&oid(&one), "r", "human:c", &c).into())
+        .unwrap();
     let r = redaction(&oid(&one), "r", "human:c", &c);
     let batch = json!({ "objects": [r, signed(op, "human:c", &c)] });
     // Choosing between the two copies of the operation needs this lock.
