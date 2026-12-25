@@ -261,6 +261,40 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn however_many_come_at_once_only_one_has_the_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        let line = Arc::new(Line::new(crate::limits::FOLDS_WAITING));
+        let (at_work, had) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let many = (0..32).map(|i| {
+            let (line, at_work, had) = (line.clone(), at_work.clone(), had.clone());
+            tokio::spawn(async move {
+                let taking = line.take(from(i), to(&i.to_string()), LONG);
+                if i % 4 == 3 {
+                    // Some do not wait for it, or leave when they have it.
+                    _ = timeout(Duration::from_millis(u64::from(i)), taking).await;
+                    return;
+                }
+                let turn = taking.await.unwrap();
+                // As a reduction does, which goes on whoever leaves.
+                let work = tokio::task::spawn_blocking(move || {
+                    let _turn = turn;
+                    assert_eq!(at_work.fetch_add(1, SeqCst), 0, "one at a time");
+                    std::thread::sleep(Duration::from_millis(5));
+                    had.fetch_add(1, SeqCst);
+                    at_work.fetch_sub(1, SeqCst);
+                });
+                work.await.unwrap();
+            })
+        });
+        for one in many.collect::<Vec<_>>() {
+            one.await.unwrap();
+        }
+        assert_eq!(had.load(SeqCst), 24);
+        assert!(is_empty(&line));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn who_used_much_gives_way_when_there_is_no_room() {
         let line = Line::new(SHARE);

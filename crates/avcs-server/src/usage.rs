@@ -221,11 +221,6 @@ impl Usage {
         self.progress = Progress::Done;
     }
 
-    /// Whether all is counted that the disk gave.
-    pub fn is_counted(&self) -> bool {
-        self.progress == Progress::Done
-    }
-
     /// Whether everything is counted.
     pub fn is_complete(&self) -> bool {
         self.progress == Progress::Done && self.unread.is_empty()
@@ -470,16 +465,5 @@ impl Usage {
     #[cfg(test)]
     pub fn give_room(&mut self, key: &PublicKey, bytes: u64) {
         self.by.get_mut(key).unwrap().bytes -= bytes;
-    }
-
-    /// How many operations each member signed with each key that counts, the most first.
-    pub fn operations(&self, members: &Members) -> Vec<(&str, PublicKey, u64)> {
-        let shares = self.by.iter().filter(|(_, s)| s.operations > 0);
-        let shares = shares.map(|(key, s)| (s.actor.as_str(), *key, s.operations));
-        let mut shares: Vec<_> = shares
-            .filter(|(actor, key, _)| members.keys(actor).contains(key))
-            .collect();
-        shares.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)));
-        shares
     }
 }

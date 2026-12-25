@@ -138,7 +138,8 @@ pub const FOLD_TIME: Duration = Duration::from_secs(30);
 pub const FOLD_GRACE: Duration = Duration::from_secs(5);
 /// How long a view that took too long is not tried again.
 pub const FOLD_AGAIN: Duration = Duration::from_secs(300);
-/// Requests that wait until another view is reduced: one is at a time, as it may take some 5 GB.
+/// Requests that wait until another view is reduced: one is at a time, as it may take more than half
+/// of the memory that the README asks for.
 pub const FOLDS_WAITING: Share = Share {
     total: 32,
     address: 8,
@@ -161,7 +162,7 @@ pub const MEMBER_DEPS: u64 = 30_000_000;
 /// Operations that one names as what it was built on.
 pub const OPERATION_DEPS: usize = 16_384;
 /// Bytes that each of them takes in a reduction. To be changed with the crates that reduce.
-pub const OPERATION_DEP_BYTES: u64 = 140;
+pub const OPERATION_DEP_BYTES: u64 = 96;
 
 /// How long the log says nothing more of an error that it told of.
 pub const ERROR_AGAIN: Duration = Duration::from_secs(60);

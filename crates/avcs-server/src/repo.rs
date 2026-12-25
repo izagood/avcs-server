@@ -461,20 +461,6 @@ impl Repo {
         found.is_ok_and(|old| old.is_none_or(|old| old.get("sig") != taken.sig.as_ref()))
     }
 
-    /// Who signed the most operations, for the log.
-    pub(crate) fn most_operations(&self) -> Result<Vec<String>, Failure> {
-        let members = self.members()?;
-        let usage = lock(&self.usage);
-        if !usage.is_counted() {
-            return Ok(vec!["who signed how many is not counted yet".into()]);
-        }
-        let shares = usage.operations(&members).into_iter();
-        Ok(crate::first(shares.map(|(actor, key, n)| {
-            let key = key.to_pem();
-            format!("{n} operations in the repository are signed by {actor} with the key {key}")
-        })))
-    }
-
     /// How the repository is, for `/version`: what an operator or a member may have to look after.
     pub(crate) fn state(&self) -> Result<Json, Failure> {
         Ok(json!({
@@ -1395,7 +1381,7 @@ pub(crate) fn is_oid(oid: &str) -> bool {
 mod tests {
     use super::*;
     use crate::errors::Kind;
-    use crate::limits::{MEMBER_BYTES, MEMBER_DEPS, MEMBER_OPERATIONS};
+    use crate::limits::{MEMBER_BYTES, MEMBER_DEPS, MEMBER_OPERATIONS, OPERATION_DEP_BYTES};
     use crate::usage::memory;
     use std::cell::Cell;
 
@@ -1571,9 +1557,6 @@ mod tests {
         let status: Vec<_> = said.iter().map(|(s, _)| *s).collect();
         assert_eq!(status, [200, 413, 200, 200]);
         assert_eq!(said[1].1, "memberOperations exceeds 50000");
-        let told = repo.most_operations().unwrap();
-        assert!(told[0].starts_with("50000 operations in the repository are signed by a with"));
-        assert!(told[1].starts_with("1 operations in the repository are signed by b with"));
     }
 
     #[test]
@@ -1641,8 +1624,14 @@ mod tests {
         assert_eq!(statuses(&repo, made.to_vec()), [200; 4]);
         let check = |repo: &Repo| {
             let usage = lock(&repo.usage);
-            assert_eq!(usage.of(&public(&a)), [3 * one + 199 * 140, 3, 299]);
-            assert_eq!(usage.of(&public(&b)), [one + 100 * 140, 1, 100]);
+            assert_eq!(
+                usage.of(&public(&a)),
+                [3 * one + 199 * OPERATION_DEP_BYTES, 3, 299]
+            );
+            assert_eq!(
+                usage.of(&public(&b)),
+                [one + 100 * OPERATION_DEP_BYTES, 1, 100]
+            );
         };
         check(&repo);
         let repo = again(repo);
@@ -1957,7 +1946,7 @@ mod tests {
         repo.count_usage().unwrap();
         assert_eq!(statuses(&repo, vec![new(4)]), [200]);
         repo.count_usage().unwrap();
-        let sum = memory(&there[0]) + 3 * memory(&there[1]) + 5 * 140;
+        let sum = memory(&there[0]) + 3 * memory(&there[1]) + 5 * OPERATION_DEP_BYTES;
         assert_eq!(lock(&repo.usage).of(&public(&a)), [sum, 3, 15]);
     }
 
@@ -1980,7 +1969,7 @@ mod tests {
         usage.take(&members, &first.0, &first.1).unwrap();
         usage.found(&first.0, &first.1);
         usage.found(&second.0, &second.1);
-        let sum = MEMBER_BYTES + 2 * memory(&made[0]) + 5 * 140;
+        let sum = MEMBER_BYTES + 2 * memory(&made[0]) + 5 * OPERATION_DEP_BYTES;
         assert_eq!(usage.of(&public(&a)), [sum, 2, 10]);
         // The list is still there for the other one.
         usage.give_back(&first.0, &first.1);
