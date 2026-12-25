@@ -2,9 +2,10 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -13,7 +14,10 @@ use std::time::{Duration, Instant};
 use avcs_core::identity::{Keypair, PublicKey, generate_keypair, sign_message};
 use avcs_core::{Value, compute_oid, sha256_hex};
 use avcs_server::config::ReadAccess;
-use avcs_server::limits::{PLACE_TIME, RECEIVING, SENDING, STOP_TIME, STORING, WAITING, WRITING};
+use avcs_server::limits::{
+    ASKING, BODY_TIME, PACK_BYTES, PLACE_TIME, READING, RECEIVING, SENDING, SIG_ALG_BYTES,
+    SIG_BYTES, SIG_KEY_ID_BYTES, STOP_TIME, STORING, WAITING, WRITING,
+};
 use avcs_server::repos::Repos;
 use avcs_store::ObjectStore;
 use serde_json::{Value as Json, json};
@@ -136,6 +140,22 @@ impl Server {
         let body = body.to_string();
         let auth = credential(who, key, "POST", REPO, path, &body);
         self.send("POST", &format!("{REPO}{path}"), Some(&auth), &body)
+    }
+
+    /// `/unconfirmed` as a member sees it.
+    fn unconfirmed(&self, who: &str, key: &Keypair) -> Json {
+        let auth = credential(who, key, "GET", REPO, "/unconfirmed", "");
+        let r = self.send("GET", &format!("{REPO}/unconfirmed"), Some(&auth), "");
+        assert_eq!(r.status, 200, "{}", r.body);
+        r.body
+    }
+
+    /// `/version` as a member sees it.
+    fn state(&self, who: &str, key: &Keypair) -> Json {
+        let auth = credential(who, key, "GET", REPO, "/version", "");
+        let r = self.send("GET", &format!("{REPO}/version"), Some(&auth), "");
+        assert_eq!(r.status, 200, "{}", r.body);
+        r.body
     }
 
     fn enlist(&self, who: &str, role: &str) -> Keypair {
@@ -385,7 +405,7 @@ fn bodies_of_one_address_leave_places_for_the_others() {
     let data = TempDir::new().unwrap();
     let s = start(&data);
     s.enlist("human:a", "proposer");
-    let slow: Vec<_> = (0..RECEIVING.address)
+    let slow: Vec<_> = (0..ASKING.address)
         .map(|_| s.begin("1.1.1.1", FETCH))
         .collect();
     thread::sleep(Duration::from_millis(300));
@@ -400,11 +420,44 @@ fn bodies_of_one_address_leave_places_for_the_others() {
 }
 
 #[test]
+fn bodies_that_need_no_login_leave_places_for_writes() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let m = membership("human:a", &a, "proposer", &s.root);
+    assert_eq!(s.write_from("9.9.9.9", "/acme/other", &m), "200");
+    let mut slow = Vec::new();
+    for n in 0..RECEIVING.total.max(ASKING.total) {
+        let address = format!("1.1.1.{}", n / ASKING.address);
+        // No repository has all the places either.
+        let to = ["web", "other"][n % 2];
+        slow.push(s.begin(&address, &FETCH.replace("web", to)));
+    }
+    thread::sleep(Duration::from_millis(300));
+    let begin = Instant::now();
+    assert_eq!(s.write_from("2.2.2.2", REPO, &intent("x")), "200");
+    assert!(begin.elapsed() < PLACE_TIME);
+}
+
+#[test]
+fn a_fetch_from_no_repository_is_answered_before_its_body() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let begin = Instant::now();
+    let fetch = FETCH.replace("web", "none");
+    assert_eq!(s.status_from("1.1.1.1", &fetch), "200");
+    assert!(begin.elapsed() < BODY_TIME / 2);
+    let r = s.send("POST", "/acme/none/objects/fetch", None, r#"{"oids":[]}"#);
+    assert_eq!(r.body, json!({ "objects": [], "truncated": false }));
+    assert!(!data.path().join("acme/none").exists());
+}
+
+#[test]
 fn a_request_waits_longer_while_its_body_is_not_read() {
     let data = TempDir::new().unwrap();
     let s = start(&data);
     s.enlist("human:a", "proposer");
-    let slow: Vec<_> = (0..RECEIVING.address)
+    let slow: Vec<_> = (0..ASKING.address)
         .map(|_| s.begin("1.1.1.1", FETCH))
         .collect();
     thread::sleep(Duration::from_millis(300));
@@ -535,6 +588,51 @@ fn writes_of_one_address_to_many_repositories_leave_places_for_the_others() {
 }
 
 #[test]
+fn writes_that_wait_for_one_repository_leave_places_for_other_repositories() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let m = membership("human:a", &a, "proposer", &s.root);
+    let op = operation("human:a", 1);
+    let better = signed(op.clone(), "human:a", &a);
+    let repos = [REPO, "/acme/two"];
+    let stores = repos.map(|repo| {
+        assert_eq!(s.write_from("1.1.1.1", repo, &m), "200");
+        let store = ObjectStore::new(data.path().join(&repo[1..]));
+        store.put(&op.clone().into()).unwrap();
+        store
+    });
+    // Choosing between two copies waits for these locks.
+    let locks = stores
+        .each_ref()
+        .map(|store| store.lock("pack", &Default::default()).unwrap());
+    thread::scope(|scope| {
+        let write = |address, repo| {
+            let (s, better) = (&s, &better);
+            let write = scope.spawn(move || s.write_from(address, repo, better));
+            // One after the other, so that the first one has the turn.
+            thread::sleep(Duration::from_millis(200));
+            write
+        };
+        let mut waiting: Vec<_> = repos.map(|repo| write("1.1.1.1", repo)).into();
+        for repo in repos {
+            waiting.extend((0..STORING.address).map(|_| write("2.2.2.2", repo)));
+        }
+        for title in ["x", "y"] {
+            let begin = Instant::now();
+            let status = s.write_from("2.2.2.2", "/acme/other", &intent(title));
+            assert_eq!(status, "200");
+            assert!(begin.elapsed() < PLACE_TIME);
+        }
+        assert!(waiting.iter().all(|w| !w.is_finished()));
+        drop(locks);
+        for w in waiting {
+            assert_eq!(w.join().unwrap(), "200");
+        }
+    });
+}
+
+#[test]
 fn waiters_of_one_address_leave_places_for_the_others() {
     let data = TempDir::new().unwrap();
     let s = start(&data);
@@ -568,6 +666,191 @@ fn a_large_answer_that_nobody_takes_uses_the_share_of_its_address() {
         s.get(&format!("/objects/{}", oid(&large))).body["data"],
         large["data"]
     );
+}
+
+#[test]
+fn answers_that_nobody_takes_do_not_keep_others_from_reading() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let large = json!({ "type": "blob", "data": "eHh4".repeat(1_900_000), "encoding": "base64" });
+    assert_eq!(s.post("human:a", &a, "/objects", &large).status, 200);
+    let get = format!("GET /acme/web/objects/{} HTTP/1.1\r\n\r\n", oid(&large));
+    let have = "GET /acme/web/have HTTP/1.1\r\n\r\n";
+    // As many addresses as it takes to use all places for reading.
+    let hoarders = ["1.1.1.1", "1.1.1.2"];
+    assert!(hoarders.len() * READING.address >= READING.total);
+    let n = SENDING.address * 1024 / 7_600_000;
+    let begin_all = |n: usize| -> Vec<_> {
+        let each = hoarders.iter().flat_map(|a| vec![*a; n]);
+        each.map(|address| s.begin(address, &get)).collect()
+    };
+    let _held = begin_all(n);
+    thread::sleep(Duration::from_secs(2));
+    let _more = begin_all(READING.address);
+    thread::sleep(Duration::from_secs(1));
+    let begin = Instant::now();
+    assert_eq!(s.status_from("2.2.2.2", &get), "200");
+    // Nor do they keep the same address from what is small.
+    assert_eq!(s.status_from("1.1.1.1", have), "200");
+    assert!(begin.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn a_read_waits_for_room_to_send_its_answer() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let large = json!({ "type": "blob", "data": "eHh4".repeat(1_900_000), "encoding": "base64" });
+    assert_eq!(s.post("human:a", &a, "/objects", &large).status, 200);
+    let get = format!("GET /acme/web/objects/{} HTTP/1.1\r\n\r\n", oid(&large));
+    let n = SENDING.address * 1024 / 7_600_000;
+    let held: Vec<_> = (0..n).map(|_| s.begin("1.1.1.1", &get)).collect();
+    thread::sleep(Duration::from_secs(2));
+    thread::scope(|scope| {
+        let (s, get) = (&s, &get);
+        let waits = scope.spawn(move || s.status_from("1.1.1.1", get));
+        thread::sleep(Duration::from_secs(1));
+        assert!(!waits.is_finished());
+        drop(held);
+        assert_eq!(waits.join().unwrap(), "200");
+    });
+}
+
+#[test]
+fn a_body_that_takes_too_long_is_not_waited_for() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    s.enlist("human:a", "proposer");
+    let begin = Instant::now();
+    assert_eq!(s.status_from("1.1.1.1", FETCH), "408");
+    let took = begin.elapsed();
+    assert!(took >= BODY_TIME && took < BODY_TIME + Duration::from_secs(5));
+}
+
+#[test]
+fn only_members_learn_how_a_repository_is() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "reader");
+    let public = s.get("/version").body;
+    let counts = [
+        "packFailed",
+        "tooLargeToPack",
+        "unappliedRedactions",
+        "unconfirmedObjects",
+        "unverifiedMemberships",
+    ];
+    for name in counts {
+        assert!(public.get(name).is_none(), "{name}");
+        assert!(s.state("human:a", &a).get(name).is_some(), "{name}");
+    }
+    // Whoever is none still learns what the server can do.
+    let stranger = generate_keypair().unwrap();
+    assert_eq!(s.state("human:a", &stranger), public);
+    let r = s.send("GET", "/acme/web/version", Some("nonsense"), "");
+    assert_eq!((r.status, r.body), (200, public.clone()));
+    let r = s.send("GET", "/acme/none/version", None, "");
+    assert_eq!((r.status, r.body), (200, public));
+}
+
+#[test]
+fn only_members_learn_what_is_unconfirmed() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "reader");
+    let ask = |repo: &str, auth: Option<(&str, &Keypair)>| {
+        let auth = auth.map(|(who, key)| credential(who, key, "GET", repo, "/unconfirmed", ""));
+        let to = format!("{repo}/unconfirmed");
+        s.send("GET", &to, auth.as_deref(), "").status
+    };
+    let stranger = generate_keypair().unwrap();
+    for repo in [REPO, "/acme/none"] {
+        assert_eq!(ask(repo, None), 401, "{repo}");
+        assert_eq!(ask(repo, Some(("human:a", &stranger))), 401, "{repo}");
+        assert_eq!(ask(repo, Some(("root", &s.root))), 200, "{repo}");
+    }
+    assert_eq!(ask(REPO, Some(("human:a", &a))), 200);
+}
+
+#[test]
+fn settings_of_a_proxy_that_do_not_fit_are_told_once() {
+    let dir = TempDir::new().unwrap();
+    let keys = dir.path().join("root.pem");
+    fs::write(&keys, generate_keypair().unwrap().public_key).unwrap();
+    let log_of = |proxies: &str, headers: &[&str]| {
+        let mut server = Command::new(env!("CARGO_BIN_EXE_avcs-server"))
+            .env("AVCS_SERVER_ROOT_KEYS", &keys)
+            .env("AVCS_SERVER_DATA", dir.path().join("data"))
+            .env("AVCS_SERVER_PROXIES", proxies)
+            .env("PORT", "0")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        let mut out = BufReader::new(server.stdout.take().unwrap());
+        out.read_line(&mut line).unwrap();
+        let address = line.split_once("http://").unwrap().1;
+        let address = address.split_whitespace().next().unwrap();
+        for header in headers {
+            let path = if *header == "health" {
+                "/healthz"
+            } else {
+                "/a/b/have"
+            };
+            let header = header.strip_prefix("health").unwrap_or(header);
+            let mut s = TcpStream::connect(address).unwrap();
+            write!(
+                s,
+                "GET {path} HTTP/1.1\r\nconnection: close\r\nhost: x\r\n{header}\r\n"
+            )
+            .unwrap();
+            s.read_to_end(&mut Vec::new()).unwrap();
+        }
+        server.kill().unwrap();
+        let log = server.wait_with_output().unwrap().stderr;
+        String::from_utf8(log).unwrap()
+    };
+    let (none, good) = ("", "X-Forwarded-For: 1.1.1.1\r\n");
+    let (port, own) = (
+        "X-Forwarded-For: 1.1.1.1:80\r\n",
+        "X-Forwarded-For: 127.0.0.1\r\n",
+    );
+    for (proxies, header, says) in [
+        ("", good, "says that it is a proxy"),
+        ("10.0.0.1", good, "says that it is a proxy"),
+        ("127.0.0.1", none, "sends no X-Forwarded-For"),
+        ("127.0.0.1", port, "does not end with an address"),
+        (
+            "127.0.0.1",
+            own,
+            "names only addresses in AVCS_SERVER_PROXIES",
+        ),
+    ] {
+        let log = log_of(proxies, &[header, header]);
+        assert_eq!(log.matches("warning").count(), 1, "{log}");
+        assert!(log.contains(says), "{log}");
+    }
+    assert_eq!(log_of("127.0.0.1", &[good, "health"]), "");
+}
+
+#[test]
+fn a_shared_answer_goes_only_to_who_may_read() {
+    let data = TempDir::new().unwrap();
+    let s = start_as(
+        data.path(),
+        generate_keypair().unwrap(),
+        ReadAccess::Members,
+    );
+    let a = s.enlist("human:a", "reader");
+    let stranger = generate_keypair().unwrap();
+    let ask = |key| {
+        let auth = credential("human:a", key, "GET", REPO, "/sync", "");
+        s.send("GET", "/acme/web/sync", Some(&auth), "").status
+    };
+    assert_eq!([ask(&a), ask(&stranger), ask(&a)], [200, 401, 200]);
+    assert_eq!(s.get("/sync").status, 401);
 }
 
 #[test]
@@ -679,6 +962,64 @@ fn a_type_and_a_name_have_a_form() {
         "Intent_00000000000000000000000000000000",
     ] {
         assert_eq!(s.get(&format!("/objects/{oid}")).status, 404, "{oid}");
+    }
+}
+
+#[test]
+fn a_signature_has_a_form() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let with = |mut o: Json, sig: Json| {
+        o["sig"] = sig;
+        o
+    };
+    let sig = |id: usize, alg: usize, sig: usize| {
+        let text = |n| "x".repeat(n);
+        json!({ "keyId": text(id), "alg": text(alg), "sig": text(sig) })
+    };
+    let (id, alg, len) = (SIG_KEY_ID_BYTES, SIG_ALG_BYTES, SIG_BYTES);
+    let mut more = sig(1, 1, 1);
+    more["more"] = "x".into();
+    let bad = [
+        sig(id + 1, 1, 1),
+        sig(1, alg + 1, 1),
+        sig(1, 1, len + 1),
+        more,
+        json!({ "keyId": "x", "sig": "x" }),
+        json!({ "keyId": "x", "alg": "x", "sig": ["x"] }),
+        json!({ "keyId": "x", "alg": "x", "other": "x" }),
+        json!({}),
+        json!([]),
+        json!("x"),
+        json!(null),
+    ];
+    let before = s.get("/have").body;
+    let bad = bad.map(|sig| with(intent("x"), sig));
+    let of_blob = signed(blob("x"), "human:a", &a);
+    for o in bad.into_iter().chain([of_blob]) {
+        let one = s.post("human:a", &a, "/objects", &o);
+        assert_eq!(one.status, 400, "{o}");
+        let batch = json!({ "objects": [o] });
+        let r = s.post("human:a", &a, "/objects/batch", &batch).body;
+        let r = &r["results"][0];
+        assert_eq!(r["status"], "rejected", "{batch}");
+        assert_eq!(r["reason"], one.body["error"]);
+    }
+    assert_eq!(s.get("/have").body, before);
+    let good = [
+        with(intent("longest"), sig(id, alg, len)),
+        signed(intent("signed"), "human:a", &a),
+        intent("without"),
+        blob("without"),
+    ];
+    let r = s.post("human:a", &a, "/objects/batch", &json!({ "objects": good }));
+    for (r, o) in r.body["results"].as_array().unwrap().iter().zip(&good) {
+        assert_eq!(
+            (&r["status"], &r["oid"]),
+            (&json!("stored"), &json!(oid(o)))
+        );
+        assert_eq!(s.post("human:a", &a, "/objects", o).status, 200, "{o}");
     }
 }
 
@@ -1046,16 +1387,11 @@ fn a_change_of_root_keys_is_told() {
     let a = s.enlist("human:a", "proposer");
     drop(s);
     let s = start(&data);
-    assert_eq!(s.get("/version").body["unverifiedMemberships"], 1);
+    assert_eq!(s.state("root", &s.root)["unverifiedMemberships"], 1);
     assert_eq!(s.post("human:a", &a, "/objects", &intent("x")).status, 401);
     let again = membership("human:a", &a, "proposer", &s.root);
     assert_eq!(s.post("root", &s.root, "/objects", &again).status, 200);
-    assert!(
-        s.get("/version")
-            .body
-            .get("unverifiedMemberships")
-            .is_none()
-    );
+    assert_eq!(s.state("human:a", &a)["unverifiedMemberships"], 0);
     assert_eq!(s.post("human:a", &a, "/objects", &intent("x")).status, 200);
 }
 
@@ -1163,7 +1499,7 @@ fn a_redaction_without_effect_is_told() {
         .status,
         200
     );
-    assert!(s.get("/version").body.get("unappliedRedactions").is_none());
+    assert_eq!(s.state("human:a", &a)["unappliedRedactions"], 0);
     // Revoking the key in the same request as a redaction: the revocation comes first.
     let ended = revocation("human:c", &c, "admin", &s.root);
     let too_late = redaction(&oid(&two), "r", "human:c", &c);
@@ -1175,7 +1511,7 @@ fn a_redaction_without_effect_is_told() {
         answer.body
     );
     assert_eq!(answer.body["unappliedRedactions"], json!([oid(&r)]));
-    assert_eq!(s.get("/version").body["unappliedRedactions"], 1);
+    assert_eq!(s.state("human:a", &a)["unappliedRedactions"], 1);
     // What is gone stays gone, and what was not redacted is there.
     assert_eq!(
         s.get(&format!("/objects/{}", oid(&one))).body["redacted"],
@@ -1374,12 +1710,38 @@ fn a_pack_that_fails_is_told() {
     _ = fs::remove_dir_all(&packs);
     fs::write(&packs, "").unwrap();
     s.look_after();
-    assert_eq!(s.get("/version").body["packFailed"], true);
+    assert_eq!(s.state("human:a", &a)["packFailed"], true);
     fs::remove_file(&packs).unwrap();
     assert_eq!(s.post("human:a", &a, "/objects", &intent("x")).status, 200);
     let (name, repo) = s.repos.as_ref().unwrap().all_open().remove(0);
     assert_eq!(repo.pack(&name).unwrap(), 2);
-    assert!(s.get("/version").body.get("packFailed").is_none());
+    assert_eq!(s.state("human:a", &a)["packFailed"], false);
+}
+
+#[test]
+fn a_repository_that_is_too_large_to_pack_is_told() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let shard = data.path().join("acme/web/.avcs/objects/zz");
+    fs::create_dir_all(&shard).unwrap();
+    // It takes no room on the disk.
+    let file = shard.join("x_00000000000000000000000000000000.json");
+    let sparse = fs::File::create(&file).unwrap();
+    sparse.set_len(PACK_BYTES + 1).unwrap();
+    s.look_after();
+    let state = s.state("human:a", &a);
+    assert_eq!(
+        (&state["tooLargeToPack"], &state["packFailed"]),
+        (&json!(true), &json!(false))
+    );
+    // It stays so for as long as nothing changes.
+    s.look_after();
+    assert_eq!(s.state("human:a", &a)["tooLargeToPack"], true);
+    fs::remove_file(&file).unwrap();
+    assert_eq!(s.post("human:a", &a, "/objects", &intent("x")).status, 200);
+    s.look_after();
+    assert_eq!(s.state("human:a", &a)["tooLargeToPack"], false);
 }
 
 #[test]
@@ -1407,14 +1769,14 @@ fn what_rested_on_a_revoked_key_can_be_sent_again() {
         200
     );
     s.look_after();
-    assert_eq!(s.get("/unconfirmed").body, json!({ "oids": [] }));
+    assert_eq!(s.unconfirmed("human:a", &new), json!({ "oids": [] }));
     let ended = revocation("human:a", &old, "proposer", &s.root);
     assert_eq!(s.post("root", &s.root, "/objects", &ended).status, 200);
     s.look_after();
     let mut lost = vec![oid(&ops[0]), oid(&ops[1])];
     lost.sort();
-    assert_eq!(s.get("/unconfirmed").body, json!({ "oids": lost }));
-    assert_eq!(s.get("/version").body["unconfirmedObjects"], 2);
+    assert_eq!(s.unconfirmed("human:a", &new), json!({ "oids": lost }));
+    assert_eq!(s.state("human:a", &new)["unconfirmedObjects"], 2);
     // They stay, and a copy with a key that counts takes their place.
     let at = format!("/objects/{}", oid(&ops[0]));
     assert_eq!(s.get(&at).body["sig"], first[0]["sig"]);
@@ -1431,7 +1793,7 @@ fn what_rested_on_a_revoked_key_can_be_sent_again() {
     assert_eq!(told, lost);
     s.look_after();
     assert_eq!(s.get(&at).body["sig"], again["objects"][0]["sig"]);
-    assert_eq!(s.get("/unconfirmed").body, json!({ "oids": [] }));
+    assert_eq!(s.unconfirmed("human:a", &new), json!({ "oids": [] }));
 }
 
 const CHILD: &str = "AVCS_TEST_CHILD";
@@ -1467,10 +1829,10 @@ fn what_was_stored_while_packing_outlives_a_kill() {
     let root = generate_keypair().unwrap();
     fs::write(dir.path().join("root.pem"), &root.public_key).unwrap();
     let begin = || {
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
+        let child = Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "child"])
             .env(CHILD, dir.path())
-            .stdout(std::process::Stdio::null())
+            .stdout(Stdio::null())
             .spawn()
             .unwrap();
         let file = dir.path().join("address");
@@ -1575,7 +1937,7 @@ fn what_was_stored_while_packing_outlives_a_kill() {
         for (who, key) in ended.lock().unwrap().drain(..).take(20) {
             assert_eq!(s.post(&who, &key, "/objects", &intent("x")).status, 401);
         }
-        assert!(s.get("/version").body.get("packFailed").is_none());
+        assert_eq!(s.state("root", &s.root)["packFailed"], false);
     }
     child.kill().unwrap();
     child.wait().unwrap();
@@ -1624,67 +1986,115 @@ fn a_repository_is_built_anew_from_the_objects_of_its_members() {
     let gone = s.enlist("human:g", "proposer");
     let admin = s.enlist("human:c", "admin");
     let stays = s.enlist("human:a", "proposer");
+    // Of this one, the clones have the revocation only.
+    let lost = s.enlist("human:l", "proposer");
+    // And the old log does not name the revocation of this one.
+    let unnamed = s.enlist("human:u", "proposer");
     let secret = blob("secret");
     let rest = [
         signed(operation("human:g", 1), "human:g", &gone),
         signed(operation("human:a", 2), "human:a", &stays),
+        signed(operation("human:l", 3), "human:l", &lost),
         secret.clone(),
     ];
     let redactions = [redaction(&oid(&secret), "r", "human:c", &admin)];
     let revocations = [
         revocation("human:g", &gone, "proposer", &s.root),
         revocation("human:c", &admin, "admin", &s.root),
+        revocation("human:l", &lost, "proposer", &s.root),
     ];
+    let of_unnamed = revocation("human:u", &unnamed, "proposer", &s.root);
     let memberships = [
         membership("human:g", &gone, "proposer", &s.root),
         membership("human:c", &admin, "admin", &s.root),
         membership("human:a", &stays, "proposer", &s.root),
+        membership("human:u", &unnamed, "proposer", &s.root),
     ];
-    let steps = [&memberships[..], &rest, &redactions, &revocations];
-    let send = |s: &Server| {
-        for objects in steps {
-            let r = s.post(
-                "root",
-                &s.root,
-                "/objects/batch",
-                &json!({ "objects": objects }),
-            );
-            assert_eq!(r.status, 200, "{}", r.body);
-            for (result, object) in r.body["results"].as_array().unwrap().iter().zip(objects) {
-                assert_eq!(result["status"], "stored", "{result} {object}");
-            }
-            let last = objects[0] == revocations[0];
-            assert!(last || r.body.get("unappliedRedactions").is_none());
+    let send = |s: &Server, objects: &[Json]| {
+        let batch = json!({ "objects": objects });
+        let r = s.post("root", &s.root, "/objects/batch", &batch);
+        assert_eq!(r.status, 200, "{}", r.body);
+        let results = r.body["results"].as_array().unwrap();
+        assert_eq!(results.len(), objects.len());
+        for (result, object) in results.iter().zip(objects) {
+            assert_eq!(result["status"], "stored", "{result} {object}");
+            assert_eq!(result["oid"], oid(object));
         }
+        r.body.get("unappliedRedactions").cloned()
     };
-    send(&s);
+    for objects in [&memberships[..], &rest, &redactions, &revocations] {
+        send(&s, objects);
+    }
     let root = s.root.clone();
     drop(s);
 
     let old = data.path().join("acme/web");
-    let named: BTreeSet<_> = ObjectStore::new(&old)
+    let mut named: BTreeSet<_> = ObjectStore::new(&old)
         .read_obj_log_lines()
         .unwrap()
         .into_iter()
         .collect();
+    let of_lost = membership("human:l", &lost, "proposer", &root);
+    assert!(named.remove(&oid(&of_lost)));
+    let mut anew = of_lost.clone();
+    anew["createdAt"] = "2026-02-01T00:00:00.000Z".into();
+    let anew = signed(anew, "root", &root);
     let second = TempDir::new().unwrap();
     let s = start_as(second.path(), root.clone(), ReadAccess::Public);
-    send(&s);
+    let first = [&memberships[..], std::slice::from_ref(&anew)].concat();
+    send(&s, &first);
+    send(&s, &rest);
+    // One that no admin signed is refused, and is no reason to stop.
+    let without_effect = redaction(&oid(&secret), "other", "human:a", &stays);
+    let batch = json!({ "objects": [without_effect] });
+    let r = s.post("root", &s.root, "/objects/batch", &batch).body;
+    assert_eq!(r["results"][0]["status"], "rejected");
+    assert_eq!(send(&s, &redactions), None);
+    let last = [&revocations[..], std::slice::from_ref(&of_unnamed)].concat();
+    send(&s, &last);
     drop(s);
     fs::rename(&old, data.path().join("damaged")).unwrap();
     fs::rename(second.path().join("acme/web"), &old).unwrap();
 
     let s = start_as(data.path(), root, ReadAccess::Public);
     let have: Vec<String> = serde_json::from_value(s.get("/have").body).unwrap();
+    named.extend([oid(&anew), oid(&of_unnamed)]);
     assert_eq!(have.into_iter().collect::<BTreeSet<_>>(), named);
     let get = |o: &Json| s.get(&format!("/objects/{}", oid(o))).body;
     assert_eq!(get(&rest[0])["sig"], rest[0]["sig"]);
+    assert_eq!(get(&rest[2])["sig"], rest[2]["sig"]);
     assert_eq!(get(&secret)["redacted"], true);
     let write = |who: &str, key: &Keypair| s.post(who, key, "/objects", &intent("x")).status;
-    assert_eq!(write("human:g", &gone), 401);
-    assert_eq!(write("human:c", &admin), 401);
+    for (who, key) in [
+        ("human:g", &gone),
+        ("human:c", &admin),
+        ("human:l", &lost),
+        ("human:u", &unnamed),
+    ] {
+        assert_eq!(write(who, key), 401, "{who}");
+    }
     assert_eq!(write("human:a", &stays), 200);
     // The original does not come back by being sent once more.
     assert_eq!(s.post("human:a", &stays, "/objects", &secret).status, 200);
     assert_eq!(get(&secret)["redacted"], true);
+}
+
+/// Why the README has clones start over with `/sync` after a repository was built anew.
+#[test]
+fn a_position_is_good_for_one_log_only() {
+    let objects = ["one", "two", "three"].map(intent);
+    let [data, second] = [(); 2].map(|()| TempDir::new().unwrap());
+    let s = start(&data);
+    assert_eq!(s.post("root", &s.root, "/objects", &objects[0]).status, 200);
+    let cursor = s.get("/sync").body["cursor"].clone();
+    let anew = start(&second);
+    for o in objects.iter().rev() {
+        assert_eq!(anew.post("root", &anew.root, "/objects", o).status, 200);
+    }
+    let told = |path: &str| -> BTreeSet<String> {
+        serde_json::from_value(anew.get(path).body["oids"].clone()).unwrap()
+    };
+    let all: BTreeSet<_> = objects.iter().map(oid).collect();
+    assert_ne!(told(&format!("/sync?since={cursor}")), all);
+    assert_eq!(told("/sync?since=0"), all);
 }

@@ -23,7 +23,8 @@ use crate::answer::Answer;
 use crate::auth::{Credential, Nonces, Signed, Spent};
 use crate::limits::{
     BATCH_OBJECTS, BODY_MEMORY, FETCH_BYTES, FETCH_OIDS, LANDED_NAME_BYTES, LANDED_NAMES,
-    LANDED_TOTAL, OTHER_COPIES, OTHER_COPIES_PER_MINUTE, REDACTIONS, SIGNED_BY, SMALL_ANSWER,
+    LANDED_TOTAL, OTHER_COPIES, OTHER_COPIES_PER_MINUTE, REDACTIONS, SIG_ALG_BYTES, SIG_BYTES,
+    SIG_KEY_ID_BYTES, SIGNED_BY, SMALL_ANSWER,
 };
 use crate::members::{Members, Role, Watched, is_endorsed, is_usable, signature};
 use crate::upkeep::Upkeep;
@@ -201,6 +202,17 @@ impl Repo {
     /// The stored redactions that have no effect, as of the last time they were applied.
     pub fn unapplied_redactions(&self) -> Vec<String> {
         lock(&self.unapplied).clone()
+    }
+
+    /// How the repository is, for `/version`: what an operator or a member may have to look after.
+    pub(crate) fn state(&self) -> Result<Json, StoreError> {
+        Ok(json!({
+            "packFailed": self.pack_failed(),
+            "tooLargeToPack": self.too_large_to_pack(),
+            "unappliedRedactions": self.unapplied_redactions().len(),
+            "unconfirmedObjects": self.unconfirmed().len(),
+            "unverifiedMemberships": self.members()?.unverified.len(),
+        }))
     }
 
     /// For the log.
@@ -637,6 +649,17 @@ impl Repo {
                 "a `type` is 1 to 64 lowercase letters, digits, `_` and `-`",
             );
         }
+        if let Some(sig) = map.get("sig") {
+            if kind == "blob" {
+                return refuse(400, "a blob has no `sig`");
+            }
+            if !is_sig(sig) {
+                return refuse(
+                    400,
+                    "a `sig` is { keyId, alg, sig }, all of them short strings",
+                );
+            }
+        }
         map.remove("oid");
         let oid = address(&kind, &map).or_else(|e| refuse(400, e))?;
         let object = Value::Obj(map);
@@ -926,10 +949,69 @@ fn is_type(kind: &str) -> bool {
     (1..=64).contains(&kind.len()) && kind.bytes().all(is_word)
 }
 
+/// Whether this has the form of a signature. It is no part of what an oid stands for, so nothing
+/// else would tell what is in it.
+fn is_sig(sig: &Value) -> bool {
+    let parts = [
+        ("keyId", SIG_KEY_ID_BYTES),
+        ("alg", SIG_ALG_BYTES),
+        ("sig", SIG_BYTES),
+    ];
+    let is_short = |(name, max)| sig.str_field(name).is_some_and(|s| s.len() <= max);
+    sig.as_obj().is_some_and(|o| o.len() == parts.len()) && parts.into_iter().all(is_short)
+}
+
 /// Whether `oid` is a type, `_`, and 32 lowercase hex digits.
 fn is_oid(oid: &str) -> bool {
     oid.rsplit_once('_').is_some_and(|(kind, hex)| {
         let is_hex = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
         is_type(kind) && hex.len() == 32 && hex.bytes().all(is_hex)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn repo(dir: &std::path::Path) -> Repo {
+        let store = ObjectStore::new(dir);
+        store.init().unwrap();
+        Repo::new(store, Vec::new()).unwrap()
+    }
+
+    #[test]
+    fn who_asks_the_same_of_the_same_repository_shares_the_answer() {
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [one, other] = dirs.each_ref().map(|d| repo(d.path()));
+        let found = Cell::new(0);
+        let large = "x".repeat(SMALL_ANSWER + 1);
+        let ask = |repo: &Repo, ask, text: &str| {
+            let find = || {
+                found.set(found.get() + 1);
+                Ok((Answer::text(text.to_owned()), true))
+            };
+            let (answer, news) = repo.shared(ask, find).unwrap();
+            assert!(news);
+            (answer.body, found.replace(0))
+        };
+        assert_eq!(ask(&one, Ask::Sync(1), "a"), ("a".into(), 1));
+        assert_eq!(ask(&one, Ask::Sync(1), "b"), ("a".into(), 0));
+        // Not with another question, nor with another repository.
+        assert_eq!(ask(&one, Ask::Sync(2), "c"), ("c".into(), 1));
+        assert_eq!(ask(&one, Ask::Events(1), "d"), ("d".into(), 1));
+        assert_eq!(ask(&other, Ask::Sync(1), "e"), ("e".into(), 1));
+        // Not after a write, by this server or by another process.
+        one.wake();
+        assert_eq!(ask(&one, Ask::Sync(1), "f"), ("f".into(), 1));
+        let blob = json!({ "type": "blob", "data": "eA==", "encoding": "base64" });
+        one.store.put(&blob.into()).unwrap();
+        assert_eq!(ask(&one, Ask::Sync(1), "g"), ("g".into(), 1));
+        // A large one only for as long as somebody has it.
+        let (held, count) = ask(&one, Ask::Have, &large);
+        assert_eq!((held.len(), count), (large.len(), 1));
+        assert_eq!(ask(&one, Ask::Have, "h").1, 0);
+        drop(held);
+        assert_eq!(ask(&one, Ask::Have, "h"), ("h".into(), 1));
+    }
 }

@@ -19,7 +19,7 @@ AVCS_SERVER_ROOT_KEYS=./root.pem cargo run --release
 | `AVCS_SERVER_DATA` | `./data` | Data root: one store per `<org>/<repo>` |
 | `HOST` | `127.0.0.1` | IP address to listen on |
 | `PORT` | `8420` | Port |
-| `AVCS_SERVER_PROXIES` | unset | Addresses or networks of your reverse proxies, such as `127.0.0.1,10.0.0.0/8` |
+| `AVCS_SERVER_PROXIES` | unset | Addresses of your reverse proxies, such as `127.0.0.1,10.0.3.7`; see [below](#reverse-proxy) |
 | `AVCS_SERVER_PACK_AFTER` | `1000` | Pack a repository with this many loose objects. `0`: never |
 | `AVCS_SERVER_READ` | `public` | `public`: everybody reads without a login. `members`: reads need the credential of a member, too |
 
@@ -40,8 +40,8 @@ open mode.
   was killed, it can be answered with 503 for about 30 seconds, like any write. Send it again until it is
   stored.
 - What a member did before a revocation stays. `GET /unconfirmed` lists the objects that are signed only
-  with revoked keys, and `/version` counts them (`unconfirmedObjects`); it takes about a minute after
-  the revocation until they are there. If somebody has a copy that another key signed, have them send
+  with revoked keys, and `/version` counts them (`unconfirmedObjects`), both only with the credential of a
+  member or a root. It takes about a minute after the revocation until they are there. If somebody has a copy that another key signed, have them send
   exactly these objects again: it takes the place of the old one and is told to everybody. Clients do
   not do that by themselves, as they skip what the server has.
 - A member has the highest role of all their memberships, so a new one with a lower role takes nothing
@@ -50,15 +50,22 @@ open mode.
 An operation, evidence, decision, approval, promotion, override, release or redaction is stored only
 with the signature of a member it names, whose role allows it. Another member may pass it on.
 
+A `sig`, on whatever object, holds `keyId`, `alg` and `sig` and nothing else, each a string of at most 256,
+32 and 128 bytes. A blob has none.
+
 **Redactions** need the signature of an admin. The server applies them when everything in the request
 is stored, and again at each start. One request may hold 128. A stored redaction has no effect while
 no admin of now signed it, as after the key of that admin was revoked: the log names it, answers to
-writes list it in `unappliedRedactions`, and `/version` tells how many there are. What it redacted
+writes list it in `unappliedRedactions`, and `/version` tells members how many there are. What it redacted
 before stays redacted.
 
 **Changing the root key**: memberships and revocations signed with the old one have no effect any
 more. Sign them again with the new one, *revocations first*, or list both keys in the file.
-`/version` tells how many are left (`unverifiedMemberships`), and the log names them at the start.
+`/version` tells members how many are left (`unverifiedMemberships`), and the log names them at the start.
+
+**`/version`** tells everybody what the server can do. With the credential of a member or a root it also
+tells how the repository is: `packFailed`, `tooLargeToPack`, `unappliedRedactions`, `unconfirmedObjects`
+and `unverifiedMemberships`, always all of them. If they are missing, the credential did not count.
 
 ## Limits
 
@@ -66,9 +73,10 @@ Over a limit the answer is 413 with its name in `limit`; the values are in
 [`limits.rs`](./src/limits.rs). `503` and `429` carry `Retry-After`. One key can sign 10,000 requests in
 five minutes.
 
-Receiving bodies, writing, reading, sending large answers and waiting for `/events` each have their own
-places: so many in all, for each address and for each repository. A request waits up to five seconds for
-one, or eight before its body is read, and then gets a 503. `bodyMemory` limits the memory that a parsed
+Receiving the bodies of writes, receiving those of `/objects/fetch`, writing, reading, sending large
+answers and waiting for `/events` each have their own places: so many in all, for each address and for
+each repository. A request waits up to five seconds for one, or eight before its body is read, and then
+gets a 503. A read whose answer has no room yet gives its place to others while it waits. `bodyMemory` limits the memory that a parsed
 body takes, by an estimate: a full body of file content or of oids is below it. A client that sends or
 takes data too slowly is cut off. When the server is told to stop, requests have ten seconds to finish.
 
@@ -84,12 +92,31 @@ Name the proxy in `AVCS_SERVER_PROXIES`. The limits then count for the last addr
 not one of your proxies. From any other peer the header is ignored. Without the setting, all clients behind
 the proxy share the limits of one address. IPv6 addresses count by their first 64 bits.
 
+**Name only the proxies**, each by its address. Do not name a network such as `10.0.0.0/8` that clients can
+be in as well: whatever has an address in it is believed, and can choose the address it counts for. If the
+address of a proxy changes, give it a fixed one, or a small network of its own that nothing else can join.
+
+The server warns in the log, once for each peer, when the settings do not seem to fit:
+
+| The log says | What to do |
+|---|---|
+| a peer *says that it is a proxy* | If it is yours, add its address to `AVCS_SERVER_PROXIES` |
+| a proxy *sends no X-Forwarded-For* | Let the proxy append the address of the client |
+| it *does not end with an address* | Let the proxy append the address alone, without a port |
+| it *names only addresses in AVCS_SERVER_PROXIES* | Take out networks that clients are in |
+
+Look for these after every change of the proxy. Requests for `/healthz` cause none. Nothing is said if
+a proxy that is not named sends no header at all.
+
 ## Operation
 
 - **Disk**: the data directory needs hard links and an atomic swap of two files. The server checks
   this and does not start without them. A local disk or a Docker volume works. Do not use a bind
   mount of Docker Desktop or a network file system.
 - **One server** at a time per data directory. A second one does not start.
+- **Memory**: on Linux with glibc, the server sets `MALLOC_ARENA_MAX=2` for itself and starts itself once
+  more with it, as the same process. If you set that, or `glibc.malloc.arena_max` in `GLIBC_TUNABLES`,
+  your value stays. If the log warns that this failed, set `MALLOC_ARENA_MAX=2` in its environment.
 - **Start**: before it listens, the server cleans up after a killed one and checks every repository.
   After a crash this can take over 70 seconds, and longer with much data. Set the start timeout of
   your supervisor accordingly.
@@ -98,7 +125,8 @@ the proxy share the limits of one address. IPv6 addresses count by their first 6
   choose between two copies of an object can get a 503 if it waits for more than ten seconds. If
   packing fails, the log says why, `/version` says `packFailed`, and it is tried again after ten
   minutes. If the server is killed on the way, the next start puts things right and says so. More than
-  256 MiB of loose objects are not packed, as they would have to fit into memory.
+  256 MiB of loose objects are not packed, as they would have to fit into memory: the log and `/version`
+  (`tooLargeToPack`) say so. The repository is served as before, but each object stays a file of its own.
 - **Damage**: a repository with damaged or foreign files answers 503 and the log says what was found.
   The others are served. Make a copy of it before you repair anything.
 - **Repositories of other programs**: only repositories that this server made are opened, which
@@ -120,25 +148,37 @@ missing can also show as `cleaning up failed`. The other repositories go on.
    1. Start another server with the same root keys, an empty `AVCS_SERVER_DATA` on the same disk,
       `HOST=127.0.0.1` and another `PORT`, on a machine where only operators can log in. Put no proxy in
       front of it. `AVCS_SERVER_READ=members` is no substitute, as members could still write.
-   2. Collect the objects from the clones of members, and keep only those whose oid the old
-      `.avcs/objlog` names. Do not take in others: until the last step, revoked keys count.
-   3. Let the root send them to the same `<org>/<repo>`, in this order, each step complete before the
+   2. Collect the objects from the clones of members:
+      - every membership with `revokedAt`, also those that the old `.avcs/objlog` does not name,
+      - of all else only what the old `.avcs/objlog` names. Do not take in others.
+   3. Look for each `membership_` that the old `.avcs/objlog` names and that nobody has. Take it for a
+      revocation until you know better: compare with the records of the root and with the `member:*` refs
+      in the old `.avcs/refs`. If the key was revoked, let the root sign a new revocation for it. If you
+      cannot tell what a missing one was, let the root confirm each key that will count, and revoke
+      those that it cannot confirm.
+   4. If there is a revocation of a key but no membership without `revokedAt`, let the root sign a new
+      membership for this key, with the role it had. It goes with the first step below.
+   5. Let the root send them to the same `<org>/<repo>`, in this order, each step complete before the
       next:
       1. the memberships **without** `revokedAt`,
       2. everything else but redactions,
       3. the redactions, at most 128 in a request. The answers must not list any in
-         `unappliedRedactions`,
-      4. **last, the revocations**: the memberships with `revokedAt`. What a member made before
-         their key was revoked would be refused after this.
+         `unappliedRedactions`. One that no admin signed is `rejected`: if it had no effect in the old
+         repository either, go on without it,
+      4. **last, all revocations**: the memberships with `revokedAt`, old and new.
 
-      Every signature is checked again on the way. A batch answers 200 even if it refuses some objects,
-      so look at the `status` of each. Send the names landed by `POST /landed` again, too.
+      A batch answers 200 even if it refuses some objects, so look at each result: `status` has to be
+      `stored`, and `oid` the one of the object that you meant to send. If it is another one, the copy
+      was not the original: start over with an empty directory and without that copy. Send the names
+      landed by `POST /landed` again, too.
 4. Compare before anybody else can reach it. `/have` of the new repository has to contain every oid that
-   the old `.avcs/objlog` names, apart from those that nobody has any more. Look at the `membership_` and
-   `redaction_` ones first: **a missing revocation makes a revoked key count again**, and a missing
-   redaction brings back what was redacted. Do not go on until all revocations are there.
+   the old `.avcs/objlog` names, apart from those that nobody has any more, and every revocation. Look at
+   the `membership_` and `redaction_` ones first. Do not go on until all revocations are there.
 5. Stop both servers. Move the damaged `<data>/<org>/<repo>` out of the data directory, move the new one
    to its place, and start the server.
+6. Tell everybody who has a clone to delete `.avcs/sync-cursors.json` in it before the next pull or sync.
+   It holds positions in the log of the old repository. The next pull compares everything once and
+   makes the file again.
 
 Do not delete or edit single files in `.avcs/packs`. Without its index a pack is not read at all, and
 nothing would tell what is missing.
