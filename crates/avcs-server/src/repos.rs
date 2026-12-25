@@ -340,13 +340,13 @@ pub fn adopt(
 
 /// See to it that no membership is left that somebody has to decide about, once those in
 /// `decisions` are stored. This only reads. It looks at all copies of each membership, so it does
-/// not matter whether the best one is read yet.
+/// not matter whether the best one is read yet. Returns the memberships.
 fn settle(
     store: &ObjectStore,
     roots: &[PublicKey],
     decided: &Decided,
     decisions: Option<&Decisions>,
-) -> Result<(), Refused> {
+) -> Result<Members, Refused> {
     let text = |e: StoreError| e.to_string();
     let more = decisions.map_or(&[][..], |d| &d.memberships);
     let unverified = Admins::load(store).map_err(text)?.unverified;
@@ -373,7 +373,7 @@ fn settle(
         .questions(store, decided, taken_over)
         .map_err(text)?;
     match questions.is_empty() {
-        true => Ok(()),
+        true => Ok(members),
         false => Err(Refused::Open(questions)),
     }
 }
@@ -407,10 +407,9 @@ fn check(
     store.init().map_err(|e| e.to_string())?;
     // First of all, as which copy of an object is the best depends on who counts. If a membership
     // cannot be read, what follows may repair that, or tells why not.
-    let mut settled = match settle(&store, roots, decided, decisions) {
-        Err(Refused::Open(questions)) => return Err(Refused::Open(questions)),
-        result => result.is_ok(),
-    };
+    if let Err(Refused::Open(questions)) = settle(&store, roots, decided, decisions) {
+        return Err(Refused::Open(questions));
+    }
     // Nobody else writes: this server holds the data directory and takes no requests yet.
     let left = store
         .remove_leftovers(Duration::ZERO)
@@ -418,10 +417,7 @@ fn check(
     if let Some(more) = decisions.map(|d| &d.memberships).filter(|m| !m.is_empty()) {
         // Nothing may be stored before it is known that nothing is damaged.
         fsck(&store)?;
-        if !settled {
-            settle(&store, roots, decided, decisions)?;
-            settled = true;
-        }
+        settle(&store, roots, decided, decisions)?;
         let puts = store.put_many(more).map_err(|e| e.to_string())?;
         if let Some(put) = puts.iter().find(|put| put.unreadable) {
             return Err(format!("the stored copy of {} is damaged", put.oid).into());
@@ -443,9 +439,9 @@ fn check(
     {
         return Err(format!("{oid} has a better copy that is not read").into());
     }
-    if !settled {
-        settle(&store, roots, decided, decisions)?;
-    }
+    // Once more, as there may be memberships that were not seen before. Nothing after this makes
+    // others appear.
+    let members = settle(&store, roots, decided, decisions)?;
     let name = dir.display();
     let repaired = report.ops_missing_from_log.len() + report.objects_missing_from_log.len();
     if left.removed + repaired + compared.replaced > 0 {
@@ -469,6 +465,22 @@ fn check(
         let first = report.foreign.first.iter();
         let first = first.map(|c| format!("{} is left out: {}", c.oid, c.reason));
         crate::log_first("warning", &name, first);
+    }
+    if read_mark(store.root()).is_some() {
+        let mut changed = Vec::new();
+        for (member, oid) in members.refs() {
+            let named = store.get_ref(&member).map_err(|e| e.to_string())?;
+            if named.as_deref() != Some(oid) {
+                let named = named.as_deref().unwrap_or("nothing");
+                changed.push(format!(
+                    "the ref {member:?} points at {named}, and is set to {oid}. This can be if the \
+                     server was killed, the root keys changed, or somebody just decided about \
+                     memberships. Otherwise another program changed it: ask an admin which keys \
+                     and roles are right, and let the root revoke the others"
+                ));
+            }
+        }
+        crate::log_first("warning", &name, changed.into_iter());
     }
     // Before any ref changes: from then on they are no longer what the other program left.
     if decisions.is_some() && read_mark(store.root()).as_ref() != Some(decided) {

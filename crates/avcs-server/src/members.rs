@@ -63,6 +63,8 @@ struct Doubt {
     oid: String,
     actor: String,
     key: PublicKey,
+    /// The role it names, which nobody vouches for.
+    role: Option<Role>,
 }
 
 /// A membership that a person has to decide about.
@@ -71,27 +73,41 @@ pub struct Question {
     /// The membership.
     pub oid: String,
     actor: String,
-    /// The role it gives, or `None` for a revocation.
-    role: Option<Role>,
-    /// Whether the ref of the actor points at it.
-    named: bool,
+    asks: Asks,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Asks {
+    /// Whether it counts, with the role that it gives.
+    Grant(Role),
+    /// Whether it is genuine.
+    Revocation {
+        /// The role it names, which nobody vouches for.
+        role: Option<Role>,
+        /// Whether the ref of the actor points at it.
+        named: bool,
+    },
 }
 
 impl fmt::Display for Question {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { oid, actor, .. } = self;
-        match self.role {
-            Some(role) => write!(
+        let Self { oid, actor, asks } = self;
+        match asks {
+            Asks::Grant(role) => write!(
                 f,
                 "{oid} gives {actor:?} the role {role:?}, which goes beyond the ref member:<actor>"
             ),
-            None => {
-                let not = if self.named { "" } else { "not " };
+            Asks::Revocation { role, named } => {
+                let not = if *named { "" } else { "not " };
                 write!(
                     f,
                     "{oid} revokes a key of {actor:?} without the signature of a root; the ref \
-                     member:<actor> does {not}point at it"
-                )
+                     member:<actor> does {not}point at it; "
+                )?;
+                match role {
+                    Some(role) => write!(f, "it names the role {role:?}, which is not signed"),
+                    None => write!(f, "it names no role"),
+                }
             }
         }
     }
@@ -200,6 +216,7 @@ impl Members {
                         oid: oid.clone(),
                         actor,
                         key,
+                        role: m.str_field("role").map(Role::from),
                     }));
                     members.unsigned.insert(oid.clone());
                 }
@@ -244,7 +261,8 @@ impl Members {
     /// and by none if that is a revocation. So in a repository that was not
     /// `taken_over` yet, these are all memberships that give more than that one, and the revocations
     /// that no root signed. Later an actor may have several keys. But this server points no ref at
-    /// a revocation that no root signed, so if one does, another program was there.
+    /// a revocation that no root signed, so if one does, another program was there, and all
+    /// memberships of the actor are open again, whether or not the revocation is genuine.
     pub fn questions(
         &self,
         store: &ObjectStore,
@@ -252,19 +270,21 @@ impl Members {
         taken_over: bool,
     ) -> Result<Vec<Question>, StoreError> {
         let mut questions = Vec::new();
-        for Doubt { oid, actor, .. } in &self.doubts {
+        for doubt in &self.doubts {
+            let Doubt { oid, actor, .. } = doubt;
             questions.push(Question {
-                named: store.get_ref(&ref_of(actor))?.as_ref() == Some(oid),
+                asks: Asks::Revocation {
+                    role: doubt.role,
+                    named: store.get_ref(&ref_of(actor))?.as_ref() == Some(oid),
+                },
                 oid: oid.clone(),
                 actor: actor.clone(),
-                role: None,
             });
         }
         for (actor, grants) in &self.grants {
             let named = store.get_ref(&ref_of(actor))?;
-            let is_open =
-                |oid: &String| self.unsigned.contains(oid) && !decided.ignored.contains(oid);
-            if taken_over && !named.as_ref().is_some_and(is_open) {
+            let is_unsigned = |oid: &String| self.is_unsigned_revocation(oid);
+            if taken_over && !named.as_ref().is_some_and(is_unsigned) {
                 continue;
             }
             let known = match named {
@@ -278,8 +298,7 @@ impl Members {
             questions.extend(grants.iter().filter(goes_beyond).map(|g| Question {
                 oid: g.oid.clone(),
                 actor: actor.clone(),
-                role: Some(g.role),
-                named: false,
+                asks: Asks::Grant(g.role),
             }));
         }
         Ok(questions)
@@ -317,8 +336,8 @@ fn ref_of(actor: &str) -> String {
 }
 
 /// The key and the role that the reference implementation knows `actor` by if their ref points at
-/// `oid`. For a revocation, those that it ends: whoever finds it not to be genuine finds that these
-/// still count, and nothing else.
+/// `oid`. `None` if it knows them by none, as after a revocation. What a revocation names may never
+/// have been so, and says nothing about the memberships that are left.
 fn known_by_ref(
     store: &ObjectStore,
     oid: &str,
@@ -335,6 +354,7 @@ fn known_by_ref(
     if m.str_field("type") != Some("membership")
         || m.str_field("actorId") != Some(actor)
         || !is_active
+        || is_revocation(&m)
     {
         return Ok(None);
     }
@@ -348,12 +368,15 @@ fn known_by_ref(
 #[derive(Debug, Default)]
 pub struct Watched {
     members: Option<Arc<Members>>,
+    /// The revocations that were there when they were read last.
+    revoked: Vec<String>,
     /// How much of the object log was seen.
     seen: u64,
 }
 
 impl Watched {
-    /// The members as of now. After an error there are none until reading them succeeds.
+    /// The members as of now. After an error there are none until reading them succeeds. It is one,
+    /// too, if a revocation is not there any more.
     pub fn get(
         &mut self,
         store: &ObjectStore,
@@ -388,7 +411,18 @@ impl Watched {
         }
         let members = match self.members.take() {
             Some(members) => members,
-            None => Arc::new(Members::load(store, roots, decided)?),
+            None => {
+                let members = Members::load(store, roots, decided)?;
+                let is_there = |oid: &&String| members.revoked.binary_search(oid).is_ok();
+                if let Some(oid) = self.revoked.iter().find(|oid| !is_there(oid)) {
+                    return Err(StoreError::Corrupt {
+                        oid: oid.clone(),
+                        reason: "it was there before, and is not any more".into(),
+                    });
+                }
+                self.revoked.clone_from(&members.revoked);
+                Arc::new(members)
+            }
         };
         self.seen = len;
         self.members = Some(members.clone());
