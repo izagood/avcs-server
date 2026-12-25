@@ -380,6 +380,17 @@ pub struct Watched {
 }
 
 impl Watched {
+    /// Like [`get`](Self::get), but from the store in any case.
+    pub fn read_again(
+        &mut self,
+        store: &ObjectStore,
+        roots: &[PublicKey],
+        decided: &Decided,
+    ) -> Result<Arc<Members>, StoreError> {
+        self.members = None;
+        self.get(store, roots, decided)
+    }
+
     /// The members as of now. After an error there are none until reading them succeeds. It is one,
     /// too, if a revocation is not there any more.
     pub fn get(

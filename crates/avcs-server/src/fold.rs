@@ -952,6 +952,7 @@ mod tests {
         let share = Share {
             actor: secret.into(),
             public_key: secret.into(),
+            revoked: false,
             bytes: 1,
         };
         let absent = Absent {

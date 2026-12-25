@@ -10,11 +10,11 @@ publish = false
 
 [dependencies]
 # Pinned to a commit: the crates are not on crates.io.
-avcs-core = { git = "https://github.com/izagood/avcs", rev = "c0272631d75de54cbe2356686e92ccfaf3bf8f36" }
-avcs-objects = { git = "https://github.com/izagood/avcs", rev = "c0272631d75de54cbe2356686e92ccfaf3bf8f36" }
-avcs-reducer = { git = "https://github.com/izagood/avcs", rev = "c0272631d75de54cbe2356686e92ccfaf3bf8f36" }
-avcs-repo = { git = "https://github.com/izagood/avcs", rev = "c0272631d75de54cbe2356686e92ccfaf3bf8f36" }
-avcs-store = { git = "https://github.com/izagood/avcs", rev = "c0272631d75de54cbe2356686e92ccfaf3bf8f36" }
+avcs-core = { git = "https://github.com/izagood/avcs", rev = "53878921297bac4a75ea3b91a7c5ea1542f65313" }
+avcs-objects = { git = "https://github.com/izagood/avcs", rev = "53878921297bac4a75ea3b91a7c5ea1542f65313" }
+avcs-reducer = { git = "https://github.com/izagood/avcs", rev = "53878921297bac4a75ea3b91a7c5ea1542f65313" }
+avcs-repo = { git = "https://github.com/izagood/avcs", rev = "53878921297bac4a75ea3b91a7c5ea1542f65313" }
+avcs-store = { git = "https://github.com/izagood/avcs", rev = "53878921297bac4a75ea3b91a7c5ea1542f65313" }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

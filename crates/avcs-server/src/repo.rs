@@ -239,8 +239,9 @@ impl Repo {
 
     /// Apply the stored redactions. Those that no admin signed are left out, and told of. Only
     /// for whoever holds the turn to write, and after everything of a request is stored: who is an
-    /// admin may depend on it.
+    /// admin may depend on it. If a revocation is not there any more, this fails and evicts nothing.
     fn redact(&self) -> Result<Redactions, StoreError> {
+        lock(&self.members).read_again(&self.store, &self.roots, &self.decided)?;
         let done = apply_redactions(&self.store)?;
         if done.applied > 0 {
             // Nobody else writes or packs, so whatever is temporary is of a writer that is gone,
@@ -1311,7 +1312,7 @@ fn is_sig(sig: &Value) -> bool {
 }
 
 /// Whether `oid` is a type, `_`, and 32 lowercase hex digits.
-fn is_oid(oid: &str) -> bool {
+pub(crate) fn is_oid(oid: &str) -> bool {
     oid.rsplit_once('_').is_some_and(|(kind, hex)| {
         let is_hex = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
         is_type(kind) && hex.len() == 32 && hex.bytes().all(is_hex)
