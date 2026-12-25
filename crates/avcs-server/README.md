@@ -126,7 +126,8 @@ One view is reduced at a time in the whole server, and nobody else is kept from 
 meanwhile. Up to 32 requests wait up to 45 seconds for their turn. The next one is for the repository that
 had the least time lately. So an answer can take 80 seconds: let the proxy wait for that long. If something
 is written while a view is reduced, it is reduced again as long as there is time, and otherwise the answer
-is the state from before that, with its `cursor`. The answer is kept until something changes. **Give the server 6 GB of memory**, as a single reduction may need most of that.
+is the state from before that, with its `cursor`. The answer is kept until something changes. **Give the server 8 GB of memory**: a reduction may need more
+than half of it, and the rest is for the requests meanwhile and for the answers that are kept.
 
 ## Limits
 
@@ -139,7 +140,7 @@ What one member signed in a repository has limits of its own, below those of `/r
 
 | `limit` | At most | What counts |
 |---|---|---|
-| `memberBytes` | 512 MiB of memory, by an estimate | Operations, evidence, decisions, approvals, promotions and overrides, and the intents that the operations name. Operations with the same `causalDeps` share them: the list counts once, with 140 bytes for each name |
+| `memberBytes` | 512 MiB of memory, by an estimate | Operations, evidence, decisions, approvals, promotions and overrides, and the intents that the operations name. Operations with the same `causalDeps` share them: the list counts once, with 96 bytes for each name |
 | `memberOperations` | 50,000 | Operations |
 | `memberOperationDeps` | 30,000,000 | Names in the `causalDeps` of all operations, each time |
 | `operationDeps` | 16,384 | Names in the `causalDeps` of one operation |
@@ -153,8 +154,9 @@ limits no more. **Nor does it count in a view**, but for operations that were fi
 is signed again. So a `pass` may have to be given again before what needs one can be finalized.
 
 After a start, what is there is counted in the background, and until then only `operationDeps` is enforced.
-What is damaged is left out, and the log names it. If a view has too many operations, the log says who
-signed how many in the repository.
+What is damaged is left out, and the log names it. If there is too much in a view, the log names the
+keys that signed the most of it, with the bytes, the operations and the names in their `causalDeps`. Take that
+as a hint where to look: it does not say that somebody did wrong, so revoke no key for it alone.
 
 Receiving the bodies of writes with and without `AVCS-Content-SHA256`, receiving those of `/objects/fetch`, writing, reading, sending large
 answers and waiting for `/events` each have their own places: so many in all, for each address and for

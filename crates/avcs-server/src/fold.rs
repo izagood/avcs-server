@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use avcs_core::{base64, sha256_hex};
 use avcs_reducer::policy::MATERIALIZER_VERSION;
-use avcs_reducer::{Conflict, FileConflict, Limit, ReduceError};
+use avcs_reducer::{Conflict, FileConflict, ReduceError};
 use avcs_repo::{Absent, Fold, FoldOptions, RepoError, fold_view_until};
 use avcs_store::StoreError;
 use axum::body::Bytes;
@@ -18,7 +18,6 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::answer::Answer;
-use crate::errors::Failure;
 use crate::limits::{
     FOLD_AGAIN, FOLD_SPARE, FOLDS_KEPT_BYTES, FOLDS_WAITING, NOTICES, REDUCED_BYTES, REDUCED_TREE,
 };
@@ -27,7 +26,7 @@ use crate::repo::{Repo, lock};
 
 /// Goes into every tag. To be changed when the same objects give another answer than before, as
 /// after an update of the crates that reduce them.
-const RULES: u32 = 3;
+const RULES: u32 = 4;
 /// How often a view is reduced again because the repository changed meanwhile.
 const ATTEMPTS: usize = 3;
 
@@ -450,7 +449,7 @@ impl Repo {
             let passes = fold.as_ref().is_err_and(may_pass);
             let notes = match &fold {
                 Ok(fold) => notes_of(fold),
-                Err(e) => self.why_not(e)?,
+                Err(e) => why_not(e),
             };
             let result = match fold {
                 Ok(fold) => Reduced::new(view, &tag, fold, REDUCED_BYTES).map(Arc::new),
@@ -475,19 +474,6 @@ impl Repo {
             last = Some((settled, outcome));
         }
         unreachable!("the last attempt returns")
-    }
-
-    /// What to tell the operator when there is no state.
-    fn why_not(&self, e: &RepoError) -> Result<Vec<(&'static str, String)>, Failure> {
-        let mut notes = why_not(e);
-        // Unlike with the limit on memory, the error does not tell whose they are.
-        if let RepoError::Reduce(ReduceError::LimitExceeded { limit, .. }) = e
-            && *limit == Limit::Operations
-        {
-            let who = self.most_operations()?.into_iter();
-            notes.extend(who.map(|note| ("error", note)));
-        }
-        Ok(notes)
     }
 
     /// An outcome that is out of date by now, unless a redaction or a membership came since it
@@ -568,14 +554,19 @@ fn notes_of(fold: &Fold) -> Vec<(&'static str, String)> {
     notes.into_iter().map(|note| ("warning", note)).collect()
 }
 
-/// What an error itself tells the operator.
+/// What to tell the operator when there is no state. The keys come in the order of what there is too
+/// much of. That is a hint where to look, and no proof that somebody did wrong.
 fn why_not(e: &RepoError) -> Vec<(&'static str, String)> {
     let mut notes = vec![format!("it is not reduced: {e}")];
     if let RepoError::TooMuch { shares, .. } = e {
         notes.extend(crate::first(shares.iter().map(|s| {
-            let (actor, key, bytes) = (&s.actor, &s.public_key, s.bytes);
+            let (actor, key) = (&s.actor, &s.public_key);
+            let (bytes, operations, deps) = (s.bytes, s.operations, s.deps);
             let revoked = if s.revoked { "revoked " } else { "" };
-            format!("{bytes} bytes are signed by {actor} with the {revoked}key {key}")
+            format!(
+                "{bytes} bytes, {operations} operations and {deps} names of what these were built \
+                 on are signed by {actor} with the {revoked}key {key}"
+            )
         })));
     }
     notes.into_iter().map(|note| ("error", note)).collect()
@@ -654,6 +645,7 @@ mod tests {
     use crate::members::Decided;
     use avcs_core::Value;
     use avcs_core::identity::{Keypair, PublicKey, generate_keypair, sign_message};
+    use avcs_reducer::Limit;
     use avcs_repo::Share;
     use avcs_store::{Listed, ObjectStore};
     use serde_json::Value as Json;
@@ -1103,6 +1095,8 @@ mod tests {
             public_key: secret.into(),
             revoked: false,
             bytes: 1,
+            operations: 1,
+            deps: 1,
         };
         let absent = Absent {
             named_by: secret.into(),
@@ -1217,9 +1211,11 @@ mod tests {
         let repo = repo(dir.path());
         write(&repo, "a", "put_file", &[]);
         // They do not count, as they lack the form of an operation.
-        let long = vec![ABSENT; 100_000];
         let mut longs: Vec<String> = (0..12)
             .map(|i| {
+                // Each names others than the rest do, as a list that is the same is kept once.
+                let mut long = vec![ABSENT.to_owned(); 100_000];
+                long.push(format!("operation_{i:032x}"));
                 put(
                     &repo,
                     json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
@@ -1290,43 +1286,39 @@ mod tests {
     }
 
     #[test]
-    fn the_log_says_which_key_was_revoked() {
-        let share = |revoked, bytes| Share {
+    fn the_log_says_what_each_key_signed() {
+        let share = |revoked, [bytes, operations, deps]: [u64; 3]| Share {
             actor: "human:a".into(),
             public_key: "KEY".into(),
             revoked,
             bytes,
+            operations,
+            deps,
         };
-        let source = ReduceError::LimitExceeded {
-            limit: Limit::ObjectBytes,
-            max: 1,
-            actual: 2,
-        };
-        let shares = vec![share(false, 7), share(true, 5)];
-        let notes = why_not(&RepoError::TooMuch { source, shares });
-        let text = |i: usize| (notes[i].0, notes[i].1.as_str());
-        let of = "bytes are signed by human:a with the";
-        assert_eq!(text(1), ("error", &*format!("7 {of} key KEY")));
-        assert_eq!(text(2), ("error", &*format!("5 {of} revoked key KEY")));
-    }
-
-    #[test]
-    fn the_log_says_who_signed_the_most_operations() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = repo(dir.path());
-        let too_many = |limit| {
-            RepoError::Reduce(ReduceError::LimitExceeded {
+        for limit in [
+            Limit::ObjectBytes,
+            Limit::Operations,
+            Limit::CausalDeps,
+            Limit::MergedAncestorBytes,
+        ] {
+            let source = ReduceError::LimitExceeded {
                 limit,
                 max: 1,
                 actual: 2,
-            })
-        };
-        let notes = |limit| repo.why_not(&too_many(limit)).unwrap();
-        assert_eq!(notes(Limit::Operations).len(), 1);
-        lock(&repo.usage).recount();
-        let told = notes(Limit::Operations);
-        assert_eq!(told[1].1, "who signed how many is not counted yet");
-        assert_eq!(notes(Limit::TotalLines).len(), 1);
+            };
+            let shares = vec![share(false, [7, 3, 20]), share(true, [5, 4, 10])];
+            let notes = why_not(&RepoError::TooMuch { source, shares });
+            assert_eq!(notes.len(), 3);
+            assert!(notes[0].1.contains(limit.name()));
+            // In the order that they came in.
+            let text = |i: usize| (notes[i].0, notes[i].1.as_str());
+            let first = "7 bytes, 3 operations and 20 names of what these were built on are signed \
+                         by human:a with the key KEY";
+            assert_eq!(text(1), ("error", first));
+            let second = "5 bytes, 4 operations and 10 names of what these were built on are signed \
+                          by human:a with the revoked key KEY";
+            assert_eq!(text(2), ("error", second));
+        }
     }
 
     /// If this fails, look whether the same objects may give another answer now.
@@ -1336,8 +1328,10 @@ mod tests {
         let pins: HashSet<_> = toml.lines().filter(|l| l.starts_with("avcs-")).collect();
         let revs = pins.iter().map(|l| l.split("rev = ").nth(1).unwrap());
         let revs: HashSet<_> = revs.collect();
-        let rev = "\"8a638093edb82bc08b221210a1b8a639f93fa0e4\" }";
-        assert_eq!((pins.len(), revs, RULES), (5, [rev].into(), 3));
+        let rev = "\"4370101608d7998056667f4fcdafa421ab9cf7be\" }";
+        assert_eq!((pins.len(), revs, RULES), (5, [rev].into(), 4));
+        // What `avcs-repo` counts for a name.
+        assert_eq!(crate::limits::OPERATION_DEP_BYTES, 96);
     }
 
     #[test]
