@@ -29,7 +29,8 @@ use crate::limits::{
     SIG_ALG_BYTES, SIG_BYTES, SIG_KEY_ID_BYTES, SIGNED_BY, SMALL_ANSWER, UNAPPLIED_NAMED,
 };
 use crate::members::{
-    Decided, Members, Role, Watched, is_endorsed, is_revocation, is_usable, signature,
+    Decided, Members, Role, Watched, is_endorsed, is_revocation, is_usable, see_to_revocations,
+    signature,
 };
 use crate::upkeep::Upkeep;
 use crate::weight::is_over;
@@ -234,6 +235,7 @@ impl Repo {
             // One that was applied before the server was killed may have left something.
             _ = repo.store.remove_leftovers(Duration::ZERO)?;
         }
+        repo.see_to_packs()?;
         Ok(repo)
     }
 
@@ -446,6 +448,12 @@ impl Repo {
     /// The members as of now.
     pub fn members(&self) -> Result<Arc<Members>, StoreError> {
         lock(&self.members).get(&self.store, &self.roots, &self.decided)
+    }
+
+    /// Fail if a revocation that was there is not there any more, or not as a root signed it. This
+    /// keeps nobody else from asking who is a member.
+    pub(crate) fn see_to_revocations(&self) -> Result<(), StoreError> {
+        see_to_revocations(&self.store, &self.roots, &self.members()?.revoked)
     }
 
     fn point_at_members(&self, members: &Members) -> Result<(), StoreError> {

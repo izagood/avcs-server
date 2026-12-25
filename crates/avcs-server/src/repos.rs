@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use avcs_core::Value;
 use avcs_core::identity::PublicKey;
+use avcs_core::{Value, compute_oid};
 use avcs_store::membership::Admins;
 use avcs_store::{FsckReport, ObjectStore, StoreError};
 use serde_json::{Value as Json, json};
@@ -397,8 +397,13 @@ fn fsck(store: &ObjectStore) -> Result<FsckReport, String> {
 }
 
 /// See to it that every membership is there that the object log names: a missing one may be a
-/// revocation. An object is logged once it is stored, and a membership is never deleted.
-fn look_for_memberships(store: &ObjectStore, name: &dyn Display) -> Result<(), String> {
+/// revocation. An object is logged once it is stored, and a membership is never deleted. Those in
+/// `more` are there, too.
+fn look_for_memberships(
+    store: &ObjectStore,
+    name: &dyn Display,
+    more: &[String],
+) -> Result<(), String> {
     let path = store.root().join("objlog");
     let log = match File::open(&path) {
         // It is written whole when it is first read.
@@ -416,8 +421,8 @@ fn look_for_memberships(store: &ObjectStore, name: &dyn Display) -> Result<(), S
         missing.extend(line.filter(|l| is_whole(l) && is_oid(l)));
     }
     let stored = store.list_oids(Some("membership"));
-    for oid in stored.map_err(|e| e.to_string())? {
-        missing.remove(&oid);
+    for oid in stored.map_err(|e| e.to_string())?.iter().chain(more) {
+        missing.remove(oid);
     }
     let Some(first) = missing.first() else {
         return Ok(());
@@ -429,6 +434,63 @@ fn look_for_memberships(store: &ObjectStore, name: &dyn Display) -> Result<(), S
     Err(format!(
         "{n} memberships are missing, first {first}. See \"Repair a damaged pack\" in the README"
     ))
+}
+
+/// The memberships with a file of their own, in its place or next to it, where a pack that was cut off
+/// left it. If that cannot be read, or is not in its place, cleaning up may put it right.
+fn loose_memberships(store: &ObjectStore) -> Result<Vec<String>, String> {
+    let dir = store.root().join("objects");
+    let look = || -> io::Result<Vec<String>> {
+        let mut found = Vec::new();
+        for shard in fs::read_dir(&dir)? {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() {
+                continue;
+            }
+            for file in fs::read_dir(shard.path())? {
+                let name = file?.file_name();
+                let name = name.to_str().and_then(|n| n.split_once(".json"));
+                let name = name.filter(|(oid, more)| {
+                    let is_ours = more.is_empty() || more.starts_with(".tmp.old-");
+                    is_ours && oid.starts_with("membership_") && is_oid(oid)
+                });
+                found.extend(name.map(|(oid, _)| oid.to_owned()));
+            }
+        }
+        Ok(found)
+    };
+    look().map_err(|e| at(&dir, e))
+}
+
+/// See to it that all memberships are there before anything is cleaned up, as that decides between
+/// copies by who is a member. Those in `more` are about to be stored.
+fn look_before_cleaning(
+    store: &ObjectStore,
+    name: &dyn Display,
+    more: &[Value],
+) -> Result<(), String> {
+    let mut there = loose_memberships(store)?;
+    let more = more.iter().filter_map(|m| signature("membership", m));
+    there.extend(more.map(|(oid, _)| oid));
+    look_for_memberships(store, name, &there)?;
+    let there: HashSet<_> = there.into_iter().collect();
+    let text = |e: StoreError| e.to_string();
+    for oid in store.list_oids(Some("membership")).map_err(text)? {
+        if there.contains(&oid) {
+            continue;
+        }
+        let m = match store.get(&oid) {
+            Err(StoreError::Corrupt { .. }) if store.unread(&oid).map_err(text)?.is_some() => {
+                continue;
+            }
+            m => m.map_err(text)?,
+        };
+        let content = m.as_obj().and_then(|m| compute_oid("membership", m).ok());
+        if content.as_ref() != Some(&oid) {
+            return Err(format!("the content of {oid} is another one"));
+        }
+    }
+    Ok(())
 }
 
 /// Repair and check the repository in `dir`, and open it if nothing in it is damaged and nothing is
@@ -445,6 +507,13 @@ fn check(
     // cannot be read, what follows may repair that, or tells why not.
     if let Err(Refused::Open(questions)) = settle(&store, roots, decided, decisions) {
         return Err(Refused::Open(questions));
+    }
+    let name = dir.display();
+    let more = decisions.map_or(&[][..], |d| &d.memberships);
+    if let Err(why) = look_before_cleaning(&store, &name, more) {
+        // Damage tells more, as it may be why.
+        fsck(&store)?;
+        return Err(why.into());
     }
     // Nobody else writes: this server holds the data directory and takes no requests yet.
     let left = store
@@ -475,9 +544,8 @@ fn check(
     {
         return Err(format!("{oid} has a better copy that is not read").into());
     }
-    let name = dir.display();
     // Now that everything is in its place, and before any ref changes or a blob is evicted.
-    look_for_memberships(&store, &name)?;
+    look_for_memberships(&store, &name, &[])?;
     // Once more, as there may be memberships that were not seen before. Nothing after this makes
     // others appear.
     let members = settle(&store, roots, decided, decisions)?;
