@@ -111,6 +111,9 @@ a proxy that is not named sends no header at all.
   this and does not start without them. A local disk or a Docker volume works. Do not use a bind
   mount of Docker Desktop or a network file system.
 - **One server** at a time per data directory. A second one does not start.
+- **Memory**: on Linux with glibc, start the server with `MALLOC_ARENA_MAX=2` in its environment. Without
+  it, memory that was used for large answers is kept for each thread, and the process can grow to more
+  than 1 GiB although little of that is in use.
 - **Start**: before it listens, the server cleans up after a killed one and checks every repository.
   After a crash this can take over 70 seconds, and longer with much data. Set the start timeout of
   your supervisor accordingly.
