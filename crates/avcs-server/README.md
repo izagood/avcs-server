@@ -35,6 +35,9 @@ open mode.
 - A signed revocation ends its key for good. To bring somebody back, give them a new key.
 - A revocation counts in the repository it was sent to. Send it to **every repository** where the key
   is a member.
+- A revocation counts once it is answered with 200, in a batch with `"status": "stored"`. After a server
+  was killed, it can be answered with 503 for about 30 seconds, like any write. Send it again until it is
+  stored.
 - What a member did before a revocation stays. `GET /unconfirmed` lists the objects that are signed only
   with revoked keys, and `/version` counts them (`unconfirmedObjects`); it takes about a minute after
   the revocation until they are there. If somebody has a copy that another key signed, have them send
@@ -95,14 +98,30 @@ missing can also show as `cleaning up failed`. The other repositories go on.
 2. If there is a backup of `.avcs/packs/pack-<n>.pack` and `.idx`, put **both** files back, from the same
    backup. A pack never changes once it is written, so an old backup is as good as a new one. Start
    the server. If it serves the repository, you are done.
-3. Without a backup, build the repository anew. Move `<data>/<org>/<repo>` out of the data directory,
-   start the server, and let the root send, in this order: the **revocations**, the memberships, and
-   then everything else, from the clones of members. Every signature is checked again on the way.
-4. Compare before you rely on it. `/have` of the new repository has to contain every oid that the old
-   `.avcs/objlog` names, apart from those that nobody has any more. Look at the `membership_` and
+3. Without a backup, build the repository anew, in a second server that nobody else can reach. The
+   damaged one can stay where it is meanwhile: it answers 503, and the others are served.
+   1. Start another server with the same root keys, an empty `AVCS_SERVER_DATA` on the same disk,
+      `HOST=127.0.0.1` and another `PORT`, on a machine where only operators can log in. Put no proxy in
+      front of it. `AVCS_SERVER_READ=members` is no substitute, as members could still write.
+   2. Collect the objects from the clones of members, and keep only those whose oid the old
+      `.avcs/objlog` names. Do not take in others: until the last step, revoked keys count.
+   3. Let the root send them to the same `<org>/<repo>`, in this order, each step complete before the
+      next:
+      1. the memberships **without** `revokedAt`,
+      2. everything else but redactions,
+      3. the redactions, at most 128 in a request. The answers must not list any in
+         `unappliedRedactions`,
+      4. **last, the revocations**: the memberships with `revokedAt`. What a member made before
+         their key was revoked would be refused after this.
+
+      Every signature is checked again on the way. A batch answers 200 even if it refuses some objects,
+      so look at the `status` of each. Send the names landed by `POST /landed` again, too.
+4. Compare before anybody else can reach it. `/have` of the new repository has to contain every oid that
+   the old `.avcs/objlog` names, apart from those that nobody has any more. Look at the `membership_` and
    `redaction_` ones first: **a missing revocation makes a revoked key count again**, and a missing
-   redaction brings back what was redacted. Do not open the repository to others until these are there.
-   Names landed by `POST /landed` have to be sent again, too.
+   redaction brings back what was redacted. Do not go on until all revocations are there.
+5. Stop both servers. Move the damaged `<data>/<org>/<repo>` out of the data directory, move the new one
+   to its place, and start the server.
 
 Do not delete or edit single files in `.avcs/packs`. Without its index a pack is not read at all, and
 nothing would tell what is missing.
