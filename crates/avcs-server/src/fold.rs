@@ -422,10 +422,13 @@ impl Repo {
         for attempt in 1.. {
             // Before anything is read.
             let settled = self.settled();
+            // There is nothing to be had without all that counts, so nobody waits for it.
+            self.see_to_revocations()?;
+            self.see_to_packs()?;
             let before = self.tag(view)?;
             let fold = fold_view_until(&self.store, view, &FoldOptions::default(), stop);
-            // The members are read again for this. So whatever it says goes only with all
-            // revocations, and so does what was made before.
+            // Again, as something may be gone since. The members are read again for this. So
+            // whatever it says goes only with all revocations, and so does what was made before.
             self.see_to_revocations()?;
             // The same goes for all else that counts.
             self.see_to_packs()?;
@@ -647,7 +650,7 @@ mod tests {
     use super::*;
     use crate::members::Decided;
     use avcs_core::Value;
-    use avcs_core::identity::{PublicKey, generate_keypair};
+    use avcs_core::identity::{Keypair, PublicKey, generate_keypair, sign_message};
     use avcs_repo::Share;
     use avcs_store::{Listed, ObjectStore};
     use serde_json::Value as Json;
@@ -813,6 +816,112 @@ mod tests {
         }));
         change();
         assert!(while_writing(&repo, false, change).result.is_ok());
+    }
+
+    /// A repository with a revocation, which is in no pack, and a pack with something else.
+    fn with_revocation_and_pack(dir: &std::path::Path, root: &Keypair) -> Repo {
+        let key = PublicKey::from_pem(&root.public_key).unwrap();
+        let store = ObjectStore::new(dir).with_roots([key]);
+        store.init().unwrap();
+        let intent = json!({ "type": "intent", "title": "x", "createdAt": "t" });
+        store.put(&intent.into()).unwrap();
+        assert_eq!(store.pack().unwrap(), 1);
+        let mut end = json!({ "type": "membership", "actorId": "human:g", "role": "admin",
+            "publicKey": generate_keypair().unwrap().public_key, "issuedBy": "root",
+            "createdAt": "t", "revokedAt": "u" });
+        let oid = store.put(&end.clone().into()).unwrap();
+        let sig = sign_message(&root.private_key, &oid).unwrap();
+        end["sig"] = json!({ "keyId": "root", "alg": "ed25519", "sig": sig });
+        store.put(&end.into()).unwrap();
+        let repo = Repo::new(store, vec![key], Decided::default()).unwrap();
+        // Then the end of the log does not have the memberships read again.
+        for n in 0..5 {
+            write(&repo, &format!("{n}.txt"), "put_file", &[]);
+        }
+        repo
+    }
+
+    /// The files of the revocation, or some of those of the pack.
+    fn files_of(repo: &Repo, what: &str) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut found = Vec::new();
+        let mut dirs = ["objects", "packs"]
+            .map(|d| repo.store.root().join(d))
+            .to_vec();
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let bytes = std::fs::read(&path).unwrap();
+                let is_it = match what {
+                    "revocation" => bytes.windows(9).any(|w| w == b"revokedAt"),
+                    kinds => path
+                        .extension()
+                        .is_some_and(|e| kinds.split(" and ").any(|kind| e == kind)),
+                };
+                if is_it {
+                    found.push((path, bytes));
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn a_view_is_reduced_with_all_that_counts_from_begin_to_end() {
+        for what in ["revocation", "idx", "pack and idx", "pack"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = generate_keypair().unwrap();
+            let repo = with_revocation_and_pack(dir.path(), &root);
+            let files = files_of(&repo, what);
+            assert_eq!(files.len(), if what == "pack and idx" { 2 } else { 1 });
+            let lose = || {
+                for (path, _) in &files {
+                    std::fs::remove_file(path).unwrap();
+                }
+            };
+            let asked = Cell::new(0);
+            // Loses the files when it is asked for the `at`th time.
+            let reduce = |at: usize| {
+                asked.set(0);
+                let stop = || {
+                    asked.set(asked.get() + 1);
+                    if asked.get() == at {
+                        lose();
+                    }
+                    false
+                };
+                repo.reduce("main", &stop)
+            };
+            let restore = || {
+                for (path, bytes) in &files {
+                    std::fs::write(path, bytes).unwrap();
+                }
+            };
+            assert!(reduce(0).unwrap().result.is_ok(), "{what}");
+            let all = asked.get();
+            assert!(all > 0);
+
+            // At its end, when all was read.
+            assert_eq!(reduce(all).unwrap_err().status, 500, "{what}");
+            assert_eq!(asked.get(), all, "{what}");
+            // It does not even begin without them, also when there is something new.
+            write(&repo, "new.txt", "put_file", &[]);
+            for _ in 0..2 {
+                assert_eq!(reduce(0).unwrap_err().status, 500, "{what}");
+                assert_eq!(asked.get(), 0, "{what}");
+            }
+            restore();
+            // The store may remember that the index did not fit, until it is opened again.
+            let again = (what == "pack").then(|| {
+                let key = PublicKey::from_pem(&root.public_key).unwrap();
+                with_roots(dir.path(), vec![key])
+            });
+            let outcome = again.as_ref().unwrap_or(&repo).reduce("main", &|| false);
+            assert!(outcome.unwrap().result.is_ok(), "{what}");
+        }
     }
 
     #[test]
