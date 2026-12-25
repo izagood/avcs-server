@@ -18,6 +18,8 @@ pub const SIGNED_BY: usize = 64;
 pub const OTHER_COPIES: usize = 128;
 /// Requests with such objects that one account may send in a minute.
 pub const OTHER_COPIES_PER_MINUTE: usize = 60;
+/// Redactions in one request. Each one rewrites a blob and waits for the disk.
+pub const REDACTIONS: usize = 128;
 /// Names in one `POST /landed`.
 pub const LANDED_NAMES: usize = 4096;
 /// Names in the landed set of a repository.
