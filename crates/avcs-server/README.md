@@ -129,13 +129,15 @@ a proxy that is not named sends no header at all.
   server remembers that it has done this; do not set it.
 - **Start**: before it listens, the server cleans up after a killed one and checks every repository.
   After a crash this can take over 70 seconds, and longer with much data. Set the start timeout of
-  your supervisor accordingly. A large pack without an index is read as a whole, which takes some
-  seconds more for each 100 MB and more memory than the pack is large.
+  your supervisor accordingly. A large pack without an index is read as a whole at every start, which
+  takes some seconds more for each 100 MB and more memory than the pack is large.
 - **Packing**: once a minute the server looks for repositories with many loose objects and puts those
   into one file under `.avcs/packs`. Blobs stay loose. Requests go on meanwhile; a write that has to
   choose between two copies of an object can get a 503 if it waits for more than ten seconds. If
   packing fails, the log says why, `/version` says `packFailed`, and it is tried again after ten
-  minutes. If the server is killed on the way, the next start puts things right and says so. More than
+  minutes. If the server is killed on the way, the next start puts things right and says so. A pack that
+  it had not finished is then in `.avcs/damaged`, if all that is in it is elsewhere, too. Nothing reads it
+  there. More than
   256 MiB of loose objects are not packed, as they would have to fit into memory: the log and `/version`
   (`tooLargeToPack`) say so. The repository is served as before, but each object stays a file of its own.
 - **Damage**: a repository in which something is damaged, or whose check fails, answers 503 and the log
@@ -156,14 +158,20 @@ a proxy that is not named sends no header at all.
 
 `avcs-server adopt` takes over repositories that the Node server made, in place:
 
-1. Before you begin: if an admin made redactions that nest deeply, let them make flat ones. Stop the
-   Node server, and see to it that nothing else writes to its data directory.
+1. Before you begin: if an admin made redactions that nest deeply, let them make flat ones. Let the root
+   list every key that it ever revoked in this repository, from its own records, and sign a
+   revocation for each of which it has none any more. `adopt` cannot tell in every case that one is
+   missing. Stop the Node server, and see to it that nothing else writes to its data directory.
 2. Make a backup of the data directory, and keep it until everything below is confirmed. The next step
    changes the repositories.
-3. Run this with the settings that the server will have:
+3. Run this with the settings that the server will have, for one repository after the other. In
+   `decisions.json` are all revocations from step 1 under `store`, [like this](#decide-about-memberships);
+   those that are there already do no harm. Without any, leave `--decisions` out, and you can name several
+   repositories at once:
 
    ```sh
-   AVCS_SERVER_ROOT_KEYS=./root.pem AVCS_SERVER_DATA=./data avcs-server adopt acme/web acme/api
+   AVCS_SERVER_ROOT_KEYS=./root.pem AVCS_SERVER_DATA=./data \
+     avcs-server adopt --decisions decisions.json acme/web
    ```
 
    It first looks whether there are memberships that somebody has to [decide about](#decide-about-memberships).
@@ -240,20 +248,37 @@ has any only to try this out, and keep the Node server and the backup for work.
 
 The log names what is damaged, or the first of it: an object, an index `pack-<n>.idx` that does not fit its
 pack, or a pack `pack-<n>.pack` that has no index though something in it is nowhere else. If a pack is
-missing or damaged, it can also name an object that *may have lost its signature*. The other repositories
-go on.
+missing or damaged, it can also name an object that *may have lost its signature*, or memberships that
+*the object log names* but that are not there. The other repositories go on.
 
 **Do not delete, edit or rename anything in `.avcs`**, not even a file that the log names. There is no
 command yet that saves what is left in a damaged pack, so put the files back from a backup.
 
 1. Stop the server. Copy the whole directory `<data>/<org>/<repo>` to another disk, and work on the
    original only.
-2. If there is a backup of `.avcs/packs/pack-<n>.pack` and `.idx`, put **both** files back, from the same
-   backup, also if only one of them is missing or damaged. A pack never changes once it is written, so an
-   old backup is as good as a new one. Start the server. If it serves the repository, you are done.
+2. If there is a backup, compare its `.avcs/packs` with the one of the repository, **by content and not only
+   by name**: `diff -rq <backup>/.avcs/packs <data>/<org>/<repo>/.avcs/packs`. For each number `<n>` in the
+   backup, look at `pack-<n>.pack` and `pack-<n>.idx` together:
+
+   | In the repository | What to do |
+   |---|---|
+   | Both are as in the backup | Nothing |
+   | One is as in the backup, the other is missing or differs | Put **both** back under their names |
+   | Both are missing | Put **both** back under their names |
+   | Anything else: none is as in the backup, and at least one is there | **Replace nothing.** Copy both from the backup under a new number, the same for both, that is higher than every number in either directory: `pack-7.pack` and `pack-7.idx` |
+
+   The number of a pack can be used again when both of its files are gone, so another pack may have the
+   name now, which is needed as well. Always take both files of a pack from the same backup. Begin with the newest one, and do the same with an older one if something is still missing: its
+   packs are as good, as nothing in a pack ever changes. Leave packs alone that the backup does not have.
+
    Do not put back the whole repository from a backup that is older than its last write: what came since,
-   also revocations, would be missing.
-3. Without a backup, build the repository anew, in a second server that nobody else can reach. The
+   also revocations, would be missing. Start the server. If it serves the repository, you are done.
+   Otherwise go on with what the log names now.
+3. If the log says only that memberships are missing, ask the root and the members for these, by oid. If
+   somebody has **every one** of them with the signature of the root, stop the server and store them with
+   `adopt --decisions`, under [`store`](#decide-about-memberships). It fails for as long as one is missing.
+   Then start the server, and have members send again what else `.avcs/objlog` names and `/have` does not.
+4. If neither helps, build the repository anew, in a second server that nobody else can reach. The
    damaged one can stay where it is meanwhile: it answers 503, and the others are served.
    1. Start another server with the same root keys, an empty `AVCS_SERVER_DATA` on the same disk,
       `HOST=127.0.0.1` and another `PORT`, on a machine where only operators can log in. Put no proxy in
@@ -285,17 +310,18 @@ command yet that saves what is left in a damaged pack, so put the files back fro
       `stored`, and `oid` the one of the object that you meant to send. If it is another one, the copy
       was not the original: start over with an empty directory and without that copy. Send the names
       landed by `POST /landed` again, too.
-4. Compare before anybody else can reach it. `/have` of the new repository has to contain every oid that
+5. Compare before anybody else can reach it. `/have` of the new repository has to contain every oid that
    the old `.avcs/objlog` names, apart from those that nobody has any more, and every revocation. Look at
    the `membership_` and `redaction_` ones first. Do not go on until all revocations are there.
-5. Stop both servers. Move the damaged `<data>/<org>/<repo>` out of the data directory, move the new one
+6. Stop both servers. Move the damaged `<data>/<org>/<repo>` out of the data directory, move the new one
    to its place, and start the server.
-6. Tell everybody who has a clone to delete `.avcs/sync-cursors.json` in it before the next pull or sync.
+7. Tell everybody who has a clone to delete `.avcs/sync-cursors.json` in it before the next pull or sync.
    It holds positions in the log of the old repository. The next pull compares everything once and
    makes the file again.
 
 If the server answers 500 to requests with a login, and the log names a membership or a pack, stop it and go
-on as above. In any case, compare the names in `.avcs/packs` with those in the backup, and put back what is missing.
+on as above. In any case, compare `.avcs/packs` with the backup as in step 2, also if the server serves the
+repository.
 
 ## Develop
 

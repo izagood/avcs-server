@@ -3041,13 +3041,8 @@ fn two_packs(data: &TempDir) -> (Server, [Keypair; 2], Json) {
 #[test]
 fn revocations_hold_in_a_damaged_repository() {
     let cases = [(false, true), (true, true), (true, false), (false, false)];
-    let (one, both) = (&cases[..], &cases[..3]);
-    for (lost, cases) in [
-        (&["pack"][..], one),
-        (&["idx"], one),
-        (&["pack", "idx"], both),
-    ] {
-        for &(worse_copy, running) in cases {
+    for lost in LOST {
+        for (worse_copy, running) in cases {
             let case = format!("{lost:?}, worse copy: {worse_copy}, running: {running}");
             let data = TempDir::new().unwrap();
             let (s, [a, gone], end) = two_packs(&data);
@@ -3121,6 +3116,294 @@ fn a_pack_without_an_index_closes_its_repository_only_if_something_is_nowhere_el
     let s = start_as(data.path(), root, ReadAccess::Public);
     let r = s.post("human:g", &gone, "/objects", &intent("x"));
     assert_eq!((s_version(&s), r.status), (json!(false), 401));
+}
+
+/// Files of the second pack in [`two_packs`].
+const LOST: [&[&str]; 3] = [&["idx"], &["pack", "idx"], &["pack"]];
+
+fn lose(repo: &Path, files: &[&str]) {
+    for kind in files {
+        fs::remove_file(repo.join(format!(".avcs/packs/pack-1.{kind}"))).unwrap();
+    }
+}
+
+/// Store a blob, and a redaction of it by an admin whose key is revoked, which has no effect.
+fn redacted_too_late(repo: &Path, root: &Keypair, who: &str, key: &Keypair) -> Json {
+    let kept = blob("kept");
+    let store = ObjectStore::new(repo).with_roots(root_of(root));
+    let late = redaction(&oid(&kept), "r", who, key);
+    store.put_many(&[kept.clone().into(), late.into()]).unwrap();
+    kept
+}
+
+#[test]
+fn redactions_are_applied_only_in_a_whole_repository() {
+    for lost in LOST {
+        for way in ["redaction", "again", "new", "compare"] {
+            let case = format!("{lost:?}, {way}");
+            let data = TempDir::new().unwrap();
+            let (s, [a, gone], end) = two_packs(&data);
+            let repo = data.path().join("acme/web");
+            let kept = redacted_too_late(&repo, &s.root, "human:g", &gone);
+            // For the comparison, an object with a better copy than the one that is read.
+            let op = operation("human:n", 1);
+            let [new, stranger] = [(); 2].map(|()| generate_keypair().unwrap());
+            let store = ObjectStore::new(&repo).with_roots(root_of(&s.root));
+            store
+                .put(&signed(op.clone(), "human:n", &new).into())
+                .unwrap();
+            store.pack().unwrap();
+            replace_copy(&repo, &signed(op, "human:n", &stranger));
+            let member = membership("human:n", &new, "proposer", &s.root);
+            let more = redaction(&oid(&blob("other")), "r", "human:a", &a);
+            let send = |o: &Json| s.post("human:a", &a, "/objects", o).status;
+            if way == "compare" {
+                assert_eq!(send(&member), 200, "{case}");
+            }
+            // As it is without the loss.
+            assert_eq!(send(&end), 200, "{case}");
+            let before = refs_and_blobs(&repo);
+            assert_eq!(s.state("human:a", &a)["unappliedRedactions"], 1);
+
+            let packs = repo.join(".avcs/packs");
+            let backup = files(&packs);
+            lose(&repo, lost);
+            match way {
+                "redaction" => assert_eq!(send(&more), 500, "{case}"),
+                "again" => {
+                    let again = membership("human:a", &a, "admin", &s.root);
+                    assert_eq!(send(&again), 500, "{case}");
+                }
+                "new" => assert_eq!(send(&member), 500, "{case}"),
+                _ => s.repos.as_ref().unwrap().compare_copies(),
+            }
+            assert_eq!(refs_and_blobs(&repo), before, "{case}");
+            s.repos.as_ref().unwrap().compare_copies();
+            assert_eq!(refs_and_blobs(&repo), before, "{case}");
+
+            // Once the pack is back, all goes on.
+            let root = s.root.clone();
+            drop(s);
+            for (path, bytes) in backup {
+                fs::write(path, bytes).unwrap();
+            }
+            let s = start_as(data.path(), root, ReadAccess::Public);
+            assert_eq!(s.post("human:a", &a, "/objects", &more).status, 200);
+            let r = s.post("human:g", &gone, "/objects", &intent("x"));
+            assert_eq!(r.status, 401, "{case}");
+            let stored = s.get(&format!("/objects/{}", oid(&kept))).body;
+            assert_eq!(stored["data"], kept["data"], "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_repository_without_a_membership_that_its_log_names_is_not_served() {
+    for lost in LOST {
+        let case = format!("{lost:?}");
+        let data = TempDir::new().unwrap();
+        let (s, [a, gone], end) = two_packs(&data);
+        let repo = data.path().join("acme/web");
+        redacted_too_late(&repo, &s.root, "human:g", &gone);
+        let m = membership("human:a", &a, "proposer", &s.root).to_string();
+        let auth = credential("root", &s.root, "POST", "/acme/api", "/objects", &m);
+        let r = s.send("POST", "/acme/api/objects", Some(&auth), &m);
+        assert_eq!(r.status, 200);
+        let root = s.root.clone();
+        drop(s);
+        let packs = repo.join(".avcs/packs");
+        let (before, backup) = (refs_and_blobs(&repo), files(&packs));
+        lose(&repo, lost);
+        for _ in 0..2 {
+            let s = start_as(data.path(), root.clone(), ReadAccess::Public);
+            assert_eq!(s.get("/have").status, 503, "{case}");
+            assert_eq!(s.send("GET", "/acme/api/have", None, "").status, 200);
+            for (who, key) in [("human:a", &a), ("human:g", &gone)] {
+                let r = s.post(who, key, "/objects", &intent("x"));
+                assert_eq!(r.status, 503, "{case}");
+            }
+            drop(s);
+            assert_eq!(refs_and_blobs(&repo), before, "{case}");
+        }
+        // This does the same check, and gives the reason.
+        let why = adopt(&data, &root, "acme/web", json!({})).unwrap_err();
+        if lost.len() == 2 {
+            assert!(why.contains(&oid(&end)), "{why}");
+        }
+        assert_eq!(refs_and_blobs(&repo), before, "{case}");
+        for (path, bytes) in backup {
+            fs::write(path, bytes).unwrap();
+        }
+        let s = start_as(data.path(), root, ReadAccess::Public);
+        let put = |who: &str, key| s.post(who, key, "/objects", &intent("x")).status;
+        assert_eq!((put("human:a", &a), put("human:g", &gone)), (200, 401));
+    }
+}
+
+/// The README, under "Repair a damaged pack": somebody else has what is missing.
+#[test]
+fn missing_memberships_can_be_stored_again() {
+    let data = TempDir::new().unwrap();
+    let (s, [a, gone], end) = two_packs(&data);
+    let other = revocation("human:x", &generate_keypair().unwrap(), "admin", &s.root);
+    let root = s.root.clone();
+    assert_eq!(s.post("root", &root, "/objects", &other).status, 200);
+    drop(s);
+    let repo = data.path().join("acme/web");
+    lose(&repo, &["pack", "idx"]);
+    fs::remove_file(file_of(&repo, &oid(&other))).unwrap();
+    // One that is not signed by a root is no replacement, and one is not enough.
+    let forged = json!({ "store": [unsigned(end.clone()), other] });
+    adopt(&data, &root, "acme/web", forged).unwrap_err();
+    let why = adopt(&data, &root, "acme/web", json!({ "store": [end] })).unwrap_err();
+    assert!(why.contains(&oid(&other)), "{why}");
+    let s = start_as(data.path(), root.clone(), ReadAccess::Public);
+    assert_eq!(s.get("/have").status, 503);
+    drop(s);
+    adopt(&data, &root, "acme/web", json!({ "store": [end, other] })).unwrap();
+    let s = start_as(data.path(), root, ReadAccess::Public);
+    let put = |who: &str, key| s.post(who, key, "/objects", &intent("x")).status;
+    assert_eq!((put("human:a", &a), put("human:g", &gone)), (200, 401));
+}
+
+/// The README, under "Take over a repository": the root sends all its revocations along.
+#[test]
+fn revocations_can_be_stored_with_a_takeover_whether_or_not_they_are_there() {
+    let data = TempDir::new().unwrap();
+    let [root, a, b] = [(); 3].map(|()| generate_keypair().unwrap());
+    let ends = [("human:a", &a), ("human:b", &b)].map(|(w, k)| revocation(w, k, "admin", &root));
+    let c = generate_keypair().unwrap();
+    let objects = [
+        membership("human:b", &b, "admin", &root),
+        membership("human:c", &c, "admin", &root),
+        membership("human:a", &a, "admin", &root),
+        ends[0].clone(),
+    ];
+    other_program(data.path(), &objects, true);
+    adopt(&data, &root, "acme/web", json!({ "store": ends })).unwrap();
+    let s = start_as(data.path(), root, ReadAccess::Public);
+    let put = |who: &str, key| s.post(who, key, "/objects", &intent("x")).status;
+    let puts = [("human:a", &a), ("human:b", &b), ("human:c", &c)].map(|(w, k)| put(w, k));
+    assert_eq!(puts, [401, 401, 200]);
+}
+
+#[test]
+fn a_repository_with_nothing_missing_is_served() {
+    let data = TempDir::new().unwrap();
+    let (s, [a, gone], _) = two_packs(&data);
+    let root = s.root.clone();
+    let repo = data.path().join("acme/web");
+    let store = ObjectStore::new(&repo).with_roots(root_of(&root));
+    // Nobody signed this one.
+    let key = generate_keypair().unwrap();
+    let nobody = unsigned(membership("human:n", &key, "admin", &root));
+    store.put(&nobody.into()).unwrap();
+    drop(s);
+    let log = repo.join(".avcs/objlog");
+    let whole = fs::read_to_string(&log).unwrap();
+    let first = whole.lines().next().unwrap();
+    let cut = &first[..first.len() - 1];
+    // Lines that were cut short, come twice, or name what was deleted.
+    let deleted = format!("blob_{}", "0".repeat(32));
+    for more in [
+        String::new(),
+        cut.to_owned(),
+        format!("{cut}\n{first}\n{cut}{first}\n"),
+        format!("{deleted}\n\n"),
+    ] {
+        fs::write(&log, format!("{whole}{more}")).unwrap();
+        let s = start_as(data.path(), root.clone(), ReadAccess::Public);
+        let put = |who: &str, key| s.post(who, key, "/objects", &intent("x")).status;
+        let puts = (put("human:a", &a), put("human:g", &gone));
+        assert_eq!((s_version(&s), puts), (json!(false), (200, 401)), "{more}");
+    }
+    // A log that is not there is written anew.
+    fs::remove_file(&log).unwrap();
+    let s = start_as(data.path(), root, ReadAccess::Public);
+    assert_eq!(s.get("/sync").body["oids"].as_array().unwrap().len(), 5);
+}
+
+/// Put packs back as the README says, under "Repair a damaged pack".
+fn put_back(backup: &BTreeMap<PathBuf, Vec<u8>>, packs: &Path) {
+    let numbers = |files: Vec<&PathBuf>| -> BTreeSet<u32> {
+        let stems = files.into_iter().map(|f| f.file_stem().unwrap());
+        let number = |s: &std::ffi::OsStr| s.to_str()?.strip_prefix("pack-")?.parse().ok();
+        stems.filter_map(number).collect()
+    };
+    let there = files(packs);
+    let of_backup = numbers(backup.keys().collect());
+    let of_now = numbers(there.keys().collect());
+    let mut free = of_backup.union(&of_now).max().unwrap() + 1;
+    for n in of_backup {
+        let pair = ["pack", "idx"].map(|kind| packs.join(format!("pack-{n}.{kind}")));
+        let is_same = |f: &PathBuf| there.get(f) == Some(&backup[f]);
+        let is_none = |f: &PathBuf| !there.contains_key(f);
+        let to = if pair.iter().all(is_same) {
+            continue;
+        } else if pair.iter().any(is_same) || pair.iter().all(is_none) {
+            n
+        } else {
+            free += 1;
+            free - 1
+        };
+        for from in pair {
+            let kind = from.extension().unwrap().to_str().unwrap();
+            fs::write(packs.join(format!("pack-{to}.{kind}")), &backup[&from]).unwrap();
+        }
+    }
+}
+
+#[test]
+fn all_revocations_hold_after_packs_are_put_back() {
+    type Harm = fn(&Path);
+    let cut: Harm = |f| {
+        let bytes = fs::read(f).unwrap();
+        fs::write(f, &bytes[..bytes.len() / 2]).unwrap();
+    };
+    let gone: Harm = |f| fs::remove_file(f).unwrap();
+    for (files_lost, harm) in [
+        (&["pack", "idx"][..], gone),
+        (&["pack"], gone),
+        (&["idx"], gone),
+        (&["pack"], cut),
+        (&["idx"], cut),
+    ] {
+        // Whether the server went on and packed what came in then.
+        for goes_on in [true, false] {
+            let case = format!("{files_lost:?}, goes on: {goes_on}");
+            let data = TempDir::new().unwrap();
+            let (s, [a, g], _) = two_packs(&data);
+            let b = s.enlist("human:b", "admin");
+            let root = s.root.clone();
+            let packs = data.path().join("acme/web/.avcs/packs");
+            let backup = files(&packs);
+            let harm_all = || {
+                for kind in files_lost {
+                    harm(&packs.join(format!("pack-1.{kind}")));
+                }
+            };
+            let end = revocation("human:b", &b, "admin", &root);
+            if goes_on {
+                harm_all();
+                _ = s.post("root", &root, "/objects", &end);
+                s.look_after();
+                drop(s);
+            } else {
+                assert_eq!(s.post("root", &root, "/objects", &end).status, 200);
+                drop(s);
+                harm_all();
+            }
+            put_back(&backup, &packs);
+            let s = start_as(data.path(), root, ReadAccess::Public);
+            let put = |who: &str, key| s.post(who, key, "/objects", &intent("x")).status;
+            let puts = [("human:a", &a), ("human:g", &g), ("human:b", &b)].map(|(w, k)| put(w, k));
+            assert_eq!(puts, [200, 401, 401], "{case}");
+            // And packing goes on.
+            s.look_after();
+            assert_eq!(s.state("human:a", &a)["packFailed"], false, "{case}");
+            assert_eq!(s.post("human:g", &g, "/objects", &intent("y")).status, 401);
+        }
+    }
 }
 
 /// The order in the README, under "Repair a damaged pack".
