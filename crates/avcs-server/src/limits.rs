@@ -6,8 +6,9 @@ use crate::places::Share;
 
 /// Bytes in the body of a write. Advertised as `batchMaxBytes`.
 pub const BODY_BYTES: usize = 8 * 1024 * 1024;
-/// Bytes in the body of `POST /objects/fetch`, which needs no login: enough for the longest list.
-pub const FETCH_BODY_BYTES: usize = 1024 * 1024;
+/// Bytes in the body of `POST /objects/fetch`, which needs no login: 64 for each of [`FETCH_OIDS`],
+/// of which an oid of the longest type there is takes 47.
+pub const FETCH_BODY_BYTES: usize = 256 * 1024;
 /// Objects in one batch.
 pub const BATCH_OBJECTS: usize = 4096;
 /// Oids in one `POST /objects/fetch`.
@@ -42,19 +43,25 @@ pub const SIG_ALG_BYTES: usize = 32;
 /// Bytes in the `sig` of a signature. One by ed25519 has 88 in base64.
 pub const SIG_BYTES: usize = 128;
 
-/// Bodies of writes that are received at once. Whoever sends one waits here until it can be
-/// worked on.
+/// Bodies of writes that are received at once, when a member signed the hash that came before the
+/// body. Whoever sends one waits here until it can be worked on.
 pub const RECEIVING: Share = Share {
     total: 64,
     address: 16,
     repo: 48,
 };
-/// Bodies of `POST /objects/fetch` that are received at once: apart from those of writes, as
-/// they need no login.
-pub const ASKING: Share = Share {
+/// Bodies of writes that came without their hash, so that only the whole body tells who sent it.
+pub const UNPROVEN: Share = Share {
     total: 64,
     address: 16,
     repo: 48,
+};
+/// Bodies of `POST /objects/fetch` that are received at once: apart from those of writes, as
+/// they need no login. They are small, so there can be many.
+pub const ASKING: Share = Share {
+    total: 512,
+    address: 16,
+    repo: 384,
 };
 /// Writes that are received and wait for their turn in the repository, or have it.
 /// One address has enough to keep its share of [`STORING`] at work.

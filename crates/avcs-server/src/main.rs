@@ -18,11 +18,13 @@ fn main() -> ExitCode {
 /// Have glibc keep freed memory in two arenas instead of eight for each core: large answers are
 /// made on many threads, and each arena keeps what it needed most. glibc reads this setting only
 /// when a program starts, so the program is replaced by itself, as the same process. What the
-/// operator has set stays.
+/// operator has set stays. A mark tells that this was done, as glibc takes its own settings away
+/// from a program with rights of its own.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn limit_arenas() {
     use std::os::unix::process::CommandExt;
     const ARENAS: &str = "MALLOC_ARENA_MAX";
+    const DONE: &str = "AVCS_SERVER_STARTED_AGAIN";
     let tunables = std::env::var_os("GLIBC_TUNABLES").unwrap_or_default();
     let is_tuned = tunables
         .to_string_lossy()
@@ -30,12 +32,19 @@ fn limit_arenas() {
     if is_tuned || std::env::var_os(ARENAS).is_some() {
         return;
     }
+    if std::env::var_os(DONE).is_some() {
+        eprintln!(
+            "avcs-server warning: {ARENAS} has no effect, so it may take much memory: \
+             start it without setuid, setgid and file capabilities"
+        );
+        return;
+    }
     let mut args = std::env::args_os();
     let failed = std::env::current_exe().map(|program| {
         let mut again = std::process::Command::new(&program);
         again.arg0(args.next().unwrap_or(program.into()));
         // Returns only if it fails.
-        again.args(args).env(ARENAS, "2").exec()
+        again.args(args).env(ARENAS, "2").env(DONE, "1").exec()
     });
     let (Ok(e) | Err(e)) = failed;
     eprintln!("avcs-server warning: start it with {ARENAS}=2, or it may take much memory: {e}");
