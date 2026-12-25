@@ -41,15 +41,19 @@ pub const RECEIVING: Share = Share {
     repo: 48,
 };
 /// Writes that are received and wait for their turn in the repository, or have it.
-/// One address has enough to keep all of [`STORING`] at work.
+/// One address has enough to keep its share of [`STORING`] at work.
 pub const WRITING: Share = Share {
     total: 32,
     address: 8,
     repo: 16,
 };
-/// Writes that are parsed and stored at once, one per repository. Each may take some four times
-/// [`BODY_MEMORY`].
-pub const STORING: usize = 4;
+/// Writes that are parsed and stored at once. Each may take some four times [`BODY_MEMORY`].
+pub const STORING: Share = Share {
+    total: 4,
+    address: 2,
+    // Writes to one repository rely on being alone.
+    repo: 1,
+};
 /// Reads that work at once.
 pub const READING: Share = Share {
     total: 8,

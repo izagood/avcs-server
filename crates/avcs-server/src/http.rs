@@ -14,7 +14,7 @@ use axum::http::{Method, Response, header};
 use hyper::body::{Frame, SizeHint};
 use serde_json::json;
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 use tokio::time::timeout;
 
 use crate::answer::Answer;
@@ -42,7 +42,7 @@ struct Server {
     nonces: Mutex<Nonces>,
     receiving: Places,
     writing: Places,
-    storing: Arc<Semaphore>,
+    storing: Places,
     reading: Places,
     sending: Places,
     waiting: Places,
@@ -88,7 +88,7 @@ pub async fn serve(
         nonces: Mutex::default(),
         receiving: Places::new(RECEIVING),
         writing: Places::new(WRITING),
-        storing: Arc::new(Semaphore::new(STORING)),
+        storing: Places::new(STORING),
         reading: Places::new(READING),
         sending: Places::new(SENDING),
         waiting: Places::new(WAITING),
@@ -443,11 +443,13 @@ impl Server {
             place: received,
         } = body;
         drop(received);
-        let turn = repo.writing.clone().lock_owned().await;
-        let storing = self.storing.clone().acquire_owned().await;
+        // The share of the address comes first here too: whoever waits for it does not keep the
+        // others from writing to the same repository.
+        let turn = self.storing.take(&keys, 1, Duration::MAX).await;
+        let turn = turn.ok_or_else(busy)?;
         blocking(move || {
             // Moved in here: the write goes on when the client leaves and this future is dropped.
-            let _held = (place, turn, storing);
+            let _held = (place, turn);
             match path.as_str() {
                 "/objects" => repo.put(&sender, &bytes),
                 "/objects/batch" => repo.batch(&sender, &bytes),
