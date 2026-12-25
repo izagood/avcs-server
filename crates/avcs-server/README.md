@@ -135,14 +135,25 @@ Over a limit the answer is 413 with its name in `limit`; the values are in
 five minutes. A repository takes 10,000 memberships that give a role (`memberships`), and any number of
 revocations.
 
-The evidence that one member has in a repository may take 512 MiB of memory (`memberEvidence`), by an estimate
-that counts about 4 KiB for a usual piece: enough for some 130,000 of them. All keys of the member that
-count are added up, and evidence that is stored stays. Over it, new evidence of this member is refused
-with 413, the log names them once, and all else is taken. To make room, revoke the key and enlist a new
-one: the old evidence counts no more. **Every `pass` that was signed with that key stops counting, too**, so
-what needs one may have to be tested again before it can be finalized. After a start, what is there is
-counted in the background, and until then nothing is refused. Evidence that is damaged is left out, and the
-log names it.
+What one member signed in a repository has limits of its own, below those of `/reduced`:
+
+| `limit` | At most | What counts |
+|---|---|---|
+| `memberBytes` | 512 MiB of memory, by an estimate | Operations, evidence, decisions, approvals, promotions and overrides, and the intents that the operations name. Operations with the same `causalDeps` share them: the list counts once, with 140 bytes for each name |
+| `memberOperations` | 50,000 | Operations |
+| `memberOperationDeps` | 30,000,000 | Names in the `causalDeps` of all operations, each time |
+| `operationDeps` | 16,384 | Names in the `causalDeps` of one operation |
+
+All keys of the member that count are added up. Over a limit, what is new and would count is refused with
+413, and the log names the member once. What is stored stays and is read as before, and memberships,
+revocations and redactions are always taken. An intent is refused if a member whose operations name it has no
+room for it. To make room, revoke the key and enlist a new one: what the old key signed counts for the
+limits no more. **Nor does it count in a view**, but for operations that were finalized or promoted, until it
+is signed again. So a `pass` may have to be given again before what needs one can be finalized.
+
+After a start, what is there is counted in the background, and until then only `operationDeps` is enforced.
+What is damaged is left out, and the log names it. If a view has too many operations, the log says who
+signed how many in the repository.
 
 Receiving the bodies of writes with and without `AVCS-Content-SHA256`, receiving those of `/objects/fetch`, writing, reading, sending large
 answers and waiting for `/events` each have their own places: so many in all, for each address and for

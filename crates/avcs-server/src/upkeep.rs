@@ -70,10 +70,10 @@ impl Repos {
 }
 
 impl Repos {
-    /// Count the evidence in the repositories where that was not done since the start.
-    pub fn count_evidence(&self) {
+    /// Count what each member takes up in the repositories where that was not done since the start.
+    pub fn count_usage(&self) {
         for (name, repo) in self.all_open() {
-            if let Err(e) = repo.count_evidence() {
+            if let Err(e) = repo.count_usage() {
                 crate::log("error", format_args!("{name}: {e}"));
             }
         }
@@ -297,7 +297,7 @@ pub async fn run(repos: Arc<Repos>, after: Option<usize>) {
     tokio::join!(
         repeat(move || repos.look_after(after)),
         repeat(move || compared.compare_copies()),
-        repeat(move || counted.count_evidence()),
+        repeat(move || counted.count_usage()),
     );
 }
 

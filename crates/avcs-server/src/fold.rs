@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use avcs_core::{base64, sha256_hex};
 use avcs_reducer::policy::MATERIALIZER_VERSION;
-use avcs_reducer::{Conflict, FileConflict, ReduceError};
+use avcs_reducer::{Conflict, FileConflict, Limit, ReduceError};
 use avcs_repo::{Absent, Fold, FoldOptions, RepoError, fold_view_until};
 use avcs_store::StoreError;
 use axum::body::Bytes;
@@ -442,7 +442,7 @@ impl Repo {
             let passes = fold.as_ref().is_err_and(may_pass);
             let notes = match &fold {
                 Ok(fold) => notes_of(fold),
-                Err(e) => why_not(e),
+                Err(e) => self.why_not(e)?,
             };
             let result = match fold {
                 Ok(fold) => Reduced::new(view, &tag, fold, REDUCED_BYTES).map(Arc::new),
@@ -467,6 +467,19 @@ impl Repo {
             last = Some((settled, outcome));
         }
         unreachable!("the last attempt returns")
+    }
+
+    /// What to tell the operator when there is no state.
+    fn why_not(&self, e: &RepoError) -> Result<Vec<(&'static str, String)>, StoreError> {
+        let mut notes = why_not(e);
+        // Unlike with the limit on memory, the error does not tell whose they are.
+        if let RepoError::Reduce(ReduceError::LimitExceeded { limit, .. }) = e
+            && *limit == Limit::Operations
+        {
+            let who = self.most_operations()?.into_iter();
+            notes.extend(who.map(|note| ("error", note)));
+        }
+        Ok(notes)
     }
 
     /// An outcome that is out of date by now, unless a redaction or a membership came since it
@@ -547,7 +560,7 @@ fn notes_of(fold: &Fold) -> Vec<(&'static str, String)> {
     notes.into_iter().map(|note| ("warning", note)).collect()
 }
 
-/// What to tell the operator when there is no state.
+/// What an error itself tells the operator.
 fn why_not(e: &RepoError) -> Vec<(&'static str, String)> {
     let mut notes = vec![format!("it is not reduced: {e}")];
     if let RepoError::TooMuch { shares, .. } = e {
@@ -633,7 +646,6 @@ mod tests {
     use crate::members::Decided;
     use avcs_core::Value;
     use avcs_core::identity::{PublicKey, generate_keypair};
-    use avcs_reducer::Limit;
     use avcs_repo::Share;
     use avcs_store::{Listed, ObjectStore};
     use serde_json::Value as Json;
@@ -1182,6 +1194,25 @@ mod tests {
         let of = "bytes are signed by human:a with the";
         assert_eq!(text(1), ("error", &*format!("7 {of} key KEY")));
         assert_eq!(text(2), ("error", &*format!("5 {of} revoked key KEY")));
+    }
+
+    #[test]
+    fn the_log_says_who_signed_the_most_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let too_many = |limit| {
+            RepoError::Reduce(ReduceError::LimitExceeded {
+                limit,
+                max: 1,
+                actual: 2,
+            })
+        };
+        let notes = |limit| repo.why_not(&too_many(limit)).unwrap();
+        assert_eq!(notes(Limit::Operations).len(), 1);
+        lock(&repo.usage).recount();
+        let told = notes(Limit::Operations);
+        assert_eq!(told[1].1, "who signed how many is not counted yet");
+        assert_eq!(notes(Limit::TotalLines).len(), 1);
     }
 
     /// If this fails, look whether the same objects may give another answer now.
