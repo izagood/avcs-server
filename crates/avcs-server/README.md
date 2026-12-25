@@ -5,7 +5,7 @@ speaks the same HTTP protocol as the Node server in this repository and is meant
 
 **In progress.** What works: `/version`, `/have`, `/sync`, `/refs`, `/events`, `/landed`,
 `/objects`, `/objects/batch`, `/objects/fetch`. Not served yet, and answered with 404, which tells a
-client to do without: `/finalize`, `/integrate`, `/integrations`, `/reduced`. Redactions are refused.
+client to do without: `/finalize`, `/integrate`, `/integrations`, `/reduced`.
 
 ## Run
 
@@ -37,8 +37,14 @@ open mode.
 - A member has the highest role of all their memberships, so a new one with a lower role takes nothing
   away. To lower a role, revoke the key and enlist a new key with the lower role.
 
-An operation, evidence, decision, approval, promotion, override or release is stored only with the
-signature of a member it names, whose role allows it. Another member may pass it on.
+An operation, evidence, decision, approval, promotion, override, release or redaction is stored only
+with the signature of a member it names, whose role allows it. Another member may pass it on.
+
+**Redactions** need the signature of an admin. The server applies them when everything in the request
+is stored, and again at each start. One request may hold 128. A stored redaction has no effect while
+no admin of now signed it, as after the key of that admin was revoked: the log names it, answers to
+writes list it in `unappliedRedactions`, and `/version` tells how many there are. What it redacted
+before stays redacted.
 
 **Changing the root key**: memberships and revocations signed with the old one have no effect any
 more. Sign them again with the new one, *revocations first*, or list both keys in the file.

@@ -475,7 +475,7 @@ fn signed_objects_need_the_signature_and_the_role_of_who_they_name() {
     };
     assert_eq!(put(&signed(release(some(63)), "human:b", &b)), 200);
     assert_eq!(put(&signed(release(some(64)), "human:b", &b)), 413);
-    for kind in ["integration", "redaction", "protection", "policy"] {
+    for kind in ["integration", "protection", "policy"] {
         assert_eq!(
             put(&signed(by(kind, "human:a"), "human:a", &a)),
             403,
@@ -824,4 +824,236 @@ fn one_server_has_the_data_directory() {
             .unwrap_err()
             .contains("another server")
     );
+}
+
+fn blob(text: &str) -> Json {
+    json!({ "type": "blob", "data": avcs_core::base64::encode(text.as_bytes()), "encoding": "base64" })
+}
+
+fn redaction(blob: &str, reason: &str, by: &str, key: &Keypair) -> Json {
+    let r = json!({
+        "type": "redaction", "blobOid": blob, "sha256": "", "length": 1, "reason": reason, "by": by,
+        "createdAt": "2026-01-01T00:00:00.000Z",
+    });
+    signed(r, by, key)
+}
+
+#[test]
+fn a_redaction_by_an_admin_evicts_the_blob_for_good() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let c = s.enlist("human:c", "admin");
+    let (one, late) = (blob("one"), blob("late"));
+    let at = |b: &Json| format!("/objects/{}", oid(b));
+    assert_eq!(s.post("human:a", &a, "/objects", &one).status, 200);
+    assert_eq!(s.get(&at(&one)).body["data"], one["data"]);
+
+    // Only with the signature of an admin, and only for a blob.
+    let put = |o: &Json| s.post("human:a", &a, "/objects", o).status;
+    let good = redaction(&oid(&one), "r", "human:c", &c);
+    let mut unsigned = good.clone();
+    unsigned.as_object_mut().unwrap().remove("sig");
+    assert_eq!(put(&unsigned), 403);
+    assert_eq!(put(&redaction(&oid(&one), "r", "human:a", &a)), 403);
+    assert_eq!(put(&redaction(&oid(&one), "r", "human:c", &a)), 403);
+    assert_eq!(put(&redaction(&oid(&intent("x")), "r", "human:c", &c)), 400);
+    assert_eq!(s.get(&at(&one)).body["data"], one["data"]);
+
+    // Another member may pass it on, also ahead of the blob and in one request with it.
+    let early = redaction(&oid(&late), "r", "human:c", &c);
+    let batch = json!({ "objects": [good, early, late] });
+    let r = s.post("human:a", &a, "/objects/batch", &batch);
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.get("unappliedRedactions").is_none());
+    for (blob, by) in [(&one, &good), (&late, &early)] {
+        let r = s.get(&at(blob)).body;
+        assert_eq!(
+            (&r["redacted"], &r["redactionOid"]),
+            (&json!(true), &json!(oid(by)))
+        );
+        // Sending the original again does not bring it back.
+        assert_eq!(put(blob), 200);
+        assert_eq!(s.get(&at(blob)).body["redacted"], true);
+    }
+}
+
+#[test]
+fn a_redaction_that_was_not_applied_yet_is_at_the_start() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let c = s.enlist("human:c", "admin");
+    let one = blob("one");
+    assert_eq!(s.post("human:c", &c, "/objects", &one).status, 200);
+    let root = s.root.clone();
+    drop(s);
+    // As a server that was killed in between leaves it.
+    let store = ObjectStore::new(data.path().join("acme/web"))
+        .with_roots([PublicKey::from_pem(&root.public_key).unwrap()]);
+    let r = redaction(&oid(&one), "r", "human:c", &c);
+    store.put(&r.into()).unwrap();
+    let s = start_as(data.path(), root, ReadAccess::Public);
+    assert_eq!(
+        s.get(&format!("/objects/{}", oid(&one))).body["redacted"],
+        true
+    );
+}
+
+#[test]
+fn a_redaction_without_effect_is_told() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let c = s.enlist("human:c", "admin");
+    let d = s.enlist("human:d", "admin");
+    let (one, two) = (blob("one"), blob("two"));
+    let r = redaction(&oid(&one), "r", "human:c", &c);
+    assert_eq!(
+        s.post(
+            "human:a",
+            &a,
+            "/objects/batch",
+            &json!({ "objects": [one, two, r] })
+        )
+        .status,
+        200
+    );
+    assert!(s.get("/version").body.get("unappliedRedactions").is_none());
+    // Revoking the key in the same request as a redaction: the revocation comes first.
+    let ended = revocation("human:c", &c, "admin", &s.root);
+    let too_late = redaction(&oid(&two), "r", "human:c", &c);
+    let batch = json!({ "objects": [too_late, ended] });
+    let answer = s.post("human:d", &d, "/objects/batch", &batch);
+    assert_eq!(
+        answer.body["results"][0]["status"], "rejected",
+        "{}",
+        answer.body
+    );
+    assert_eq!(answer.body["unappliedRedactions"], json!([oid(&r)]));
+    assert_eq!(s.get("/version").body["unappliedRedactions"], 1);
+    // What is gone stays gone, and what was not redacted is there.
+    assert_eq!(
+        s.get(&format!("/objects/{}", oid(&one))).body["redacted"],
+        true
+    );
+    assert_eq!(
+        s.get(&format!("/objects/{}", oid(&two))).body["data"],
+        two["data"]
+    );
+}
+
+#[test]
+fn redactions_are_applied_only_when_all_is_stored() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let c = s.enlist("human:c", "admin");
+    let one = blob("one");
+    assert_eq!(s.post("human:c", &c, "/objects", &one).status, 200);
+    let op = operation("human:c", 1);
+    let store = ObjectStore::new(data.path().join("acme/web"));
+    store.put(&op.clone().into()).unwrap();
+    let r = redaction(&oid(&one), "r", "human:c", &c);
+    let batch = json!({ "objects": [r, signed(op, "human:c", &c)] });
+    // Choosing between the two copies of the operation needs this lock.
+    let lock = store.lock("pack", &Default::default()).unwrap();
+    assert_eq!(s.post("human:c", &c, "/objects/batch", &batch).status, 503);
+    assert_eq!(
+        s.get(&format!("/objects/{}", oid(&one))).body["data"],
+        one["data"]
+    );
+    drop(lock);
+    // Sent again, it is.
+    assert_eq!(s.post("human:c", &c, "/objects/batch", &batch).status, 200);
+    assert_eq!(
+        s.get(&format!("/objects/{}", oid(&one))).body["redacted"],
+        true
+    );
+}
+
+#[test]
+fn redactions_in_a_request_are_limited_and_spare_the_landed_names() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let c = s.enlist("human:c", "admin");
+    let many: Vec<_> = (0..129)
+        .map(|n| redaction(&oid(&blob(&n.to_string())), "r", "human:c", &c))
+        .collect();
+    let before = s.get("/have").body;
+    let r = s.post("human:c", &c, "/objects/batch", &json!({ "objects": many }));
+    assert_eq!((r.status, &r.body["limit"]), (413, &json!("redactions")));
+    assert_eq!(s.get("/have").body, before);
+    let r = s.post(
+        "human:c",
+        &c,
+        "/objects/batch",
+        &json!({ "objects": many[1..] }),
+    );
+    assert_eq!(r.status, 200);
+
+    assert_eq!(
+        s.post("human:c", &c, "/landed", &json!({ "workspaces": ["w"] }))
+            .status,
+        200
+    );
+    let kept = s.get("/refs").body["refs"]["workspaces.landed"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        s.post(
+            "human:c",
+            &c,
+            "/objects",
+            &redaction(&kept, "r", "human:c", &c)
+        )
+        .status,
+        409
+    );
+    assert_eq!(s.get("/landed").body, json!({ "landed": ["w"] }));
+}
+
+#[test]
+fn a_better_copy_of_every_signed_kind_is_told_again() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let c = s.enlist("human:c", "admin");
+    let who = json!({ "id": "human:c" });
+    let kinds = [
+        operation("human:c", 1),
+        json!({ "type": "evidence", "producedBy": who }),
+        json!({ "type": "decision", "decidedBy": who }),
+        json!({ "type": "approval", "by": "human:c" }),
+        json!({ "type": "promotion", "by": "human:c" }),
+        json!({ "type": "override", "by": "human:c" }),
+        json!({ "type": "release", "signedBy": ["human:x", "human:c"] }),
+    ];
+    let store = ObjectStore::new(data.path().join("acme/web"));
+    let stranger = generate_keypair().unwrap();
+    for (n, plain) in kinds.into_iter().enumerate() {
+        // As if it had been stored before signatures were asked for: without one, or with another.
+        let old = match n % 2 {
+            0 => plain.clone(),
+            _ => signed(plain.clone(), "human:c", &stranger),
+        };
+        store.put(&old.into()).unwrap();
+        let cursor = s.get("/sync").body["cursor"].as_u64().unwrap();
+        let since = format!("/sync?since={cursor}");
+        let good = signed(plain.clone(), "human:c", &c);
+        let get = || s.get(&format!("/objects/{}", oid(&plain))).body["sig"]["sig"].clone();
+        assert_eq!(
+            s.post("human:c", &c, "/objects", &good).status,
+            200,
+            "{plain}"
+        );
+        assert_eq!(s.get(&since).body["oids"], json!([oid(&plain)]));
+        assert_eq!(get(), good["sig"]["sig"]);
+        // A worse one is not taken, and changes nothing.
+        let cursor = s.get("/sync").body["cursor"].clone();
+        for bad in [plain.clone(), signed(plain.clone(), "human:c", &stranger)] {
+            assert_eq!(s.post("human:c", &c, "/objects", &bad).status, 403);
+        }
+        assert_eq!(s.post("human:c", &c, "/objects", &good).status, 200);
+        assert_eq!(s.get("/sync").body["cursor"], cursor);
+        assert_eq!(get(), good["sig"]["sig"]);
+    }
 }

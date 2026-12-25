@@ -223,9 +223,13 @@ impl Server {
             "reduced": false,
         });
         if let Found::Open(repo) = found {
+            let unapplied = repo.unapplied_redactions().len();
             let members = blocking(move || Ok(repo.members()?)).await?;
             if !members.unverified.is_empty() {
                 body["unverifiedMemberships"] = members.unverified.len().into();
+            }
+            if unapplied > 0 {
+                body["unappliedRedactions"] = unapplied.into();
             }
         }
         Ok(Answer::ok(body))

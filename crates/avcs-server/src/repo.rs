@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use avcs_core::identity::PublicKey;
 use avcs_core::value::Map;
 use avcs_core::{Value, assert_interop_safe, base64, compute_oid};
+use avcs_store::redaction::apply_redactions;
 use avcs_store::{ObjectStore, StoreError};
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -21,7 +22,7 @@ use crate::answer::Answer;
 use crate::auth::{Credential, Nonces, Signed, Spent};
 use crate::limits::{
     BATCH_OBJECTS, FETCH_BYTES, FETCH_OIDS, LANDED_NAME_BYTES, LANDED_NAMES, LANDED_TOTAL,
-    OTHER_COPIES, OTHER_COPIES_PER_MINUTE, SIGNED_BY,
+    OTHER_COPIES, OTHER_COPIES_PER_MINUTE, REDACTIONS, SIGNED_BY,
 };
 use crate::members::{Members, Role, Watched, is_endorsed, is_usable, signature};
 
@@ -121,6 +122,8 @@ pub struct Repo {
     members: Mutex<Watched>,
     /// When each account last sent objects that are stored with another signature.
     copies: Mutex<HashMap<String, VecDeque<Instant>>>,
+    /// The stored redactions that have no effect, as no admin signed them.
+    unapplied: Mutex<Vec<String>>,
     /// Changes with every write.
     changed: watch::Sender<u64>,
     /// Held during a write.
@@ -135,12 +138,54 @@ impl Repo {
             roots,
             members: Mutex::default(),
             copies: Mutex::default(),
+            unapplied: Mutex::default(),
             changed: watch::Sender::new(0),
             writing: Arc::default(),
         };
         // A server that was killed may have stored a membership and not its ref.
         repo.point_at_members(&repo.members()?)?;
+        // Or a redaction, and not yet applied it.
+        repo.redact()?;
         Ok(repo)
+    }
+
+    /// Apply the stored redactions. Those that no admin signed are left out, and told of. Only
+    /// for whoever holds the turn to write, and after everything of a request is stored: who is an
+    /// admin may depend on it.
+    fn redact(&self) -> Result<(), StoreError> {
+        let done = apply_redactions(&self.store)?;
+        if done.applied > 0 {
+            // Nobody else writes, so whatever is temporary is of a writer that is gone, and may
+            // hold what was just redacted.
+            _ = self.store.remove_leftovers(Duration::ZERO)?;
+            crate::log(
+                "info",
+                format_args!("{}: {} blobs redacted", self.name(), done.applied),
+            );
+        }
+        let mut unapplied = lock(&self.unapplied);
+        for oid in done.refused.iter().filter(|oid| !unapplied.contains(oid)) {
+            crate::log(
+                "warning",
+                format_args!(
+                    "{}: {oid} has no effect, as no admin of now signed it",
+                    self.name()
+                ),
+            );
+        }
+        *unapplied = done.refused;
+        Ok(())
+    }
+
+    /// The stored redactions that have no effect, as of the last time they were applied.
+    pub fn unapplied_redactions(&self) -> Vec<String> {
+        lock(&self.unapplied).clone()
+    }
+
+    /// For the log.
+    fn name(&self) -> std::path::Display<'_> {
+        let avcs = self.store.root();
+        avcs.parent().unwrap_or(avcs).display()
     }
 
     /// The members as of now.
@@ -333,7 +378,7 @@ impl Repo {
     pub fn put(&self, sender: &Sender, body: &[u8]) -> Result<Answer, Answer> {
         let object = parse(body)?;
         match self.store_all(sender, vec![object])?.pop().flatten() {
-            Some(Ok(oid)) => Ok(Answer::ok(json!({ "oid": oid }))),
+            Some(Ok(oid)) => Ok(Answer::ok(self.with_unapplied(json!({ "oid": oid })))),
             Some(Err(r)) => Err(Answer::error(r.status, r.reason)),
             None => Err(Answer::error(500, "no verdict")),
         }
@@ -359,7 +404,18 @@ impl Repo {
                 None => json!({ "oid": null, "status": "rejected", "reason": "no verdict" }),
             })
             .collect();
-        Ok(Answer::ok(json!({ "results": results })))
+        Ok(Answer::ok(
+            self.with_unapplied(json!({ "results": results })),
+        ))
+    }
+
+    /// Add the redactions that have no effect to the answer to a write, if there are any.
+    fn with_unapplied(&self, mut body: Json) -> Json {
+        let unapplied = self.unapplied_redactions();
+        if !unapplied.is_empty() {
+            body["unappliedRedactions"] = unapplied.into();
+        }
+        body
     }
 
     /// Check objects one by one, and store those that pass. Memberships come first, as they
@@ -369,6 +425,13 @@ impl Repo {
         let mut seen = HashSet::new();
         let mut copies = 0;
         let is_membership = |o: &Value| o.str_field("type") == Some("membership");
+        let is_redaction = |o: &Value| o.str_field("type") == Some("redaction");
+        if objects.iter().filter(|o| is_redaction(o)).count() > REDACTIONS {
+            return Err(Answer::too_large("redactions", REDACTIONS));
+        }
+        // Either may let a redaction count that did not.
+        let mut redacts = false;
+        let landed = self.store.get_ref(LANDED)?;
         let (first, rest): (Vec<_>, Vec<_>) = objects
             .into_iter()
             .enumerate()
@@ -381,7 +444,7 @@ impl Repo {
             let role = sender.role(&members);
             let mut accepted = Vec::new();
             for (at, object) in group {
-                match self.check(&members, role, object, &mut seen) {
+                match self.check(&members, role, object, landed.as_deref(), &mut seen) {
                     Ok((oid, object)) => {
                         copies += usize::from(self.is_other_copy(&oid, &object)?);
                         accepted.push((at, object));
@@ -392,7 +455,14 @@ impl Repo {
             if copies > OTHER_COPIES {
                 return Err(Answer::too_large("otherCopies", OTHER_COPIES));
             }
+            redacts |= accepted
+                .iter()
+                .any(|(_, o)| is_redaction(o) || is_membership(o));
             self.store_checked(sender, accepted, copies > 0, &mut verdicts)?;
+        }
+        // Also when it was there already: applying it may have failed the last time.
+        if redacts {
+            self.redact()?;
         }
         Ok(verdicts)
     }
@@ -462,6 +532,7 @@ impl Repo {
         members: &Members,
         role: Option<Role>,
         object: Value,
+        landed: Option<&str>,
         seen: &mut HashSet<String>,
     ) -> Result<(String, Value), Refusal> {
         let (Value::Obj(mut map), Some(role)) = (object, role) else {
@@ -486,6 +557,9 @@ impl Repo {
         let oid = address(&kind, &map).or_else(|e| refuse(400, e))?;
         let object = Value::Obj(map);
         authorize(members, &self.roots, role, &kind, &object)?;
+        if kind == "redaction" && landed.is_some_and(|l| object.str_field("blobOid") == Some(l)) {
+            return refuse(409, "this server keeps the landed workspaces in that blob");
+        }
         if !seen.insert(oid.clone()) {
             return refuse(400, "the request holds this object twice");
         }
@@ -518,6 +592,15 @@ fn authorize(
         "decision" => (vec![actor("decidedBy")], Role::Reviewer),
         "approval" | "promotion" => (vec![by()], Role::Reviewer),
         "override" => (vec![by()], Role::Admin),
+        "redaction" => {
+            let target = object.str_field("blobOid").unwrap_or_default();
+            if !(target.starts_with("blob_") && is_oid(target))
+                || object.str_field("reason").is_none()
+            {
+                return refuse(400, "a redaction needs a blobOid and a reason");
+            }
+            (vec![by()], Role::Admin)
+        }
         "release" => {
             let Some(Value::Arr(names)) = object.get("signedBy") else {
                 return refuse(400, "a release needs a list `signedBy`");
@@ -552,7 +635,6 @@ fn authorize(
                 "integration objects are authored by the integration queue; they cannot be pushed",
             );
         }
-        "redaction" => return refuse(403, "redaction propagation is not served yet"),
         _ => return Ok(()),
     };
     let Some((oid, sig)) = signature(kind, object) else {
