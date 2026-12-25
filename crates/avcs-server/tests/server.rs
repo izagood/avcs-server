@@ -121,7 +121,8 @@ impl Server {
     /// `None` if the server does not answer.
     fn try_send(&self, method: &str, path: &str, auth: Option<&str>, body: &str) -> Option<Reply> {
         let mut s = TcpStream::connect(self.address).ok()?;
-        s.set_read_timeout(Some(Duration::from_secs(30))).ok()?;
+        // A write of many objects waits for the disk once for each.
+        s.set_read_timeout(Some(Duration::from_secs(120))).ok()?;
         let auth = auth
             .map(|a| format!("authorization: {a}\r\n"))
             .unwrap_or_default();
@@ -212,7 +213,23 @@ fn intent(title: &str) -> Json {
 }
 
 fn operation(who: &str, n: u32) -> Json {
-    json!({ "type": "operation", "actor": { "id": who, "kind": "human" }, "lamport": n })
+    json!({ "type": "operation", "sessionOid": "s", "intentOid": "i", "actor": { "id": who, "kind": "human" },
+        "target": { "entityKind": "file", "entityId": "a.txt" }, "body": { "kind": "note" }, "causalDeps": [],
+        "declaredPurpose": "p", "lamport": n, "createdAt": "t" })
+}
+
+fn evidence(who: &str) -> Json {
+    json!({ "type": "evidence", "forOps": [], "kind": "lint", "result": "pass",
+        "producedBy": { "id": who, "kind": "human" }, "createdAt": "t" })
+}
+
+fn decision(who: &str) -> Json {
+    json!({ "type": "decision", "conflictId": "c", "chosenOps": [], "rejectedOps": [], "reason": "r",
+        "decidedBy": { "id": who, "kind": "human" }, "createdAt": "t" })
+}
+
+fn promotion(who: &str) -> Json {
+    json!({ "type": "promotion", "ops": [], "by": who, "createdAt": "t" })
 }
 
 #[test]
@@ -1187,7 +1204,6 @@ fn signed_objects_need_the_signature_and_the_role_of_who_they_name() {
     // One member may pass on what another one signed.
     assert_eq!(put(&signed(operation("human:b", 2), "human:b", &b)), 200);
 
-    let decision = |who| json!({ "type": "decision", "decidedBy": { "id": who }, "verdict": "x" });
     assert_eq!(put(&signed(decision("human:a"), "human:a", &a)), 403);
     assert_eq!(put(&signed(decision("human:b"), "human:b", &b)), 200);
     let by = |kind, who| json!({ "type": kind, "by": who });
@@ -1195,8 +1211,7 @@ fn signed_objects_need_the_signature_and_the_role_of_who_they_name() {
     assert_eq!(put(&signed(by("approval", "human:b"), "human:b", &b)), 200);
     assert_eq!(put(&signed(by("override", "human:b"), "human:b", &b)), 403);
     assert_eq!(put(&signed(by("override", "human:c"), "human:c", &c)), 200);
-    let evidence = json!({ "type": "evidence", "producedBy": { "id": "human:b" } });
-    assert_eq!(put(&evidence), 403);
+    assert_eq!(put(&evidence("human:b")), 403);
 
     let release = |names: Vec<String>| json!({ "type": "release", "signedBy": names });
     let some = |n: usize| {
@@ -2650,13 +2665,12 @@ fn a_better_copy_of_every_signed_kind_is_told_again() {
     let data = TempDir::new().unwrap();
     let s = start(&data);
     let c = s.enlist("human:c", "admin");
-    let who = json!({ "id": "human:c" });
     let kinds = [
         operation("human:c", 1),
-        json!({ "type": "evidence", "producedBy": who }),
-        json!({ "type": "decision", "decidedBy": who }),
+        evidence("human:c"),
+        decision("human:c"),
         json!({ "type": "approval", "by": "human:c" }),
-        json!({ "type": "promotion", "by": "human:c" }),
+        promotion("human:c"),
         json!({ "type": "override", "by": "human:c" }),
         json!({ "type": "release", "signedBy": ["human:x", "human:c"] }),
     ];
@@ -3525,4 +3539,276 @@ fn a_position_is_good_for_one_log_only() {
     let all: BTreeSet<_> = objects.iter().map(oid).collect();
     assert_ne!(told(&format!("/sync?since={cursor}")), all);
     assert_eq!(told("/sync?since=0"), all);
+}
+
+fn write_file(who: &str, key: &Keypair, path: &str, blob: &str, deps: &[&str]) -> Json {
+    let op = json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+        "actor": { "kind": "human", "id": who },
+        "target": { "entityKind": "file", "entityId": path },
+        "body": { "kind": "put_file", "path": path, "blobOid": blob },
+        "causalDeps": deps, "declaredPurpose": "p", "lamport": 1, "createdAt": "t" });
+    signed(op, who, key)
+}
+
+impl Server {
+    fn get_with(&self, path: &str, name: &str, value: &str) -> (u16, String) {
+        let mut s = TcpStream::connect(self.address).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        write!(
+            s,
+            "GET {REPO}{path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n{name}: {value}\r\n\r\n"
+        )
+        .unwrap();
+        let mut text = String::new();
+        s.read_to_string(&mut text).unwrap();
+        (text[9..12].parse().unwrap(), text)
+    }
+}
+
+fn etag(r: &Reply) -> String {
+    let line = r.head.lines().find_map(|l| l.strip_prefix("etag: "));
+    line.unwrap().to_owned()
+}
+
+#[test]
+fn everybody_reads_the_state_of_a_view() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    // As an empty repository, and reading does not make one.
+    let r = s.get("/reduced");
+    assert_eq!((r.status, &r.body["tree"]), (200, &json!({})));
+    assert_eq!(s.get("/reduced?view=other").status, 404);
+    assert!(!data.path().join("acme").exists());
+
+    let a = s.enlist("human:a", "proposer");
+    let blob = json!({ "type": "blob", "data": "eAo=", "encoding": "base64" });
+    let op = write_file("human:a", &a, "a.txt", &oid(&blob), &[]);
+    let batch = json!({ "objects": [blob, op] });
+    assert_eq!(s.post("human:a", &a, "/objects/batch", &batch).status, 200);
+    let r = s.get("/reduced?view=main");
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body["tree"], json!({ "a.txt": oid(&blob) }));
+    assert_eq!(r.body["statuses"], json!({ oid(&op): "accepted" }));
+    assert_eq!(r.body["headOps"], json!([oid(&op)]));
+    assert_eq!(r.body["cursor"], s.get("/sync").body["cursor"]);
+    assert_eq!(r.body["treeOmitted"], false);
+
+    // Whoever has it does not get it again, until something changes.
+    let tag = etag(&r);
+    let (status, text) = s.get_with("/reduced", "if-none-match", &tag);
+    assert_eq!(status, 304);
+    assert!(text.ends_with("\r\n\r\n") && text.contains(&tag));
+    let to = format!("/reduced/blob/{}", oid(&blob));
+    assert_eq!(s.get(&to).status, 404);
+    assert_eq!(s.get_with(&to, "if-match", "\"x\"").0, 412);
+    assert_eq!(s.get("/reduced?view=other").status, 404);
+    assert_eq!(s.get("/reduced?view=%zz").status, 400);
+    let op = write_file("human:a", &a, "b.txt", &oid(&blob), &[&oid(&op)]);
+    assert_eq!(s.post("human:a", &a, "/objects", &op).status, 200);
+    let (status, text) = s.get_with("/reduced", "if-none-match", &tag);
+    assert!(status == 200 && text.contains("b.txt"));
+
+    let v = s.get("/version").body;
+    assert_eq!(
+        (&v["reduced"], &v["reducedTreeMaxEntries"]),
+        (&json!(true), &json!(50_000))
+    );
+}
+
+#[test]
+fn the_state_of_a_view_is_for_members_where_reading_is() {
+    let data = TempDir::new().unwrap();
+    let s = start_as(
+        data.path(),
+        generate_keypair().unwrap(),
+        ReadAccess::Members,
+    );
+    let a = s.enlist("human:a", "reader");
+    let blob = "/reduced/blob/blob_00000000000000000000000000000000";
+    for (path, status) in [("/reduced", 200), (blob, 404)] {
+        assert_eq!(s.get(path).status, 401);
+        let auth = credential("human:a", &a, "GET", REPO, path, "");
+        let to = format!("{REPO}{path}");
+        assert_eq!(s.send("GET", &to, Some(&auth), "").status, status);
+    }
+}
+
+#[test]
+fn an_operation_of_an_unknown_kind_is_not_stored() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let before = s.get("/have").body;
+    for body in [
+        json!({ "kind": "move_lines" }),
+        json!({ "kind": 1 }),
+        json!({}),
+        json!("note"),
+    ] {
+        let mut op = operation("human:a", 1);
+        op["body"] = body;
+        let op = signed(op, "human:a", &a);
+        let r = s.post("human:a", &a, "/objects", &op);
+        assert_eq!(r.status, 400, "{op}");
+        let r = s.post("human:a", &a, "/objects/batch", &json!({ "objects": [op] }));
+        assert_eq!(r.body["results"][0]["status"], "rejected");
+    }
+    assert_eq!(s.get("/have").body, before);
+    for (n, kind) in [
+        "put_file",
+        "edit_file",
+        "delete_file",
+        "rename_file",
+        "note",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut op = operation("human:a", n as u32);
+        op["body"]["kind"] = json!(kind);
+        let r = s.post("human:a", &a, "/objects", &signed(op, "human:a", &a));
+        assert_eq!(r.status, 200, "{kind}");
+    }
+}
+
+#[test]
+fn an_object_that_does_not_have_its_form_is_not_stored() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "maintainer");
+    let before = s.get("/have").body;
+    let id = |n: u32| format!("blob_{n:032}");
+    let blob = |more: Json| {
+        let mut blob = json!({ "type": "blob", "data": "", "encoding": "base64" });
+        blob.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        blob
+    };
+    let content = |field: &str, oid: &str| {
+        let mut op = operation("human:a", 1);
+        op["body"] = json!({ "kind": "edit_file", "path": "a", field: oid });
+        op
+    };
+    let mut bad = vec![
+        json!({ "type": "blob", "data": "" }),
+        blob(json!({ "data": 1 })),
+        blob(json!({ "chunked": true, "chunks": [id(1), "x"] })),
+        content("blobOid", "x"),
+        content("baseBlobOid", &id(1).replace("blob", "operation")),
+    ];
+    let whole = [
+        operation,
+        |who: &str, _| evidence(who),
+        |who: &str, _| decision(who),
+        |who: &str, _| promotion(who),
+    ];
+    for make in whole {
+        // Without any one of its fields, but for those that tell whose it is.
+        let whole = make("human:a", 1);
+        for field in whole.as_object().unwrap().keys() {
+            if !["type", "actor", "producedBy", "decidedBy", "by"].contains(&field.as_str()) {
+                let mut part = whole.clone();
+                part.as_object_mut().unwrap().remove(field);
+                bad.push(part);
+            }
+        }
+    }
+    let send = |o: Json| {
+        let o = if o["type"] == "blob" {
+            o
+        } else {
+            signed(o, "human:a", &a)
+        };
+        s.post("human:a", &a, "/objects", &o)
+    };
+    for o in bad {
+        let r = send(o.clone());
+        assert_eq!(r.status, 400, "{o}");
+    }
+    assert_eq!(s.get("/have").body, before);
+    // A content may come later than what names it.
+    let good = [
+        blob(json!({ "chunked": true, "chunks": [id(1)] })),
+        content("blobOid", &id(2)),
+        content("baseBlobOid", ""),
+        operation("human:a", 1),
+        evidence("human:a"),
+        decision("human:a"),
+        promotion("human:a"),
+        intent("x"),
+    ];
+    for o in good {
+        assert_eq!(send(o.clone()).status, 200, "{o}");
+    }
+    let told = s.get("/reduced").body;
+    assert_eq!(told["missingContents"]["count"], 1);
+    assert_eq!(told["missingContents"]["first"][0]["oid"], id(2));
+}
+
+#[test]
+fn a_path_stays_where_the_files_are() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let status = |body: Json, target: &str| {
+        let mut op = operation("human:a", 1);
+        op["body"] = body;
+        op["target"]["entityId"] = target.into();
+        s.post("human:a", &a, "/objects", &signed(op, "human:a", &a))
+            .status
+    };
+    let bad = [
+        "",
+        "/",
+        "/a",
+        "a/",
+        "a//b",
+        ".",
+        "..",
+        "../a",
+        "a/../b",
+        "a/..",
+        "./a",
+        ".git",
+        ".git/config",
+        ".GIT/config",
+        "a/.git/config",
+        ".avcs/refs",
+        "a/.Avcs",
+        "a\0b",
+    ];
+    for path in bad {
+        for kind in ["put_file", "edit_file", "delete_file"] {
+            assert_eq!(
+                status(json!({ "kind": kind, "path": path }), "a"),
+                400,
+                "{path:?}"
+            );
+            // It stands for the path if there is none.
+            assert_eq!(status(json!({ "kind": kind }), path), 400, "{path:?}");
+        }
+        for (from, to) in [(path, "a"), ("a", path)] {
+            let body = json!({ "kind": "rename_file", "fromPath": from, "path": to });
+            assert_eq!(status(body, "a"), 400, "{path:?}");
+        }
+    }
+    for path in [
+        "a",
+        ".gitignore",
+        "a/.github/b",
+        "a/...",
+        "a b/\u{c548}",
+        "a.git/b",
+    ] {
+        assert_eq!(
+            status(json!({ "kind": "put_file", "path": path }), "/"),
+            200,
+            "{path:?}"
+        );
+        let body = json!({ "kind": "rename_file", "fromPath": "x", "path": path });
+        assert_eq!(status(body, "/"), 200, "{path:?}");
+    }
+    // A note is about anything.
+    assert_eq!(status(json!({ "kind": "note" }), "/"), 200);
 }

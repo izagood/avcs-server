@@ -13,6 +13,8 @@ pub struct Answer {
     pub body: Bytes,
     /// Seconds for the `Retry-After` header.
     pub retry_after: Option<u64>,
+    /// The `ETag` header.
+    pub etag: Option<String>,
 }
 
 impl Answer {
@@ -27,6 +29,7 @@ impl Answer {
             status: 200,
             body: body.into(),
             retry_after: None,
+            etag: None,
         }
     }
 
@@ -36,6 +39,7 @@ impl Answer {
             status,
             body: json!({ "error": reason.into() }).to_string().into(),
             retry_after: None,
+            etag: None,
         }
     }
 
@@ -47,6 +51,7 @@ impl Answer {
                 .to_string()
                 .into(),
             retry_after: None,
+            etag: None,
         }
     }
 

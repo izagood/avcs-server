@@ -4,8 +4,8 @@ A self-hostable, multi-repo server for the [avcs](https://github.com/izagood/avc
 speaks the same HTTP protocol as the Node server in this repository and is meant to replace it.
 
 **In progress.** What works: `/version`, `/have`, `/sync`, `/refs`, `/events`, `/landed`,
-`/objects`, `/objects/batch`, `/objects/fetch`. Not served yet, and answered with 404, which tells a
-client to do without: `/finalize`, `/integrate`, `/integrations`, `/reduced`.
+`/objects`, `/objects/batch`, `/objects/fetch`, `/reduced`. Not served yet, and answered with 404, which
+tells a client to do without: `/finalize`, `/integrate`, `/integrations`.
 
 ## Run
 
@@ -50,6 +50,14 @@ open mode.
 An operation, evidence, decision, approval, promotion, override, release or redaction is stored only
 with the signature of a member it names, whose role allows it. Another member may pass it on.
 
+An operation, evidence, decision, promotion or blob is stored only if it has all fields of its type, in
+the form they have there. Otherwise the answer is 400. The same goes for an operation
+
+- whose `body.kind` this version does not know,
+- whose `blobOid` or `baseBlobOid` is not the oid of a blob. The blob may come later,
+- with a path that is absolute or empty, or has an empty name, `.`, `..`, `.git` or `.avcs` in it, in upper
+  or lower case. Without a path in the `body`, this goes for `target.entityId`.
+
 A `sig`, on whatever object, holds `keyId`, `alg` and `sig` and nothing else, each a string of at most 256,
 32 and 128 bytes. A blob has none.
 
@@ -73,12 +81,67 @@ One that somebody else has a copy of with the signature of the new root can be s
 tells how the repository is: `packFailed`, `tooLargeToPack`, `unappliedRedactions`, `unconfirmedObjects`
 and `unverifiedMemberships`, always all of them. If they are missing, the credential did not count.
 
+## The state of a view
+
+`GET /reduced?view=<name>` and `GET /reduced/blob/<oid>?view=<name>` answer like the Node server (avcs
+docs/26 §6-4). Whoever may read may ask. What differs:
+
+| | Node server | This server |
+|---|---|---|
+| `materializer` | that of the npm package | that of the crates |
+| `ETag` | from the log and the refs | also from the root keys and the rules of this version |
+| Unsigned or unknown members | counted by its own rules | only what a member signed counts |
+| Something a protected head was built on is missing | left out | 409 |
+| An operation of an unknown kind | 500 | left out, and named in `unknownOperations` |
+| An operation whose content has not arrived | an error | left out, and named in `missingContents` |
+| The first question | stores `view:main` | stores nothing |
+
+More fields tell why files may be missing, each `{ "count", "first": [...] }` with up to 100 entries.
+They are there only if there is something to tell, and the reference client passes them on:
+
+| Field | Entries | What it is about |
+|---|---|---|
+| `unknownOperations` | `oid`, `kind` | Operations that this version does not know |
+| `missingContents` | `operation`, `oid` | Operations that wait for the blob `oid` |
+| `overlongOperations` | oids | Operations that do not count and name too many others to keep track of. What was built on them waits |
+| `pendingOperations` | oids | Operations that wait for another operation, or were built on one that waits. Those in the three lists above are not counted again. If more than 1,000 are in `overlongOperations`, `first` is empty |
+| `malformedObjects` | oids | Objects that were left out, as they lack the form of their type |
+| `absentElsewhere` | `oid`, `namedBy` | What the protected heads of other views were built on and is not here, or is there but cannot be used |
+
+`governed: false` says that there are no members and nothing was checked. A server has a root key, so
+it is not expected here.
+
+If there is no answer, `code` says why. The log has the details, such as whose key it is about.
+
+| Status | `code` | What it means |
+|---|---|---|
+| 409 | `incomplete` | Something that a protected head was built on is not here. Send it |
+| 422 | `too_much` | The view is over a limit, which is named in `limit` and `max` |
+| 422 | `malformed`, `unknown_kind` | The view rests on an object that cannot be used, or on a damaged copy |
+| 503 | `stopped` | It took longer than 30 seconds. It is not tried again for five minutes |
+| 503 | none | Too many wait, or the repository changed meanwhile. Ask again |
+
+One view is reduced at a time in the whole server, and nobody else is kept from reading or writing
+meanwhile. Up to 32 requests wait up to 45 seconds for their turn. The next one is for the repository that
+had the least time lately. So an answer can take 80 seconds: let the proxy wait for that long. If something
+is written while a view is reduced, it is reduced again as long as there is time, and otherwise the answer
+is the state from before that, with its `cursor`. The answer is kept until something changes. **Give the server 6 GB of memory**, as a single reduction may need most of that.
+
 ## Limits
 
 Over a limit the answer is 413 with its name in `limit`; the values are in
 [`limits.rs`](./src/limits.rs). `503` and `429` carry `Retry-After`. One key can sign 10,000 requests in
 five minutes. A repository takes 10,000 memberships that give a role (`memberships`), and any number of
 revocations.
+
+The evidence that one member has in a repository may take 512 MiB of memory (`memberEvidence`), by an estimate
+that counts about 4 KiB for a usual piece: enough for some 130,000 of them. All keys of the member that
+count are added up, and evidence that is stored stays. Over it, new evidence of this member is refused
+with 413, the log names them once, and all else is taken. To make room, revoke the key and enlist a new
+one: the old evidence counts no more. **Every `pass` that was signed with that key stops counting, too**, so
+what needs one may have to be tested again before it can be finalized. After a start, what is there is
+counted in the background, and until then nothing is refused. Evidence that is damaged is left out, and the
+log names it.
 
 Receiving the bodies of writes with and without `AVCS-Content-SHA256`, receiving those of `/objects/fetch`, writing, reading, sending large
 answers and waiting for `/events` each have their own places: so many in all, for each address and for

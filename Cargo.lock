@@ -11,7 +11,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 [[package]]
 name = "avcs-core"
 version = "0.1.0"
-source = "git+https://github.com/izagood/avcs?rev=c3f3dc97b562fdd6c4250a515a5c44f719e4fc14#c3f3dc97b562fdd6c4250a515a5c44f719e4fc14"
+source = "git+https://github.com/izagood/avcs?rev=53878921297bac4a75ea3b91a7c5ea1542f65313#53878921297bac4a75ea3b91a7c5ea1542f65313"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -26,7 +26,7 @@ dependencies = [
 [[package]]
 name = "avcs-objects"
 version = "0.1.0"
-source = "git+https://github.com/izagood/avcs?rev=c3f3dc97b562fdd6c4250a515a5c44f719e4fc14#c3f3dc97b562fdd6c4250a515a5c44f719e4fc14"
+source = "git+https://github.com/izagood/avcs?rev=53878921297bac4a75ea3b91a7c5ea1542f65313#53878921297bac4a75ea3b91a7c5ea1542f65313"
 dependencies = [
  "avcs-core",
  "serde",
@@ -34,10 +34,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "avcs-reducer"
+version = "0.1.0"
+source = "git+https://github.com/izagood/avcs?rev=53878921297bac4a75ea3b91a7c5ea1542f65313#53878921297bac4a75ea3b91a7c5ea1542f65313"
+dependencies = [
+ "avcs-core",
+ "avcs-objects",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "avcs-repo"
+version = "0.1.0"
+source = "git+https://github.com/izagood/avcs?rev=53878921297bac4a75ea3b91a7c5ea1542f65313#53878921297bac4a75ea3b91a7c5ea1542f65313"
+dependencies = [
+ "avcs-core",
+ "avcs-objects",
+ "avcs-reducer",
+ "avcs-store",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "avcs-server"
 version = "0.8.0"
 dependencies = [
  "avcs-core",
+ "avcs-objects",
+ "avcs-reducer",
+ "avcs-repo",
  "avcs-store",
  "axum",
  "hyper",
@@ -54,7 +82,7 @@ dependencies = [
 [[package]]
 name = "avcs-store"
 version = "0.1.0"
-source = "git+https://github.com/izagood/avcs?rev=c3f3dc97b562fdd6c4250a515a5c44f719e4fc14#c3f3dc97b562fdd6c4250a515a5c44f719e4fc14"
+source = "git+https://github.com/izagood/avcs?rev=53878921297bac4a75ea3b91a7c5ea1542f65313#53878921297bac4a75ea3b91a7c5ea1542f65313"
 dependencies = [
  "avcs-core",
  "avcs-objects",

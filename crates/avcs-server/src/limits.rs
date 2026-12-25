@@ -110,6 +110,37 @@ pub const BODY_PLACE_TIME: Duration = Duration::from_secs(8);
 /// The same for those who waited for news and have to look what it is.
 pub const WAKE_TIME: Duration = Duration::from_secs(30);
 
+/// Entries in the tree of a `/reduced`. With more it is left out. Advertised as
+/// `reducedTreeMaxEntries`.
+pub const REDUCED_TREE: usize = 50_000;
+/// Bytes in the answer to a `/reduced`. 60,000 operations and [`REDUCED_TREE`] files take about 10
+/// MiB, without conflicts.
+pub const REDUCED_BYTES: usize = 64 * 1024 * 1024;
+/// Entries of each list in a `/reduced` that tells what may be missing.
+pub const NOTICES: usize = 100;
+/// How long a view may be reduced. The largest that there may be should take about 10 seconds.
+pub const FOLD_TIME: Duration = Duration::from_secs(30);
+/// It may go on for a while after that, until it gets to where it looks at the time.
+pub const FOLD_GRACE: Duration = Duration::from_secs(5);
+/// How long a view that took too long is not tried again.
+pub const FOLD_AGAIN: Duration = Duration::from_secs(300);
+/// Requests that wait until another view is reduced: one is at a time, as it may take some 5 GB.
+pub const FOLDS_WAITING: Share = Share {
+    total: 32,
+    address: 8,
+    repo: 16,
+};
+/// How long each of them waits: longer than a reduction may take.
+pub const FOLD_WAIT: Duration = Duration::from_secs(45);
+const _: () = assert!(FOLD_WAIT.as_secs() > FOLD_TIME.as_secs() + FOLD_GRACE.as_secs());
+/// Bytes of a reduction that is held while the view is reduced again.
+pub const FOLD_SPARE: usize = 64 * 1024 * 1024;
+/// Bytes of reductions that are kept. The largest one fits.
+pub const FOLDS_KEPT_BYTES: usize = 384 * 1024 * 1024;
+/// Bytes of memory that the evidence of one member in a repository may take, by an estimate: a
+/// third of what a reduction takes on. A usual piece takes about 4 KiB.
+pub const MEMBER_EVIDENCE: u64 = 512 * 1024 * 1024;
+
 /// Connections at once. More wait until one ends.
 pub const CONNECTIONS: usize = 4096;
 /// Bytes of a request before its body, and of an answer on its way.
