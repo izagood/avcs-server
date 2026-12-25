@@ -6,9 +6,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use avcs_core::sha256_hex;
+use avcs_reducer::policy::MATERIALIZER_VERSION;
 use axum::body::{Body, Bytes, HttpBody, to_bytes};
 use axum::extract::Request;
 use axum::http::{HeaderMap, Method, Response, header};
@@ -22,9 +23,11 @@ use crate::answer::Answer;
 use crate::auth::{Credential, Nonces, Signed, now};
 use crate::config::ReadAccess;
 use crate::connection::{self, Doubt, Network, client};
+use crate::fold::{Folds, Reduced, not_modified, stopped};
 use crate::limits::{
-    ASKING, BODY_BYTES, BODY_PLACE_TIME, BODY_RATE, BODY_TIME, FETCH_BODY_BYTES, PLACE_TIME,
-    READING, RECEIVING, SENDING, SMALL_ANSWER, STORING, UNPROVEN, WAITING, WAKE_TIME, WRITING,
+    ASKING, BODY_BYTES, BODY_PLACE_TIME, BODY_RATE, BODY_TIME, FETCH_BODY_BYTES, FOLD_AGAIN,
+    FOLD_GRACE, FOLD_TIME, FOLD_WAIT, PLACE_TIME, READING, RECEIVING, REDUCED_TREE, SENDING,
+    SMALL_ANSWER, STORING, UNPROVEN, WAITING, WAKE_TIME, WRITING,
 };
 use crate::members::Members;
 use crate::places::{Key, Place, Places, Turns};
@@ -33,8 +36,6 @@ use crate::repos::{Found, Repos, is_name};
 
 /// The version of the protocol.
 const PROTOCOL: u32 = 5;
-/// The version of the merge that goes with the objects.
-const MATERIALIZER: &str = "avcs-text3/0.4.0";
 /// The SHA-256 of the body of a write, in lowercase hex, as the credential signs it. With it the
 /// server knows who sends a body before the body is there.
 const BODY_HASH: &str = "avcs-content-sha256";
@@ -56,6 +57,7 @@ struct Server {
     reading: Places,
     sending: Places,
     waiting: Places,
+    folds: Arc<Folds>,
     stopping: watch::Receiver<bool>,
     /// What was said already about the settings of proxies.
     told: Mutex<HashSet<(Doubt, IpAddr)>>,
@@ -104,6 +106,7 @@ pub async fn serve(
         reading: Places::new(READING),
         sending: Places::new(SENDING),
         waiting: Places::new(WAITING),
+        folds: Arc::default(),
         stopping: stopping.clone(),
         told: Mutex::default(),
     });
@@ -137,9 +140,13 @@ async fn handle(server: Arc<Server>, peer: SocketAddr, request: Request) -> Resp
         Ok((answer, out)) => (answer, out.room),
         Err(refusal) => (refusal, None),
     };
-    let mut response = Response::builder()
-        .status(answer.status)
-        .header(header::CONTENT_TYPE, "application/json");
+    let mut response = Response::builder().status(answer.status);
+    if answer.status != 304 {
+        response = response.header(header::CONTENT_TYPE, "application/json");
+    }
+    if let Some(etag) = answer.etag {
+        response = response.header(header::ETAG, etag);
+    }
     if let Some(seconds) = answer.retry_after {
         response = response.header(header::RETRY_AFTER, seconds);
     }
@@ -212,6 +219,23 @@ async fn blocking<T: Send + 'static>(
 fn query<'q>(query: Option<&'q str>, name: &str) -> Option<&'q str> {
     let mut pairs = query?.split('&').filter_map(|p| p.split_once('='));
     pairs.find(|(k, _)| *k == name).map(|(_, v)| v)
+}
+
+/// The view that a query asks for: `main` if it names none, and `None` if that is no text.
+fn view(raw: Option<&str>) -> Option<String> {
+    let mut bytes = query(raw, "view").unwrap_or("main").bytes();
+    let mut name = Vec::new();
+    while let Some(b) = bytes.next() {
+        name.push(match b {
+            b'+' => b' ',
+            b'%' => {
+                let digits = [bytes.next()?, bytes.next()?].map(|b| char::from(b).to_digit(16));
+                (digits[0]? * 16 + digits[1]?) as u8
+            }
+            b => b,
+        });
+    }
+    String::from_utf8(name).ok()
 }
 
 /// A position in the log. Anything else means the beginning.
@@ -321,6 +345,19 @@ impl Server {
             let wait = wait.and_then(|s| s.parse().ok()).unwrap_or(30_000);
             return self.events(way, repo, since, wait).await;
         }
+        let blob = path.strip_prefix("/reduced/blob/").map(str::to_owned);
+        if path == "/reduced" || blob.is_some() {
+            let Some(view) = view(parts.uri.query()) else {
+                return Err(Answer::error(400, "`view` is no text"));
+            };
+            let known = match blob {
+                None => header::IF_NONE_MATCH,
+                Some(_) => header::IF_MATCH,
+            };
+            let known = parts.headers.get(known).and_then(|h| h.to_str().ok());
+            let known = known.map(str::to_owned);
+            return self.reduced(way, name, repo, view, blob, known).await;
+        }
         let oid = path.strip_prefix("/objects/").map(str::to_owned);
         let Some(repo) = repo else {
             // As an empty repository would. Reading does not make one.
@@ -397,6 +434,90 @@ impl Server {
         }
     }
 
+    /// `GET /reduced`, or `GET /reduced/blob/:oid` if there is a `blob`. The client has the answer
+    /// with the tag `known`.
+    async fn reduced(
+        &self,
+        way: Way,
+        name: String,
+        repo: Option<Arc<Repo>>,
+        view: String,
+        blob: Option<String>,
+        known: Option<String>,
+    ) -> Routed {
+        let reduced = match repo {
+            None => Arc::new(Reduced::empty(&view)?),
+            Some(repo) => {
+                let place = self.reading.take(&way.keys(), 1, PLACE_TIME).await;
+                let place = place.ok_or_else(busy)?;
+                let tag = {
+                    let (repo, view) = (repo.clone(), view.clone());
+                    blocking(move || {
+                        let _place = place;
+                        repo.tag(&view)
+                    })
+                    .await?
+                };
+                if blob.is_none() && known.as_ref() == Some(&tag.etag) {
+                    return Ok((not_modified(&tag.etag), Out { way, room: None }));
+                }
+                match self.folds.find(&name, &view, &tag) {
+                    Some(found) => found?,
+                    None => self.fold(&way, name, repo, view.clone()).await?,
+                }
+            }
+        };
+        let Some(oid) = blob else {
+            return Ok((reduced.answer(known.as_deref()), Out { way, room: None }));
+        };
+        // Made anew for everybody who asks, so the room comes first.
+        let bytes = reduced.blob_bytes(&oid);
+        let (keys, kib) = (way.keys(), bytes.div_ceil(1024));
+        let room = match bytes > SMALL_ANSWER {
+            true => {
+                let room = self.sending.take(&keys, kib, PLACE_TIME).await;
+                Some(room.ok_or_else(busy)?)
+            }
+            false => None,
+        };
+        // The room is moved in and out: it is taken until this is done, also when the client leaves.
+        let make = move || Ok((reduced.blob(&oid, &view, known.as_deref()), room));
+        let (answer, room) = blocking(make).await?;
+        Ok((answer, Out { way, room }))
+    }
+
+    /// Reduce a view when it is its turn. That goes on when the client leaves, for the next one.
+    async fn fold(
+        &self,
+        way: &Way,
+        name: String,
+        repo: Arc<Repo>,
+        view: String,
+    ) -> Result<Arc<Reduced>, Answer> {
+        let full = || Answer::again(503, "too many requests for a reduction", 5);
+        let waiting = self.folds.waiting.take(&way.keys(), 1, NOW).await;
+        let waiting = waiting.ok_or_else(full)?;
+        let turn = self.folds.turn.clone().acquire_owned();
+        let turn = timeout(FOLD_WAIT, turn).await.map_err(|_| full())?;
+        let turn = turn.map_err(|_| full())?;
+        drop(waiting);
+        let (folds, stopping) = (self.folds.clone(), self.stopping.clone());
+        let work = blocking(move || {
+            let _turn = turn;
+            // Somebody who waited, too, may have been first.
+            if let Some(found) = folds.find(&name, &view, &repo.tag(&view)?) {
+                return found;
+            }
+            let end = Instant::now() + FOLD_TIME;
+            let outcome = repo.reduce(&view, &|| Instant::now() >= end || *stopping.borrow())?;
+            folds.keep(&name, &view, &outcome);
+            outcome.result
+        });
+        timeout(FOLD_TIME + FOLD_GRACE, work)
+            .await
+            .unwrap_or_else(|_| Err(stopped(FOLD_AGAIN)))
+    }
+
     /// `GET /version`. Everybody learns what the server can do, and only members how the
     /// repository is.
     async fn version(
@@ -408,14 +529,15 @@ impl Server {
         let mut body = json!({
             "name": "avcs-server",
             "protocol": PROTOCOL,
-            "materializer": MATERIALIZER,
+            "materializer": MATERIALIZER_VERSION,
             "gated": true,
             "auth": "required",
             "integrate": false,
             "events": true,
             "batch": true,
             "batchMaxBytes": BODY_BYTES,
-            "reduced": false,
+            "reduced": true,
+            "reducedTreeMaxEntries": REDUCED_TREE,
             // No more than that: which ones is for the operator, who has the log.
             "unservedRepositories": self.repos.has_closed(),
         });
@@ -681,4 +803,95 @@ fn is_health(path: &str) -> bool {
 
 fn credential(header: Option<&str>, name: &str) -> Result<Credential, Answer> {
     Credential::read(header, &format!("/{name}"), now()).map_err(|e| Answer::error(401, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_name_of_a_view_is_decoded() {
+        let name = |q| view(Some(q));
+        assert_eq!(view(None).as_deref(), Some("main"));
+        assert_eq!(name("a=b").as_deref(), Some("main"));
+        assert_eq!(name("view=").as_deref(), Some(""));
+        assert_eq!(
+            name("a=b&view=x%2Fy+%ec%95%88&view=z").as_deref(),
+            Some("x/y 안")
+        );
+        for bad in ["view=%", "view=%2", "view=%zz", "view=%ff", "view=%+1"] {
+            assert_eq!(name(bad), None, "{bad}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_view_is_reduced_at_a_time_and_only_so_many_wait() {
+        let data = tempfile::tempdir().unwrap();
+        let repos = Arc::new(Repos::open(data.path(), &[]).unwrap());
+        let (_tell, stopping) = watch::channel(false);
+        let server = Arc::new(Server {
+            repos: repos.clone(),
+            read: ReadAccess::Public,
+            proxies: Vec::new(),
+            nonces: Mutex::default(),
+            receiving: Places::new(RECEIVING),
+            unproven: Places::new(UNPROVEN),
+            asking: Places::new(ASKING),
+            writing: Places::new(WRITING),
+            storing: Turns::new(STORING),
+            reading: Places::new(READING),
+            sending: Places::new(SENDING),
+            waiting: Places::new(WAITING),
+            folds: Arc::default(),
+            stopping,
+            told: Mutex::default(),
+        });
+        let Ok(Found::Open(repo)) = repos.find_or_create("a/b") else {
+            panic!()
+        };
+        let way = |n: u8| Way {
+            address: Key::Address([10, 0, 0, n].into()),
+            repo: Some(Key::Repo("a/b".into())),
+        };
+        let ask = |n: u8| {
+            let (server, repo) = (server.clone(), repo.clone());
+            async move {
+                let asked =
+                    server.reduced(way(n), "a/b".into(), Some(repo), "main".into(), None, None);
+                asked.await.map_or_else(|a| a, |(a, _)| a)
+            }
+        };
+        // Somebody has the turn.
+        let turn = server.folds.turn.clone().acquire_owned().await.unwrap();
+        let most = crate::limits::FOLDS_WAITING;
+        let start = tokio::time::Instant::now();
+        let waiting: Vec<_> = (0..most.address).map(|_| tokio::spawn(ask(1))).collect();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // One more of the same address does not wait, and another one does.
+        let refused = ask(1).await;
+        assert_eq!((refused.status, refused.retry_after), (503, Some(5)));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        // Nobody else is kept from reading.
+        let route = |path: &str| {
+            let request = Request::get(path).body(Body::empty()).unwrap();
+            server.clone().route(way(1).address, request)
+        };
+        assert_eq!(route("/a/b/have").await.unwrap().0.status, 200);
+        for w in waiting {
+            let late = w.await.unwrap();
+            assert_eq!((late.status, late.retry_after), (503, Some(5)));
+        }
+        assert!(start.elapsed() < FOLD_WAIT + Duration::from_secs(1));
+        // When it is given back, whoever waits is next, and the others find what that one made.
+        let next = tokio::spawn(ask(1));
+        let after = tokio::spawn(ask(1));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(turn);
+        let made = next.await.unwrap();
+        assert_eq!(made.status, 200);
+        let shared = after.await.unwrap();
+        assert_eq!(shared.body.as_ptr(), made.body.as_ptr());
+        let _turn = server.folds.turn.clone().acquire_owned().await.unwrap();
+        assert_eq!(ask(2).await, made);
+    }
 }

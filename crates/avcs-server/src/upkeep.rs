@@ -66,6 +66,17 @@ impl Repos {
     }
 }
 
+impl Repos {
+    /// Count the evidence in the repositories where that was not done since the start.
+    pub fn count_evidence(&self) {
+        for (name, repo) in self.all_open() {
+            if let Err(e) = repo.count_evidence() {
+                crate::log("error", format_args!("{name}: {e}"));
+            }
+        }
+    }
+}
+
 impl Repo {
     /// Whether the last pack failed.
     pub fn pack_failed(&self) -> bool {
@@ -243,10 +254,11 @@ impl Repo {
 /// Start looking after the repositories, now and then [`EVERY`] so often, until the server ends.
 pub async fn run(repos: Arc<Repos>, after: Option<usize>) {
     // Apart from each other, as comparing copies can take long.
-    let compared = repos.clone();
+    let (compared, counted) = (repos.clone(), repos.clone());
     tokio::join!(
         repeat(move || repos.look_after(after)),
         repeat(move || compared.compare_copies()),
+        repeat(move || counted.count_evidence()),
     );
 }
 

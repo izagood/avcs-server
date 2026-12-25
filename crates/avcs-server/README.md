@@ -4,8 +4,8 @@ A self-hostable, multi-repo server for the [avcs](https://github.com/izagood/avc
 speaks the same HTTP protocol as the Node server in this repository and is meant to replace it.
 
 **In progress.** What works: `/version`, `/have`, `/sync`, `/refs`, `/events`, `/landed`,
-`/objects`, `/objects/batch`, `/objects/fetch`. Not served yet, and answered with 404, which tells a
-client to do without: `/finalize`, `/integrate`, `/integrations`, `/reduced`.
+`/objects`, `/objects/batch`, `/objects/fetch`, `/reduced`. Not served yet, and answered with 404, which
+tells a client to do without: `/finalize`, `/integrate`, `/integrations`.
 
 ## Run
 
@@ -50,6 +50,8 @@ open mode.
 An operation, evidence, decision, approval, promotion, override, release or redaction is stored only
 with the signature of a member it names, whose role allows it. Another member may pass it on.
 
+An operation is stored only if this version knows its `body.kind`. Otherwise the answer is 400.
+
 A `sig`, on whatever object, holds `keyId`, `alg` and `sig` and nothing else, each a string of at most 256,
 32 and 128 bytes. A blob has none.
 
@@ -73,12 +75,52 @@ One that somebody else has a copy of with the signature of the new root can be s
 tells how the repository is: `packFailed`, `tooLargeToPack`, `unappliedRedactions`, `unconfirmedObjects`
 and `unverifiedMemberships`, always all of them. If they are missing, the credential did not count.
 
+## The state of a view
+
+`GET /reduced?view=<name>` and `GET /reduced/blob/<oid>?view=<name>` answer like the Node server (avcs
+docs/26 §6-4). Whoever may read may ask. What differs:
+
+| | Node server | This server |
+|---|---|---|
+| `materializer` | that of the npm package | that of the crates |
+| `ETag` | from the log and the refs | also from the root keys and the rules of this version |
+| Unsigned or unknown members | counted by its own rules | only what a member signed counts |
+| Something a protected head was built on is missing | left out | 409 |
+| An operation of an unknown kind | 500 | left out, and named in `unknownOperations` |
+| The first question | stores `view:main` | stores nothing |
+
+Two more fields tell why files may be missing, each `{ "count", "first": [...] }` with up to 100 entries,
+and are there only if there is something to tell: `unknownOperations` (`oid`, `kind`), and
+`absentElsewhere` (`oid`, `namedBy`) for what the protected heads of other views were built on and is not
+here. The reference client passes them on.
+
+If there is no answer, `code` says why. The log has the details, such as whose key it is about.
+
+| Status | `code` | What it means |
+|---|---|---|
+| 409 | `incomplete` | Something that a protected head was built on is not here. Send it |
+| 422 | `too_much` | The view is over a limit, which is named in `limit` and `max` |
+| 422 | `malformed`, `unknown_kind` | The view rests on an object that cannot be used |
+| 503 | `stopped` | It took longer than 30 seconds. It is not tried again for five minutes |
+| 503 | none | Too many wait. Ask again |
+
+One view is reduced at a time in the whole server, and nobody else is kept from reading or writing
+meanwhile. Up to 32 requests wait up to 15 seconds for their turn. The answer is kept until something
+changes. **Give the server 6 GB of memory**, as a single reduction may need most of that.
+
 ## Limits
 
 Over a limit the answer is 413 with its name in `limit`; the values are in
 [`limits.rs`](./src/limits.rs). `503` and `429` carry `Retry-After`. One key can sign 10,000 requests in
 five minutes. A repository takes 10,000 memberships that give a role (`memberships`), and any number of
 revocations.
+
+The evidence that one member has in a repository may take 512 MiB of memory (`memberEvidence`), by an estimate
+that counts about 4 KiB for a usual piece: enough for some 130,000 of them. All keys of the member that
+count are added up, and evidence that is stored stays. Over it, new evidence of this member is refused
+with 413, the log names them once, and all else is taken. To make room, revoke the key and enlist a new
+one: the old evidence counts no more. After a start, what is there is counted in the background, and until
+then nothing is refused.
 
 Receiving the bodies of writes with and without `AVCS-Content-SHA256`, receiving those of `/objects/fetch`, writing, reading, sending large
 answers and waiting for `/events` each have their own places: so many in all, for each address and for

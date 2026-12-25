@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use avcs_core::identity::PublicKey;
 use avcs_core::value::Map;
 use avcs_core::{Value, assert_interop_safe, base64, canonicalize, compute_oid};
+use avcs_objects::OperationKind;
 use avcs_store::redaction::{Redactions, apply_redactions};
 use avcs_store::{ObjectStore, Put, StoreError};
 use axum::body::Bytes;
@@ -24,8 +25,8 @@ use crate::answer::Answer;
 use crate::auth::{Credential, Nonces, Signed, Spent};
 use crate::limits::{
     BATCH_OBJECTS, BODY_MEMORY, FETCH_BYTES, FETCH_OIDS, LANDED_NAME_BYTES, LANDED_NAMES,
-    LANDED_TOTAL, MEMBERSHIPS, OTHER_COPIES, OTHER_COPIES_PER_MINUTE, REDACTIONS, SIG_ALG_BYTES,
-    SIG_BYTES, SIG_KEY_ID_BYTES, SIGNED_BY, SMALL_ANSWER, UNAPPLIED_NAMED,
+    LANDED_TOTAL, MEMBER_EVIDENCE, MEMBERSHIPS, OTHER_COPIES, OTHER_COPIES_PER_MINUTE, REDACTIONS,
+    SIG_ALG_BYTES, SIG_BYTES, SIG_KEY_ID_BYTES, SIGNED_BY, SMALL_ANSWER, UNAPPLIED_NAMED,
 };
 use crate::members::{
     Decided, Members, Role, Watched, is_endorsed, is_revocation, is_usable, signature,
@@ -142,6 +143,27 @@ struct Unapplied {
     oids: Vec<String>,
 }
 
+/// How much memory the evidence takes that each key has signed.
+#[derive(Debug, Default)]
+struct Evidence {
+    /// Without what was there at the start, until that is counted.
+    by: HashMap<PublicKey, u64>,
+    /// Whether what is stored from now on has to be added.
+    adding: bool,
+    /// The keys that the log named because they have no more room.
+    told: HashSet<PublicKey>,
+}
+
+/// Whether there may be redactions that are stored and not yet applied. What is read then does not
+/// hold for longer.
+#[derive(Debug, Default)]
+struct Unsettled {
+    /// Changes whenever one of the others is set.
+    count: u64,
+    writing: bool,
+    comparing: bool,
+}
+
 /// An open repository.
 #[derive(Debug)]
 pub struct Repo {
@@ -152,6 +174,8 @@ pub struct Repo {
     /// When each account last sent objects that are stored with another signature.
     copies: Mutex<HashMap<String, VecDeque<Instant>>>,
     unapplied: Mutex<Unapplied>,
+    unsettled: Mutex<Unsettled>,
+    evidence: Mutex<Evidence>,
     pub(crate) upkeep: Mutex<Upkeep>,
     /// Answers of a moment ago, for others who ask the same.
     recent: Mutex<Vec<Recent>>,
@@ -181,6 +205,8 @@ impl Repo {
             members: Mutex::default(),
             copies: Mutex::default(),
             unapplied: Mutex::default(),
+            unsettled: Mutex::default(),
+            evidence: Mutex::default(),
             upkeep: Mutex::default(),
             recent: Mutex::default(),
             packing: Mutex::default(),
@@ -197,6 +223,8 @@ impl Repo {
             let (oid, reason) = (first.oid, first.reason);
             return Err(StoreError::Corrupt { oid, reason });
         }
+        // Otherwise it is counted later, as it may take a while.
+        lock(&repo.evidence).adding = repo.store.list_oids(Some("evidence"))?.is_empty();
         if done.applied == 0 {
             // One that was applied before the server was killed may have left something.
             _ = repo.store.remove_leftovers(Duration::ZERO)?;
@@ -235,6 +263,7 @@ impl Repo {
             oids: all.into_iter().map(|(oid, _)| oid.clone()).collect(),
         };
         drop(unapplied);
+        lock(&self.unsettled).writing = false;
         Ok(done)
     }
 
@@ -244,6 +273,11 @@ impl Repo {
     pub(crate) fn compare_copies(&self) -> Result<bool, StoreError> {
         if !self.compare.swap(false, Ordering::Relaxed) {
             return Ok(false);
+        }
+        {
+            let mut unsettled = lock(&self.unsettled);
+            unsettled.count += 1;
+            unsettled.comparing = true;
         }
         // Until all of it succeeds, it is still to be done. A request that applies a redaction may
         // take a temporary file away from this.
@@ -262,10 +296,96 @@ impl Repo {
             }
             Ok(!done.lost.is_empty())
         });
-        if result.is_err() {
-            self.compare.store(true, Ordering::Relaxed);
+        match &result {
+            Ok(_) => lock(&self.unsettled).comparing = false,
+            Err(_) => self.compare.store(true, Ordering::Relaxed),
         }
         result
+    }
+
+    /// Something else for each time that [`Unsettled`] holds, and `None` if it does not.
+    pub(crate) fn unsettled(&self) -> Option<u64> {
+        let u = lock(&self.unsettled);
+        (u.writing || u.comparing).then_some(u.count)
+    }
+
+    /// The root keys, as text.
+    pub(crate) fn root_keys(&self) -> Vec<String> {
+        self.roots.iter().map(PublicKey::to_pem).collect()
+    }
+
+    /// Count the evidence that was there at the start, if that is not done yet. Writes go on
+    /// meanwhile, and are added to it.
+    pub(crate) fn count_evidence(&self) -> Result<(), StoreError> {
+        let there = {
+            let _alone = lock(&self.writing);
+            if std::mem::replace(&mut lock(&self.evidence).adding, true) {
+                return Ok(());
+            }
+            self.store.list_oids(Some("evidence"))
+        };
+        let count = |there: Vec<String>| {
+            let members = self.members()?;
+            let mut sums: HashMap<_, u64> = HashMap::new();
+            for oid in there {
+                if let Some(mut object) = self.find(&oid)?
+                    && let Some(key) = evidence_key(&members, &object)
+                {
+                    // Counted like one that comes in, which has none.
+                    if let Value::Obj(map) = &mut object {
+                        map.remove("oid");
+                    }
+                    *sums.entry(key).or_default() += memory(&object);
+                }
+            }
+            Ok::<_, StoreError>(sums)
+        };
+        let sums = there.and_then(count);
+        let mut evidence = lock(&self.evidence);
+        match sums {
+            Ok(sums) => {
+                for (key, sum) in sums {
+                    *evidence.by.entry(key).or_default() += sum;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                // From the beginning the next time.
+                *evidence = Evidence::default();
+                Err(e)
+            }
+        }
+    }
+
+    /// Add a new piece of evidence to what its member has, if there is room for it.
+    fn add_evidence(&self, members: &Members, object: &Value) -> Result<(), Refusal> {
+        let Some(key) = evidence_key(members, object) else {
+            return Ok(());
+        };
+        let mut evidence = lock(&self.evidence);
+        if !evidence.adding {
+            return Ok(());
+        }
+        let actor = object.get("producedBy").and_then(|a| a.str_field("id"));
+        let actor = actor.unwrap_or_default();
+        // One with several keys has no more than others.
+        let keys: HashSet<_> = members.keys(actor).into_iter().collect();
+        let sum: u64 = keys.iter().filter_map(|k| evidence.by.get(k)).sum();
+        let more = memory(object);
+        if sum + more > MEMBER_EVIDENCE {
+            if evidence.told.insert(key) {
+                let name = self.name();
+                crate::log(
+                    "warning",
+                    format_args!(
+                        "{name}: no more evidence is taken from {actor}, who has {sum} bytes of it"
+                    ),
+                );
+            }
+            return refuse(413, format!("memberEvidence exceeds {MEMBER_EVIDENCE}"));
+        }
+        *evidence.by.entry(key).or_default() += more;
+        Ok(())
     }
 
     /// How the repository is, for `/version`: what an operator or a member may have to look after.
@@ -332,6 +452,7 @@ impl Repo {
                     status,
                     body: text,
                     retry_after,
+                    etag: None,
                 },
                 news,
             ));
@@ -622,7 +743,9 @@ impl Repo {
                         copies += usize::from(self.is_other_copy(&oid, &object)?);
                         let grants = is_membership(&object) && !is_revocation(&object);
                         granted += usize::from(grants && !self.has(&oid)?);
-                        accepted.push((at, object));
+                        let adds =
+                            object.str_field("type") == Some("evidence") && !self.has(&oid)?;
+                        accepted.push((at, object, adds));
                     }
                     Err(refusal) => verdicts[at] = Some(Err(refusal)),
                 }
@@ -633,9 +756,24 @@ impl Repo {
             if granted > MEMBERSHIPS && granted > members.granted {
                 return Err(Answer::too_large("memberships", MEMBERSHIPS));
             }
-            redacts |= accepted
+            let has_room = |(at, object, adds): (usize, Value, bool)| {
+                if adds && let Err(refusal) = self.add_evidence(&members, &object) {
+                    verdicts[at] = Some(Err(refusal));
+                    return None;
+                }
+                Some((at, object))
+            };
+            let accepted: Vec<_> = accepted.into_iter().filter_map(has_room).collect();
+            if accepted
                 .iter()
-                .any(|(_, o)| is_redaction(o) || is_membership(o));
+                .any(|(_, o)| is_redaction(o) || is_membership(o))
+            {
+                redacts = true;
+                // Before the log grows by them.
+                let mut unsettled = lock(&self.unsettled);
+                unsettled.count += 1;
+                unsettled.writing = true;
+            }
             self.store_checked(sender, accepted, copies > 0, &mut verdicts)?;
         }
         // Also when it was there already: applying it may have failed the last time.
@@ -750,6 +888,9 @@ impl Repo {
         let oid = address(&kind, &map).or_else(|e| refuse(400, e))?;
         let object = Value::Obj(map);
         authorize(members, &self.roots, role, &kind, &object)?;
+        if kind == "operation" && !has_known_kind(&object) {
+            return refuse(400, "the `kind` of this operation is not known here");
+        }
         if kind == "redaction" && landed.is_some_and(|l| object.str_field("blobOid") == Some(l)) {
             return refuse(409, "this server keeps the landed workspaces in that blob");
         }
@@ -766,6 +907,27 @@ fn address(kind: &str, map: &Map) -> Result<String, String> {
     let object = Value::Obj(map.clone());
     assert_interop_safe(&object, kind).map_err(|e| e.to_string())?;
     compute_oid(kind, map).map_err(|e| e.to_string())
+}
+
+/// Whether an operation is of a kind that can be reduced here. With another one, nobody can tell
+/// with this version what the files are like.
+fn has_known_kind(operation: &Value) -> bool {
+    let kind = operation.get("body").and_then(|b| b.str_field("kind"));
+    kind.is_some_and(|k| !matches!(k.into(), OperationKind::Other(_)))
+}
+
+/// The key that a piece of evidence is signed with, if it counts for the member who produced it.
+fn evidence_key(members: &Members, object: &Value) -> Option<PublicKey> {
+    let actor = object.get("producedBy")?.str_field("id")?;
+    let (oid, sig) = signature("evidence", object)?;
+    let mut keys = members.keys(actor).into_iter();
+    keys.find(|key| key.verify(&oid, sig))
+}
+
+/// About how many bytes an object takes in memory, and those of its text.
+fn memory(object: &Value) -> u64 {
+    let text = canonicalize(object).map_or(0, |text| text.len());
+    (object.weight() + text) as u64
 }
 
 /// The types of object that count because a member they name signed them.
@@ -1099,5 +1261,140 @@ mod tests {
         assert_eq!(ask(&one, Ask::Have, "h").1, 0);
         drop(held);
         assert_eq!(ask(&one, Ask::Have, "h"), ("h".into(), 1));
+    }
+
+    use avcs_core::identity::{Keypair, generate_keypair, sign_message};
+
+    fn signed(mut object: Json, key: &Keypair) -> Value {
+        let kind = object["type"].as_str().unwrap().to_owned();
+        let oid = compute_oid(&kind, Value::from(object.clone()).as_obj().unwrap()).unwrap();
+        let sig = sign_message(&key.private_key, &oid).unwrap();
+        object["sig"] = json!({ "keyId": "k", "alg": "ed25519", "sig": sig });
+        object.into()
+    }
+
+    /// A repository with these members, of whom each may produce evidence.
+    fn with_members(dir: &std::path::Path, members: &[(&str, &Keypair)]) -> Repo {
+        with(dir, "proposer", members)
+    }
+
+    fn with_admin(dir: &std::path::Path, who: &str, key: &Keypair) -> Repo {
+        with(dir, "admin", &[(who, key)])
+    }
+
+    fn with(dir: &std::path::Path, role: &str, members: &[(&str, &Keypair)]) -> Repo {
+        let root = generate_keypair().unwrap();
+        let roots = vec![PublicKey::from_pem(&root.public_key).unwrap()];
+        let store = ObjectStore::new(dir).with_roots(roots.clone());
+        store.init().unwrap();
+        for (who, key) in members {
+            let m = json!({ "type": "membership", "actorId": who, "publicKey": key.public_key,
+                "role": role, "issuedBy": "root", "createdAt": "t" });
+            store.put(&signed(m, &root)).unwrap();
+        }
+        Repo::new(store, roots, Decided::default()).unwrap()
+    }
+
+    fn evidence(who: &str, n: u32, key: &Keypair) -> Value {
+        let by = json!({ "kind": "ci_bot", "id": who });
+        let evidence = json!({ "type": "evidence", "forOps": [], "kind": "unit_test",
+            "result": "pass", "producedBy": by, "createdAt": n });
+        signed(evidence, key)
+    }
+
+    #[test]
+    fn a_member_has_room_for_so_much_evidence_with_all_their_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, a2, b] = [(); 3].map(|()| generate_keypair().unwrap());
+        let repo = with_members(dir.path(), &[("a", &a), ("a", &a2), ("b", &b)]);
+        let sender = Sender {
+            actor: "root".into(),
+            key: None,
+        };
+        let send = |objects: Vec<Value>| -> Vec<u16> {
+            let verdicts = repo.store_all(&sender, objects).unwrap();
+            let status =
+                |v: Option<Result<_, Refusal>>| v.unwrap().map_or_else(|r| r.status, |_| 200);
+            verdicts.into_iter().map(status).collect()
+        };
+        let first = evidence("a", 0, &a);
+        let size = memory(&first);
+        let of_a = PublicKey::from_pem(&a.public_key).unwrap();
+        // Room for two more.
+        lock(&repo.evidence)
+            .by
+            .insert(of_a, MEMBER_EVIDENCE - 2 * size);
+        assert_eq!(send(vec![first.clone(), first.clone()]), [200, 400]);
+        // What is there already takes nothing.
+        assert_eq!(send(vec![first.clone()]), [200]);
+        let more = vec![
+            evidence("a", 1, &a2),
+            evidence("a", 2, &a),
+            evidence("a", 3, &a2),
+            evidence("b", 4, &b),
+            json!({ "type": "intent", "title": "x" }).into(),
+        ];
+        assert_eq!(send(more), [200, 413, 413, 200, 200]);
+        assert_eq!(send(vec![first]), [200]);
+        assert_eq!(repo.store.list_oids(Some("evidence")).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn evidence_that_was_there_at_the_start_is_counted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, stranger] = [(); 2].map(|()| generate_keypair().unwrap());
+        let made = with_members(dir.path(), &[("a", &a)]);
+        let there = [evidence("a", 0, &a), evidence("a", 1, &a)];
+        for e in there.iter().chain([&evidence("a", 2, &stranger)]) {
+            made.store.put(e).unwrap();
+        }
+        let repo = Repo::new(made.store, made.roots, Decided::default()).unwrap();
+        let sender = Sender {
+            actor: "root".into(),
+            key: None,
+        };
+        let new = |n| repo.store_all(&sender, vec![evidence("a", n, &a)]).unwrap();
+        new(3);
+        repo.count_evidence().unwrap();
+        new(4);
+        repo.count_evidence().unwrap();
+        let key = PublicKey::from_pem(&a.public_key).unwrap();
+        let by = &lock(&repo.evidence).by;
+        assert_eq!(by, &HashMap::from([(key, 4 * memory(&there[0]))]));
+    }
+
+    #[test]
+    fn a_state_is_not_the_same_while_a_redaction_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let settled = repo.tag("main").unwrap();
+        for _ in 0..2 {
+            let mut unsettled = lock(&repo.unsettled);
+            unsettled.count += 1;
+            unsettled.writing = true;
+            drop(unsettled);
+            assert_ne!(repo.tag("main").unwrap(), settled);
+            repo.redact().unwrap();
+            assert_eq!(repo.tag("main").unwrap(), settled);
+        }
+        // A write that may let a redaction count is such a time, and no other one.
+        let sender = Sender {
+            actor: "root".into(),
+            key: None,
+        };
+        let intent = json!({ "type": "intent", "title": "x" });
+        repo.store_all(&sender, vec![intent.into()]).unwrap();
+        assert_eq!(lock(&repo.unsettled).count, 2);
+        let key = generate_keypair().unwrap();
+        let blob = "blob_00000000000000000000000000000000";
+        let redaction = json!({ "type": "redaction", "blobOid": blob, "reason": "r", "by": "a" });
+        let dir = tempfile::tempdir().unwrap();
+        let repo = with_admin(dir.path(), "a", &key);
+        let verdicts = repo
+            .store_all(&sender, vec![signed(redaction, &key)])
+            .unwrap();
+        assert!(matches!(verdicts[0], Some(Ok(_))), "{verdicts:?}");
+        let unsettled = lock(&repo.unsettled);
+        assert_eq!((unsettled.count, unsettled.writing), (1, false));
     }
 }

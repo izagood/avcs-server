@@ -310,6 +310,11 @@ impl Members {
         grants.filter(|g| !self.doubts.iter().any(|doubt| doubt.key == g.key))
     }
 
+    /// The keys that count for `actor`.
+    pub fn keys(&self, actor: &str) -> Vec<PublicKey> {
+        self.counting(actor).map(|g| g.key).collect()
+    }
+
     /// The highest role of `actor` that goes with a key for which `signed` holds.
     pub fn role(&self, actor: &str, signed: impl Fn(&PublicKey) -> bool) -> Option<Role> {
         let grants = self.counting(actor);

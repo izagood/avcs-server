@@ -7,6 +7,7 @@
 //! - [`auth`]: the `AVCS-Sig` credential of a request
 //! - [`members`]: who is a member, by memberships that a configured root key signed
 //! - [`repo`]: one repository, as plain functions from request to [`Answer`](answer::Answer)
+//! - `fold`: the state of a view, and what is kept of it
 //! - [`repos`]: all repositories under the data directory, and how they are opened
 //! - [`upkeep`]: packing, and what a revocation leaves behind
 //! - [`places`], [`weight`], [`connection`]: what keeps one client from using up the server
@@ -16,6 +17,7 @@ pub mod answer;
 pub mod auth;
 pub mod config;
 pub mod connection;
+mod fold;
 pub mod http;
 pub mod limits;
 pub mod members;
