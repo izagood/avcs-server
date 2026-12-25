@@ -149,6 +149,15 @@ pub const OPERATION_DEPS: usize = 16_384;
 /// Bytes that each of them takes in a reduction. To be changed with the crates that reduce.
 pub const OPERATION_DEP_BYTES: u64 = 140;
 
+/// How long the log says nothing more of an error that it told of.
+pub const ERROR_AGAIN: Duration = Duration::from_secs(60);
+/// Errors of one repository that are told apart in that time. The others are counted together.
+pub const ERRORS_TOLD: usize = 20;
+/// Repositories whose errors are kept apart. Any others share the room of one.
+pub const ERROR_REPOS: usize = 256;
+/// Characters of an error that the log has.
+pub const ERROR_CHARS: usize = 1000;
+
 /// Connections at once. More wait until one ends.
 pub const CONNECTIONS: usize = 4096;
 /// Bytes of a request before its body, and of an answer on its way.
