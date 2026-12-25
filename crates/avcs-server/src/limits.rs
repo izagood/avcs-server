@@ -34,8 +34,24 @@ pub const LANDED_NAME_BYTES: usize = 256;
 /// [`weight`](crate::weight). Lists of oids that fill a whole body take about 18 MiB.
 pub const BODY_MEMORY: usize = 32 * 1024 * 1024;
 
-/// Bodies that are received at once. Whoever sends one waits here until it can be worked on.
+/// Bytes in the `keyId` of a signature. Clients keep a key in a file with this name and a suffix,
+/// and file systems take names of up to 255 bytes.
+pub const SIG_KEY_ID_BYTES: usize = 256;
+/// Bytes in the `alg` of a signature. The only one there is, `ed25519`, has 7.
+pub const SIG_ALG_BYTES: usize = 32;
+/// Bytes in the `sig` of a signature. One by ed25519 has 88 in base64.
+pub const SIG_BYTES: usize = 128;
+
+/// Bodies of writes that are received at once. Whoever sends one waits here until it can be
+/// worked on.
 pub const RECEIVING: Share = Share {
+    total: 64,
+    address: 16,
+    repo: 48,
+};
+/// Bodies of `POST /objects/fetch` that are received at once: apart from those of writes, as
+/// they need no login.
+pub const ASKING: Share = Share {
     total: 64,
     address: 16,
     repo: 48,

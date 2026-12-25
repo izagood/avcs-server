@@ -23,7 +23,8 @@ use crate::answer::Answer;
 use crate::auth::{Credential, Nonces, Signed, Spent};
 use crate::limits::{
     BATCH_OBJECTS, BODY_MEMORY, FETCH_BYTES, FETCH_OIDS, LANDED_NAME_BYTES, LANDED_NAMES,
-    LANDED_TOTAL, OTHER_COPIES, OTHER_COPIES_PER_MINUTE, REDACTIONS, SIGNED_BY, SMALL_ANSWER,
+    LANDED_TOTAL, OTHER_COPIES, OTHER_COPIES_PER_MINUTE, REDACTIONS, SIG_ALG_BYTES, SIG_BYTES,
+    SIG_KEY_ID_BYTES, SIGNED_BY, SMALL_ANSWER,
 };
 use crate::members::{Members, Role, Watched, is_endorsed, is_usable, signature};
 use crate::upkeep::Upkeep;
@@ -648,6 +649,17 @@ impl Repo {
                 "a `type` is 1 to 64 lowercase letters, digits, `_` and `-`",
             );
         }
+        if let Some(sig) = map.get("sig") {
+            if kind == "blob" {
+                return refuse(400, "a blob has no `sig`");
+            }
+            if !is_sig(sig) {
+                return refuse(
+                    400,
+                    "a `sig` is { keyId, alg, sig }, all of them short strings",
+                );
+            }
+        }
         map.remove("oid");
         let oid = address(&kind, &map).or_else(|e| refuse(400, e))?;
         let object = Value::Obj(map);
@@ -935,6 +947,18 @@ pub fn asked(body: &[u8]) -> Result<Vec<String>, Answer> {
 fn is_type(kind: &str) -> bool {
     let is_word = |b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-');
     (1..=64).contains(&kind.len()) && kind.bytes().all(is_word)
+}
+
+/// Whether this has the form of a signature. It is no part of what an oid stands for, so nothing
+/// else would tell what is in it.
+fn is_sig(sig: &Value) -> bool {
+    let parts = [
+        ("keyId", SIG_KEY_ID_BYTES),
+        ("alg", SIG_ALG_BYTES),
+        ("sig", SIG_BYTES),
+    ];
+    let is_short = |(name, max)| sig.str_field(name).is_some_and(|s| s.len() <= max);
+    sig.as_obj().is_some_and(|o| o.len() == parts.len()) && parts.into_iter().all(is_short)
 }
 
 /// Whether `oid` is a type, `_`, and 32 lowercase hex digits.

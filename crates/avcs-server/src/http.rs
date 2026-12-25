@@ -22,8 +22,8 @@ use crate::auth::{Credential, Nonces, Signed, now};
 use crate::config::ReadAccess;
 use crate::connection::{self, Doubt, Network, client};
 use crate::limits::{
-    BODY_BYTES, BODY_PLACE_TIME, BODY_RATE, BODY_TIME, FETCH_BODY_BYTES, PLACE_TIME, READING,
-    RECEIVING, SENDING, SMALL_ANSWER, STORING, WAITING, WAKE_TIME, WRITING,
+    ASKING, BODY_BYTES, BODY_PLACE_TIME, BODY_RATE, BODY_TIME, FETCH_BODY_BYTES, PLACE_TIME,
+    READING, RECEIVING, SENDING, SMALL_ANSWER, STORING, WAITING, WAKE_TIME, WRITING,
 };
 use crate::members::Members;
 use crate::places::{Key, Place, Places};
@@ -45,6 +45,7 @@ struct Server {
     proxies: Vec<Network>,
     nonces: Mutex<Nonces>,
     receiving: Places,
+    asking: Places,
     writing: Places,
     storing: Places,
     reading: Places,
@@ -91,6 +92,7 @@ pub async fn serve(
         proxies,
         nonces: Mutex::default(),
         receiving: Places::new(RECEIVING),
+        asking: Places::new(ASKING),
         writing: Places::new(WRITING),
         storing: Places::new(STORING),
         reading: Places::new(READING),
@@ -264,15 +266,22 @@ impl Server {
             return Err(Answer::not_found());
         }
 
-        let credential = match self.read {
-            ReadAccess::Public => None,
-            ReadAccess::Members => Some(credential(auth.as_deref(), &name)?),
+        // What rests on keys that count no more is for those who can do something about it.
+        let public = self.read == ReadAccess::Public && path != "/unconfirmed";
+        let credential = match public {
+            true => None,
+            false => Some(credential(auth.as_deref(), &name)?),
         };
+        if fetches && public && !matches!(found, Found::Open(_)) {
+            // There is nothing to find, whatever the body asks for.
+            return small(nothing_fetched(), way);
+        }
         let body = match fetches {
-            true => Some(
-                self.body(&way, &parts.headers, body, FETCH_BODY_BYTES)
-                    .await?,
-            ),
+            true => {
+                let place = &self.asking;
+                let body = receive(place, &way, &parts.headers, body, FETCH_BODY_BYTES);
+                Some(body.await?)
+            }
             false => None,
         };
         let repo = match found {
@@ -315,7 +324,7 @@ impl Server {
                 ("/refs", _) => json!({ "refs": {} }),
                 ("/landed", _) => json!({ "landed": [] }),
                 ("/unconfirmed", _) => json!({ "oids": [] }),
-                ("/objects/fetch", _) if fetches => json!({ "objects": [], "truncated": false }),
+                ("/objects/fetch", _) if fetches => return small(nothing_fetched(), way),
                 _ => return Err(Answer::not_found()),
             };
             return small(Answer::ok(empty), way);
@@ -462,7 +471,7 @@ impl Server {
     ) -> Result<Answer, Answer> {
         // Before the body is read, which costs memory.
         let credential = credential(auth.as_deref(), &name)?;
-        let body = self.body(way, headers, body, BODY_BYTES).await?;
+        let body = receive(&self.receiving, way, headers, body, BODY_BYTES).await?;
         let repo = match found {
             Found::Open(repo) => Some(repo),
             _ => None,
@@ -521,34 +530,6 @@ impl Server {
         }
     }
 
-    async fn body(
-        &self,
-        way: &Way,
-        headers: &axum::http::HeaderMap,
-        body: Body,
-        max: usize,
-    ) -> Result<Received, Answer> {
-        let length = headers.get(header::CONTENT_LENGTH);
-        let length = length.and_then(|l| l.to_str().ok()?.parse::<usize>().ok());
-        if length.is_some_and(|l| l > max) {
-            return Err(Answer::too_large("bodyBytes", max));
-        }
-        // Nothing of the body is read before there is a place, so waiting costs little.
-        let place = self.receiving.take(&way.keys(), 1, BODY_PLACE_TIME).await;
-        let place = place.ok_or_else(busy)?;
-        let size = length.unwrap_or(max);
-        let time = BODY_TIME + Duration::from_secs((size / BODY_RATE) as u64);
-        match timeout(time, to_bytes(body, max)).await {
-            Err(_) => Err(Answer::error(408, "the body took too long")),
-            Ok(Ok(bytes)) => Ok(Received {
-                bytes: bytes.into(),
-                place,
-            }),
-            // Either too long or cut off; whoever cut it off does not read this.
-            Ok(Err(_)) => Err(Answer::too_large("bodyBytes", max)),
-        }
-    }
-
     /// `GET /events`: answer when there is news, or after `wait` milliseconds.
     async fn events(&self, way: Way, repo: Option<Arc<Repo>>, since: usize, wait: u64) -> Routed {
         let wait = Duration::from_millis(wait.clamp(10, 120_000));
@@ -589,6 +570,39 @@ impl Server {
             }
         }
     }
+}
+
+/// Read a body of up to `max` bytes, when there is one of `places` for it.
+async fn receive(
+    places: &Places,
+    way: &Way,
+    headers: &axum::http::HeaderMap,
+    body: Body,
+    max: usize,
+) -> Result<Received, Answer> {
+    let length = headers.get(header::CONTENT_LENGTH);
+    let length = length.and_then(|l| l.to_str().ok()?.parse::<usize>().ok());
+    if length.is_some_and(|l| l > max) {
+        return Err(Answer::too_large("bodyBytes", max));
+    }
+    // Nothing of the body is read before there is a place, so waiting costs little.
+    let place = places.take(&way.keys(), 1, BODY_PLACE_TIME).await;
+    let place = place.ok_or_else(busy)?;
+    let size = length.unwrap_or(max);
+    let time = BODY_TIME + Duration::from_secs((size / BODY_RATE) as u64);
+    match timeout(time, to_bytes(body, max)).await {
+        Err(_) => Err(Answer::error(408, "the body took too long")),
+        Ok(Ok(bytes)) => Ok(Received {
+            bytes: bytes.into(),
+            place,
+        }),
+        // Either too long or cut off; whoever cut it off does not read this.
+        Ok(Err(_)) => Err(Answer::too_large("bodyBytes", max)),
+    }
+}
+
+fn nothing_fetched() -> Answer {
+    Answer::ok(json!({ "objects": [], "truncated": false }))
 }
 
 fn is_health(path: &str) -> bool {
