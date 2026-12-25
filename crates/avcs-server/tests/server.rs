@@ -3247,6 +3247,106 @@ fn a_view_is_reduced_only_with_all_revocations() {
 }
 
 #[test]
+fn a_view_is_reduced_only_with_all_packs() {
+    for last in ["decision", "reviewer", "proposer", "operation"] {
+        for lost in LOST {
+            let case = format!("{last}, {lost:?}");
+            let data = TempDir::new().unwrap();
+            let s = start(&data);
+            let admin = s.enlist("human:a", "admin");
+            let repo = data.path().join("acme/web");
+            let store = ObjectStore::new(&repo).with_roots(root_of(&s.root));
+            let [p, r] = [(); 2].map(|()| generate_keypair().unwrap());
+            let content = json!({ "type": "blob", "data": "eAo=", "encoding": "base64" });
+            let op = write_file("human:p", &p, "p.txt", &oid(&content), &[]);
+            let mut no = decision("human:r");
+            no["rejectedOps"] = json!([oid(&op)]);
+            let mut objects = vec![
+                ("decision", signed(no, "human:r", &r)),
+                ("reviewer", membership("human:r", &r, "reviewer", &s.root)),
+                ("proposer", membership("human:p", &p, "proposer", &s.root)),
+                ("operation", op.clone()),
+            ];
+            let at = objects.iter().position(|(what, _)| *what == last).unwrap();
+            let (_, object) = objects.remove(at);
+            let others = objects.into_iter().map(|(_, o)| o.into());
+            let others: Vec<_> = others.chain([content.into()]).collect();
+            store.put_many(&others).unwrap();
+            store.pack().unwrap();
+            store.put(&object.into()).unwrap();
+            store.pack().unwrap();
+            // Then the end of the log does not have the memberships read again.
+            let put = |title: &str| s.post("human:a", &admin, "/objects", &intent(title)).status;
+            for title in ["1", "2", "3", "4"] {
+                assert_eq!(put(title), 200, "{case}");
+            }
+            // Both are known from now on.
+            s.look_after();
+            let packs = repo.join(".avcs/packs");
+            assert_eq!(pack_numbers(files(&packs).keys()), [0, 1, 2].into());
+
+            let backup = files(&packs);
+            lose(&repo, lost);
+            for _ in 0..2 {
+                let r = s.get("/reduced");
+                assert_eq!(r.status, 500, "{case}: {}", r.body);
+                assert!(!r.body.to_string().contains("pack-"), "{}", r.body);
+            }
+            // Nothing was kept of it.
+            put_all(&backup);
+            let s = match lost {
+                // The store may remember that the index did not fit, until it is opened again.
+                ["pack"] => {
+                    let root = s.root.clone();
+                    drop(s);
+                    start_as(data.path(), root, ReadAccess::Public)
+                }
+                _ => s,
+            };
+            let r = s.get("/reduced");
+            assert_eq!(r.status, 200, "{case}: {}", r.body);
+            assert_eq!(
+                r.body["statuses"],
+                json!({ oid(&op): "rejected" }),
+                "{case}"
+            );
+            assert_eq!(r.body["tree"], json!({}), "{case}");
+        }
+    }
+}
+
+#[test]
+fn views_are_reduced_while_packs_are_made() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    s.look_after();
+    let done = AtomicU64::new(0);
+    let reduced = thread::scope(|scope| {
+        let reads = scope.spawn(|| {
+            let mut n = 0;
+            while done.load(Ordering::Relaxed) == 0 {
+                let r = s.get("/reduced");
+                assert_eq!(r.status, 200, "{}", r.body);
+                n += 1;
+            }
+            n
+        });
+        for n in 0..40 {
+            let r = s.post("human:a", &a, "/objects", &intent(&n.to_string()));
+            assert_eq!(r.status, 200, "{}", r.body);
+            s.look_after();
+        }
+        done.store(1, Ordering::Relaxed);
+        reads.join().unwrap()
+    });
+    assert!(reduced > 0);
+    assert_eq!(s.state("human:a", &a)["packFailed"], false);
+    let packs = files(&data.path().join("acme/web/.avcs/packs"));
+    assert_eq!(pack_numbers(packs.keys()).len(), 41);
+}
+
+#[test]
 fn a_revocation_counts_for_a_view_only_as_the_root_signed_it() {
     let data = TempDir::new().unwrap();
     let (s, [a, gone], end) = two_packs(&data);
