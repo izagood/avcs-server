@@ -50,7 +50,13 @@ open mode.
 An operation, evidence, decision, approval, promotion, override, release or redaction is stored only
 with the signature of a member it names, whose role allows it. Another member may pass it on.
 
-An operation is stored only if this version knows its `body.kind`. Otherwise the answer is 400.
+An operation, evidence, decision, promotion or blob is stored only if it has all fields of its type, in
+the form they have there. Otherwise the answer is 400. The same goes for an operation
+
+- whose `body.kind` this version does not know,
+- whose `blobOid` or `baseBlobOid` is not the oid of a blob. The blob may come later,
+- with a path that is absolute or empty, or has an empty name, `.`, `..`, `.git` or `.avcs` in it, in upper
+  or lower case. Without a path in the `body`, this goes for `target.entityId`.
 
 A `sig`, on whatever object, holds `keyId`, `alg` and `sig` and nothing else, each a string of at most 256,
 32 and 128 bytes. A blob has none.
@@ -87,12 +93,21 @@ docs/26 §6-4). Whoever may read may ask. What differs:
 | Unsigned or unknown members | counted by its own rules | only what a member signed counts |
 | Something a protected head was built on is missing | left out | 409 |
 | An operation of an unknown kind | 500 | left out, and named in `unknownOperations` |
+| An operation whose content has not arrived | an error | left out, and named in `missingContents` |
 | The first question | stores `view:main` | stores nothing |
 
-Two more fields tell why files may be missing, each `{ "count", "first": [...] }` with up to 100 entries,
-and are there only if there is something to tell: `unknownOperations` (`oid`, `kind`), and
-`absentElsewhere` (`oid`, `namedBy`) for what the protected heads of other views were built on and is not
-here. The reference client passes them on.
+More fields tell why files may be missing, each `{ "count", "first": [...] }` with up to 100 entries.
+They are there only if there is something to tell, and the reference client passes them on:
+
+| Field | Entries | What it is about |
+|---|---|---|
+| `unknownOperations` | `oid`, `kind` | Operations that this version does not know |
+| `missingContents` | `operation`, `oid` | Operations that wait for the blob `oid` |
+| `malformedObjects` | oids | Objects that were left out, as they lack the form of their type |
+| `absentElsewhere` | `oid`, `namedBy` | What the protected heads of other views were built on and is not here |
+
+`governed: false` says that there are no members and nothing was checked. A server has a root key, so
+it is not expected here.
 
 If there is no answer, `code` says why. The log has the details, such as whose key it is about.
 
@@ -100,7 +115,7 @@ If there is no answer, `code` says why. The log has the details, such as whose k
 |---|---|---|
 | 409 | `incomplete` | Something that a protected head was built on is not here. Send it |
 | 422 | `too_much` | The view is over a limit, which is named in `limit` and `max` |
-| 422 | `malformed`, `unknown_kind` | The view rests on an object that cannot be used |
+| 422 | `malformed`, `unknown_kind` | The view rests on an object that cannot be used, or on a damaged copy |
 | 503 | `stopped` | It took longer than 30 seconds. It is not tried again for five minutes |
 | 503 | none | Too many wait. Ask again |
 

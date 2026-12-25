@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 use avcs_core::identity::PublicKey;
 use avcs_core::value::Map;
 use avcs_core::{Value, assert_interop_safe, base64, canonicalize, compute_oid};
-use avcs_objects::OperationKind;
+use avcs_objects::{self as objects, Blob, Decision, Operation, OperationKind, Promotion};
 use avcs_store::redaction::{Redactions, apply_redactions};
 use avcs_store::{ObjectStore, Put, StoreError};
 use axum::body::Bytes;
-use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value as Json, json};
 use tokio::sync::watch;
@@ -891,6 +891,7 @@ impl Repo {
         if kind == "operation" && !has_known_kind(&object) {
             return refuse(400, "the `kind` of this operation is not known here");
         }
+        has_form(&kind, &object)?;
         if kind == "redaction" && landed.is_some_and(|l| object.str_field("blobOid") == Some(l)) {
             return refuse(409, "this server keeps the landed workspaces in that blob");
         }
@@ -914,6 +915,69 @@ fn address(kind: &str, map: &Map) -> Result<String, String> {
 fn has_known_kind(operation: &Value) -> bool {
     let kind = operation.get("body").and_then(|b| b.str_field("kind"));
     kind.is_some_and(|k| !matches!(k.into(), OperationKind::Other(_)))
+}
+
+/// Whether an object has the form that a reduction needs. An intent may lack fields, as only some
+/// operations go by it, and clients send such ones.
+///
+/// Whether the contents that an operation names are here is not asked: they may come later, and a
+/// reduction leaves it out until then.
+fn has_form(kind: &str, object: &Value) -> Result<(), Refusal> {
+    fn read<T: DeserializeOwned>(kind: &str, object: &Value) -> Result<T, Refusal> {
+        object
+            .to_typed()
+            .or_else(|e| refuse(400, format!("this is no {kind}: {e}")))
+    }
+    let is_blob = |oid: &String| oid.starts_with("blob_") && is_oid(oid);
+    match kind {
+        "operation" => {
+            let Operation { body, target, .. } = read(kind, object)?;
+            let contents = [&body.blob_oid, &body.base_blob_oid];
+            let mut contents = contents.into_iter().flatten();
+            if !contents.all(|oid| oid.is_empty() || is_blob(oid)) {
+                return refuse(
+                    400,
+                    "a content of an operation is named by the oid of a blob",
+                );
+            }
+            // The target takes the place of a path that is not there.
+            let of = |path: &Option<String>| path.clone().unwrap_or(target.entity_id.clone());
+            let paths = match body.kind {
+                OperationKind::Note => vec![],
+                OperationKind::RenameFile => vec![of(&body.from_path), of(&body.path)],
+                _ => vec![of(&body.path)],
+            };
+            if !paths.iter().all(|path| is_path(path)) {
+                return refuse(
+                    400,
+                    "a path is relative, with `/` between names, and leads to no `.`, `..`, `.git` or `.avcs`",
+                );
+            }
+        }
+        "blob" => {
+            let blob: Blob = read(kind, object)?;
+            if !blob.chunks.iter().flatten().all(is_blob) {
+                return refuse(400, "the `chunks` of a blob are oids of blobs");
+            }
+        }
+        "evidence" => drop(read::<objects::Evidence>(kind, object)?),
+        "decision" => drop(read::<Decision>(kind, object)?),
+        "promotion" => drop(read::<Promotion>(kind, object)?),
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Whether a file may have this path: it stays within the directory of whoever writes the files,
+/// and out of what git and avcs keep there. Some file systems do not tell upper from lower case.
+fn is_path(path: &str) -> bool {
+    let is_own = |name: &str| {
+        [".git", ".avcs"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n))
+    };
+    let is_name = |name: &str| !matches!(name, "" | "." | "..") && !is_own(name);
+    !path.contains('\0') && path.split('/').all(is_name)
 }
 
 /// The key that a piece of evidence is signed with, if it counts for the member who produced it.
@@ -1298,7 +1362,7 @@ mod tests {
     fn evidence(who: &str, n: u32, key: &Keypair) -> Value {
         let by = json!({ "kind": "ci_bot", "id": who });
         let evidence = json!({ "type": "evidence", "forOps": [], "kind": "unit_test",
-            "result": "pass", "producedBy": by, "createdAt": n });
+            "result": "pass", "producedBy": by, "createdAt": n.to_string() });
         signed(evidence, key)
     }
 

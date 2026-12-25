@@ -73,6 +73,13 @@ struct Body<'a> {
     unknown_operations: Option<Notice<UnknownOperation<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     absent_elsewhere: Option<Notice<AbsentObject<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    missing_contents: Option<Notice<MissingContent<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    malformed_objects: Option<Notice<&'a String>>,
+    /// Only if it is false: then everything was taken at its word.
+    #[serde(skip_serializing_if = "Clone::clone")]
+    governed: bool,
 }
 
 /// How many there are, and the first of them.
@@ -100,6 +107,12 @@ struct UnknownOperation<'a> {
 struct AbsentObject<'a> {
     oid: &'a str,
     named_by: &'a str,
+}
+
+#[derive(Serialize)]
+struct MissingContent<'a> {
+    operation: &'a str,
+    oid: &'a str,
 }
 
 /// Grows up to a size, and fails then.
@@ -135,6 +148,11 @@ impl Reduced {
         let elsewhere = &fold.absent_elsewhere;
         let absent = elsewhere.first.iter();
         let absent = absent.map(|Absent { named_by, oid }| AbsentObject { oid, named_by });
+        let missing = fold.missing.iter().map(|m| MissingContent {
+            operation: &m.operation,
+            oid: &m.blob,
+        });
+        let malformed = &fold.malformed;
         let body = Body {
             view,
             cursor: tag.cursor,
@@ -151,6 +169,9 @@ impl Reduced {
             tree_omitted: !has_room,
             unknown_operations: Notice::of(fold.unknown.len(), unknown),
             absent_elsewhere: Notice::of(elsewhere.count, absent),
+            missing_contents: Notice::of(fold.missing.len(), missing),
+            malformed_objects: Notice::of(malformed.count, malformed.first.iter()),
+            governed: fold.governed,
         };
         let mut text = Bounded {
             bytes: Vec::new(),
@@ -291,10 +312,16 @@ fn refused(view: &str, e: &RepoError) -> Answer {
     match e {
         RepoError::NoSuchView(_) => no_such_view(view),
         e if e.is_stopped() => stopped(FOLD_AGAIN),
+        // Whether the content is not here, is another one or could not be read.
+        RepoError::Content { source, .. }
+            if !matches!(**source, RepoError::Store(StoreError::NotFound(_))) =>
+        {
+            refused(view, source)
+        }
         RepoError::Incomplete(_) | RepoError::Content { .. } => refusal(
             409,
             "incomplete",
-            "something that a protected head was built on has not arrived, or cannot be read",
+            "something that a protected head was built on has not arrived",
         ),
         RepoError::Reduce(ReduceError::UnknownKind { .. }) => refusal(
             422,
@@ -310,6 +337,18 @@ fn refused(view: &str, e: &RepoError) -> Answer {
         | RepoError::Unsettled
         | RepoError::LockLost(_) => Answer::again(503, "the repository is busy", 5),
         _ => Answer::error(500, "the repository could not be read or written"),
+    }
+}
+
+/// Whether it may be over the next time although nothing was written.
+fn may_pass(e: &RepoError) -> bool {
+    match e {
+        // It changes the log when it arrives.
+        RepoError::Content { source, .. } => {
+            !matches!(**source, RepoError::Store(StoreError::NotFound(_))) && may_pass(source)
+        }
+        RepoError::Store(_) | RepoError::Unsettled | RepoError::LockLost(_) => true,
+        _ => false,
     }
 }
 
@@ -358,10 +397,7 @@ impl Repo {
             }
             let stopped = fold.as_ref().is_err_and(RepoError::is_stopped);
             // What the disk or a lock did may be over the next time.
-            let passes = matches!(
-                &fold,
-                Err(RepoError::Store(_) | RepoError::Unsettled | RepoError::LockLost(_))
-            );
+            let passes = fold.as_ref().is_err_and(may_pass);
             let result = match fold {
                 Ok(fold) => {
                     self.tell_of(view, &fold);
@@ -395,6 +431,19 @@ impl Repo {
                 format_args!(
                     "{name}: heads of other views lack {n} objects, such as {oid}, named by {by}"
                 ),
+            );
+        }
+        if let Some(first) = fold.missing.first() {
+            let (oid, by, n) = (&first.blob, &first.operation, fold.missing.len());
+            crate::log(
+                "warning",
+                format_args!("{name}: {n} operations lack a content, such as {by}: {oid}"),
+            );
+        }
+        if !fold.governed {
+            crate::log(
+                "warning",
+                format_args!("{name}: there are no members, so nothing is checked"),
             );
         }
         if let Some(first) = fold.malformed.first.first() {
@@ -492,6 +541,8 @@ impl Folds {
 mod tests {
     use super::*;
     use crate::members::Decided;
+    use avcs_core::Value;
+    use avcs_core::identity::{PublicKey, generate_keypair};
     use avcs_reducer::Limit;
     use avcs_repo::Share;
     use avcs_store::ObjectStore;
@@ -499,9 +550,13 @@ mod tests {
     use std::cell::Cell;
 
     fn repo(dir: &std::path::Path) -> Repo {
-        let store = ObjectStore::new(dir);
+        with_roots(dir, Vec::new())
+    }
+
+    fn with_roots(dir: &std::path::Path, roots: Vec<PublicKey>) -> Repo {
+        let store = ObjectStore::new(dir).with_roots(roots.clone());
         store.init().unwrap();
-        Repo::new(store, Vec::new(), Decided::default()).unwrap()
+        Repo::new(store, roots, Decided::default()).unwrap()
     }
 
     fn put(repo: &Repo, object: Json) -> String {
@@ -679,6 +734,44 @@ mod tests {
     }
 
     #[test]
+    fn why_a_content_cannot_be_had_is_told() {
+        let of = |source: RepoError| RepoError::Content {
+            operation: "SECRET".into(),
+            source: source.into(),
+        };
+        let io = StoreError::Io {
+            path: "SECRET".into(),
+            source: io::Error::other("SECRET"),
+        };
+        let cases = [
+            (
+                StoreError::NotFound("SECRET".into()).into(),
+                409,
+                json!("incomplete"),
+                false,
+            ),
+            (
+                RepoError::Mismatch("SECRET".into()),
+                422,
+                json!("malformed"),
+                false,
+            ),
+            (io.into(), 500, Json::Null, true),
+        ];
+        for (source, status, code, passes) in cases {
+            let e = of(source);
+            let answer = refused("main", &e);
+            assert_eq!(
+                (answer.status, &json(&answer)["code"]),
+                (status, &code),
+                "{e}"
+            );
+            assert!(!json(&answer).to_string().contains("SECRET"));
+            assert_eq!(may_pass(&e), passes, "{e}");
+        }
+    }
+
+    #[test]
     fn a_refusal_names_no_member_and_no_file() {
         let secret = "SECRET";
         let too_much = ReduceError::LimitExceeded {
@@ -743,7 +836,11 @@ mod tests {
         write(&repo, "a", "put_file", &[]);
         let plain = ask();
         assert!(plain.get("unknownOperations").is_none());
-        assert!(plain.get("absentElsewhere").is_none());
+        for list in ["absentElsewhere", "missingContents", "malformedObjects"] {
+            assert!(plain.get(list).is_none());
+        }
+        // Nobody has members here.
+        assert_eq!(plain["governed"], false);
         let op = write(&repo, "b", "move_lines", &[]);
         protect(&repo, "other", &[ABSENT]);
         let told = ask();
@@ -752,12 +849,35 @@ mod tests {
         assert_eq!(told["absentElsewhere"]["count"], 1);
         assert_eq!(told["absentElsewhere"]["first"][0]["oid"], ABSENT);
         assert_eq!(told["tree"], plain["tree"]);
+        let mut op = repo.store.get(&op).unwrap();
+        let content = "blob_00000000000000000000000000000000";
+        let body = json!({ "kind": "put_file", "path": "c", "blobOid": content });
+        let Value::Obj(fields) = &mut op else {
+            panic!()
+        };
+        fields.remove("oid");
+        fields.insert("body".into(), body.into());
+        let waits = repo.store.put(&op).unwrap();
+        let Value::Obj(fields) = &mut op else {
+            panic!()
+        };
+        fields.remove("causalDeps");
+        let malformed = repo.store.put(&op).unwrap();
+        let told = ask();
+        let missing = json!({ "count": 1, "first": [{ "operation": waits, "oid": content }] });
+        assert_eq!(told["missingContents"], missing);
+        assert_eq!(
+            told["malformedObjects"],
+            json!({ "count": 1, "first": [malformed] })
+        );
+        assert_eq!(told["tree"], plain["tree"]);
     }
 
     #[test]
     fn nothing_is_told_of_a_repository_without_objects_that_an_empty_one_would_not() {
         let dir = tempfile::tempdir().unwrap();
-        let made = repo(dir.path())
+        let root = PublicKey::from_pem(&generate_keypair().unwrap().public_key).unwrap();
+        let made = with_roots(dir.path(), vec![root])
             .reduce("main", &|| false)
             .unwrap()
             .result
