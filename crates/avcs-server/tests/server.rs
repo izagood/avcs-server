@@ -1289,6 +1289,83 @@ fn a_revocation_stored_by_another_process_counts_at_once() {
     assert_eq!(s.post("human:a", &a, "/objects", &intent("y")).status, 401);
 }
 
+/// Call `f` while nobody can write to the log of the repository. `None` for root, who always can.
+fn with_the_log_shut<T>(data: &TempDir, f: impl FnOnce() -> T) -> Option<T> {
+    let log = data.path().join("acme/web/.avcs/objlog");
+    let allow = |mode| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        fs::set_permissions(&log, mode).unwrap();
+    };
+    allow(0o400);
+    let is_shut = fs::OpenOptions::new().append(true).open(&log).is_err();
+    let done = is_shut.then(f);
+    allow(0o600);
+    done
+}
+
+/// Members, and more in the log after them than is read again.
+fn with_a_longer_log(data: &TempDir) -> (Server, Keypair, Keypair) {
+    let s = start(data);
+    let [a, b] = ["human:a", "human:b"].map(|who| s.enlist(who, "proposer"));
+    for n in 0..8 {
+        let r = s.post("human:a", &a, "/objects", &intent(&format!("{n}")));
+        assert_eq!(r.status, 200);
+    }
+    (s, a, b)
+}
+
+#[test]
+fn the_members_are_up_to_date_after_a_write() {
+    let data = TempDir::new().unwrap();
+    let (s, a, b) = with_a_longer_log(&data);
+    let write =
+        |who, key: &Keypair, title: &str| s.post(who, key, "/objects", &intent(title)).status;
+    let put = |m| s.post("root", &s.root, "/objects", m).status;
+
+    let end = revocation("human:a", &a, "proposer", &s.root);
+    let Some(status) = with_the_log_shut(&data, || put(&end)) else {
+        return;
+    };
+    assert_eq!(status, 500);
+    assert_eq!(write("human:a", &a, "first"), 401);
+    s.look_after();
+    assert_eq!(write("human:a", &a, "looked after"), 401);
+    assert_eq!(put(&end), 200);
+    assert_eq!(write("human:a", &a, "again"), 401);
+    s.look_after();
+    assert_eq!(write("human:a", &a, "looked after again"), 401);
+
+    for n in 0..8 {
+        assert_eq!(write("human:b", &b, &format!("more {n}")), 200);
+    }
+    let c = generate_keypair().unwrap();
+    let new = membership("human:c", &c, "proposer", &s.root);
+    assert_eq!(with_the_log_shut(&data, || put(&new)), Some(500));
+    assert_eq!(put(&new), 200);
+    assert_eq!(write("human:c", &c, "new"), 200);
+}
+
+#[test]
+fn the_members_are_up_to_date_after_a_redaction() {
+    let data = TempDir::new().unwrap();
+    let (s, a, b) = with_a_longer_log(&data);
+    let write =
+        |who, key: &Keypair, title: &str| s.post(who, key, "/objects", &intent(title)).status;
+
+    let end = revocation("human:a", &a, "proposer", &s.root);
+    let root = PublicKey::from_pem(&s.root.public_key).unwrap();
+    let store = ObjectStore::new(data.path().join("acme/web")).with_roots([root]);
+    let Some(put) = with_the_log_shut(&data, || store.put(&Value::from(end.clone()))) else {
+        return;
+    };
+    put.unwrap_err();
+    assert_eq!(s.post("root", &s.root, "/objects", &end).status, 200);
+    assert_eq!(write("human:a", &a, "again"), 401);
+    s.look_after();
+    assert_eq!(write("human:a", &a, "looked after"), 401);
+    assert_eq!(write("human:b", &b, "other"), 200);
+}
+
 #[test]
 fn a_cursor_counts_lines_that_are_left_out() {
     let data = TempDir::new().unwrap();

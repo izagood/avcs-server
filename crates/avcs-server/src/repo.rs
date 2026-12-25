@@ -317,6 +317,10 @@ impl Repo {
         if let Some(oid) = known.iter().find(|oid| there.binary_search(oid).is_err()) {
             return Err(gone(oid));
         }
+        if known != there {
+            // Whoever asks who is a member goes by the same revocations from now on.
+            lock(&self.members).forget();
+        }
         roster.apply_redactions()
     }
 
@@ -928,6 +932,9 @@ impl Repo {
             self.compare.store(true, Ordering::Relaxed);
         }
         // Also after an error, as some may be stored.
+        if has_members && stored.is_err() {
+            lock(&self.members).forget();
+        }
         self.wake();
         for (at, put) in at.into_iter().zip(stored?) {
             if put.existed && !put.replaced {
