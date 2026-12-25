@@ -3366,18 +3366,15 @@ fn a_damaged_pack_can_be_taken_out_once_its_copy_is_there() {
     drop(s);
     let packs = data.path().join("acme/web/.avcs/packs");
     let backup = files(&packs);
-    let old = ["pack", "idx"].map(|kind| packs.join(format!("pack-1.{kind}")));
-    for file in &old {
-        fs::write(file, &backup[file][..backup[file].len() / 2]).unwrap();
+    for file in pack_files(&packs, 1) {
+        fs::write(&file, &backup[&file][..backup[&file].len() / 2]).unwrap();
     }
     put_back(&backup, &packs);
     assert!(packs.join("pack-2.idx").exists());
     let s = start_as(data.path(), root.clone(), ReadAccess::Public);
     assert_eq!(s.get("/have").status, 503);
     drop(s);
-    for file in &old {
-        fs::remove_file(file).unwrap();
-    }
+    take_out(&packs, 1);
     let s = start_as(data.path(), root, ReadAccess::Public);
     let have = s.get("/have").body;
     assert!(have.as_array().unwrap().contains(&json!(oid(&end))));
@@ -3561,31 +3558,87 @@ fn a_repository_with_nothing_missing_is_served() {
 
 /// Put packs back as the README says, under "Repair a damaged pack".
 fn put_back(backup: &BTreeMap<PathBuf, Vec<u8>>, packs: &Path) {
-    let numbers = |files: Vec<&PathBuf>| -> BTreeSet<u32> {
-        let stems = files.into_iter().map(|f| f.file_stem().unwrap());
-        let number = |s: &std::ffi::OsStr| s.to_str()?.strip_prefix("pack-")?.parse().ok();
-        stems.filter_map(number).collect()
-    };
-    let there = files(packs);
-    let of_backup = numbers(backup.keys().collect());
-    let of_now = numbers(there.keys().collect());
-    let mut free = of_backup.union(&of_now).max().unwrap() + 1;
-    for n in of_backup {
-        let pair = ["pack", "idx"].map(|kind| packs.join(format!("pack-{n}.{kind}")));
-        let is_same = |f: &PathBuf| there.get(f) == Some(&backup[f]);
-        let is_none = |f: &PathBuf| !there.contains_key(f);
-        let to = if pair.iter().all(is_same) {
-            continue;
-        } else if pair.iter().any(is_same) || pair.iter().all(is_none) {
-            n
-        } else {
-            free += 1;
-            free - 1
-        };
-        for from in pair {
-            let kind = from.extension().unwrap().to_str().unwrap();
-            fs::write(packs.join(format!("pack-{to}.{kind}")), &backup[&from]).unwrap();
+    let mut there = files(packs);
+    // An empty pack only takes the name.
+    there.retain(|_, bytes| !bytes.is_empty());
+    let differs = |f: &PathBuf| there.get(f).is_some_and(|now| *now != backup[f]);
+    let (new, own): (Vec<_>, Vec<_>) = pack_numbers(backup.keys())
+        .into_iter()
+        .partition(|&n| pack_files(packs, n).iter().any(differs));
+    let copy = |from: u32, to: u32| {
+        for (from, to) in pack_files(packs, from).iter().zip(pack_files(packs, to)) {
+            fs::write(to, &backup[from]).unwrap();
         }
+    };
+    for n in own {
+        copy(n, n);
+    }
+    for n in new {
+        let is_free = |n: &u32| !pack_files(packs, *n).iter().any(|f| f.exists());
+        copy(n, (0..).find(is_free).unwrap());
+    }
+    take_free_numbers(packs);
+}
+
+/// Move a damaged pack away once its copy is there, as the README says.
+fn take_out(packs: &Path, n: u32) {
+    for file in pack_files(packs, n) {
+        fs::remove_file(file).unwrap();
+    }
+    take_free_numbers(packs);
+}
+
+fn take_free_numbers(packs: &Path) {
+    let taken = pack_numbers(files(packs).keys());
+    for n in 0..*taken.last().unwrap() {
+        if !taken.contains(&n) {
+            fs::write(&pack_files(packs, n)[0], "").unwrap();
+        }
+    }
+}
+
+fn pack_files(packs: &Path, n: u32) -> [PathBuf; 2] {
+    ["pack", "idx"].map(|kind| packs.join(format!("pack-{n}.{kind}")))
+}
+
+fn pack_numbers<'a>(files: impl Iterator<Item = &'a PathBuf>) -> BTreeSet<u32> {
+    let number = |f: &PathBuf| f.file_stem()?.to_str()?.strip_prefix("pack-")?.parse().ok();
+    files.filter_map(number).collect()
+}
+
+#[test]
+fn packs_are_put_back_without_leaving_a_number_out() {
+    let data = TempDir::new().unwrap();
+    let (s, [a, gone], end) = two_packs(&data);
+    let root = s.root.clone();
+    drop(s);
+    let packs = data.path().join("acme/web/.avcs/packs");
+    for (from, to) in pack_files(&packs, 1).iter().zip(pack_files(&packs, 5)) {
+        fs::rename(from, to).unwrap();
+    }
+    let backup = files(&packs);
+    let index = &pack_files(&packs, 5)[1];
+    fs::write(index, &backup[index][..backup[index].len() / 2]).unwrap();
+    put_back(&backup, &packs);
+    let s = start_as(data.path(), root.clone(), ReadAccess::Public);
+    assert_eq!(s.get("/have").status, 503);
+    drop(s);
+    take_out(&packs, 5);
+    let copy = pack_files(&packs, 1).map(|f| fs::read(f).unwrap());
+    assert_eq!(copy, pack_files(&packs, 5).map(|f| backup[&f].clone()));
+    // Starting leaves the empty ones there, and packing goes on after them.
+    for next in [5, 6] {
+        let s = start_as(data.path(), root.clone(), ReadAccess::Public);
+        let have = s.get("/have").body;
+        assert!(have.as_array().unwrap().contains(&json!(oid(&end))));
+        let title = next.to_string();
+        let put = |who: &str, key| s.post(who, key, "/objects", &intent(&title)).status;
+        assert_eq!((put("human:a", &a), put("human:g", &gone)), (200, 401));
+        s.look_after();
+        assert_eq!(s.state("human:a", &a)["packFailed"], false);
+        let taken = pack_numbers(files(&packs).keys());
+        assert!(taken.into_iter().eq(0..=next));
+        assert!(pack_files(&packs, next)[1].exists());
     }
 }
 
@@ -3597,16 +3650,16 @@ fn all_revocations_hold_after_packs_are_put_back() {
         fs::write(f, &bytes[..bytes.len() / 2]).unwrap();
     };
     let gone: Harm = |f| fs::remove_file(f).unwrap();
-    for (files_lost, harm) in [
-        (&["pack", "idx"][..], gone),
-        (&["pack"], gone),
-        (&["idx"], gone),
-        (&["pack"], cut),
-        (&["idx"], cut),
+    for (files_lost, harm, is_damaged) in [
+        (&["pack", "idx"][..], gone, false),
+        (&["pack"], gone, false),
+        (&["idx"], gone, false),
+        (&["pack"], cut, true),
+        (&["idx"], cut, true),
     ] {
         // Whether the server went on and packed what came in then.
         for goes_on in [true, false] {
-            let case = format!("{files_lost:?}, goes on: {goes_on}");
+            let case = format!("{files_lost:?}, damaged: {is_damaged}, goes on: {goes_on}");
             let data = TempDir::new().unwrap();
             let (s, [a, g], _) = two_packs(&data);
             let b = s.enlist("human:b", "admin");
@@ -3630,7 +3683,14 @@ fn all_revocations_hold_after_packs_are_put_back() {
                 harm_all();
             }
             put_back(&backup, &packs);
-            let s = start_as(data.path(), root, ReadAccess::Public);
+            let mut s = start_as(data.path(), root.clone(), ReadAccess::Public);
+            let is_closed = s.get("/have").status == 503;
+            assert_eq!(is_closed, is_damaged, "{case}");
+            if is_closed {
+                drop(s);
+                take_out(&packs, 1);
+                s = start_as(data.path(), root, ReadAccess::Public);
+            }
             let put = |who: &str, key| s.post(who, key, "/objects", &intent("x")).status;
             let puts = [("human:a", &a), ("human:g", &g), ("human:b", &b)].map(|(w, k)| put(w, k));
             assert_eq!(puts, [200, 401, 401], "{case}");

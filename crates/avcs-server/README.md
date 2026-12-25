@@ -262,7 +262,9 @@ a proxy that is not named sends no header at all.
 
 **To go back to the Node server** after `adopt` has run, always put the **backup** of the repository back first,
 whatever `adopt` said: the whole directory `<data>/<org>/<repo>`, in place of the one that is there. A repository
-that `adopt` was not run on needs none of this.
+that `adopt` was not run on needs none of this. If you put packs back into the
+repository before you made that backup, there is no way back yet: `adopt` did not go through on the backup, so
+do not let the Node server write to it.
 
 ### Decide about memberships
 
@@ -333,28 +335,41 @@ command yet that saves what is left in a damaged pack, so put the files back fro
    | In the repository | What to do |
    |---|---|
    | Both are as in the backup | Nothing |
-   | One is as in the backup, the other is missing or differs | Put **both** back under their names |
-   | Both are missing | Put **both** back under their names |
-   | Anything else: none is as in the backup, and at least one is there | **Replace nothing.** Copy both from the backup under a new number, the same for both, that is higher than every number in either directory: `pack-7.pack` and `pack-7.idx` |
+   | At least one is missing, and none differs | Put **both** back under their names |
+   | At least one differs, whatever the other is | **Replace nothing.** Copy both from the backup under a new number, the same for both: `pack-7.pack` and `pack-7.idx` |
 
-   **If both files are damaged**, that is the last row, too. Go on in this order:
-   1. Copy both files from the backup under the new number, and start the server. If it serves the
-      repository, the files under the old name were another pack, and you are done.
-   2. If the log still names the pack under the **old** name, stop the server. Look whether both files from
-      step 1 are there under the new number. Only then move the two files with the old name out of
-      `.avcs/packs`. This is the one case in which you take something out of `.avcs`.
-   3. Start the server where nobody else can reach it. If it now says that memberships are missing, the
-      damaged pack had something that the backup lacks: go on with step 3 below.
-   4. Otherwise compare `/have` with `.avcs/objlog`, and the revocations with the records of the root. Have
-      members send again what is missing, before you let others reach the server.
+   In this table, a `pack-<n>.pack` that is empty counts as missing, and may be replaced. If the one in the
+   backup is empty, there is nothing to put back for that number. Always take both files of a pack from the
+   same backup, and go on in this order:
+   1. Put back all that go under their own names.
+   2. Then copy the others, each under the **lowest** number of which the repository has neither file,
+      not even an empty one.
+   3. If a number below the highest one is still left out, so that neither file is there, take its name with
+      an empty file: `touch pack-<n>.pack`. Do this for each, and look again whenever you moved something.
+   4. Start the server where nobody else can reach it. For a repository that is not taken over yet, go on with
+      [taking it over](#take-over-a-repository) instead, and read "serves" below as "`adopt` is done". If it serves the repository, the files that you did not
+      replace were other packs, and you are done with this backup.
+   5. If the log still names a pack that you copied under a new number by its **old** number, stop the server.
+      Look whether both copies are there under the new number. Only then move the two files with the old
+      number out of `.avcs/packs`, to a place outside of `.avcs`, and do step 3 again. This is the one case in
+      which you take something out of `.avcs`. Start the server as before.
+   6. If it now says that memberships are missing, the damaged pack had something that the backup lacks: go on
+      with the step for missing memberships below. Otherwise compare `/have` with `.avcs/objlog`, and the
+      revocations with the records of the root. Have members send again what is missing, before you let others
+      reach the server.
 
    The number of a pack can be used again when both of its files are gone, so another pack may have the
-   name now, which is needed as well. Always take both files of a pack from the same backup. Begin with the newest one, and do the same with an older one if something is still missing: its
-   packs are as good, as nothing in a pack ever changes. Leave packs alone that the backup does not have.
+   name now, which is needed as well. Begin with the newest backup, and do the same with an older one if
+   something is still missing: its packs are as good, as nothing in a pack ever changes. Leave packs alone
+   that the backup does not have.
+
+   **Do not let the Node server write to a repository that you put packs back into** before this server has
+   opened it to the end: `adopt` said that it is done, or, if it was taken over before, the server serves it.
+   After that, what is said about [going back to the Node server](#take-over-a-repository) holds.
 
    Do not put back the whole repository from a backup that is older than its last write: what came since,
-   also revocations, would be missing. Start the server. If it serves the repository, you are done.
-   Otherwise go on with what the log names now.
+   also revocations, would be missing. If the repository is still not served, go on with what the log names
+   now.
 3. If the log says only that memberships are missing, ask the root and the members for these, by oid. If
    somebody has **every one** of them with the signature of the root, stop the server and store them with
    `adopt --decisions`, under [`store`](#decide-about-memberships). It fails for as long as one is missing.
