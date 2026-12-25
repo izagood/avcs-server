@@ -368,12 +368,15 @@ fn known_by_ref(
 #[derive(Debug, Default)]
 pub struct Watched {
     members: Option<Arc<Members>>,
+    /// The revocations that were there when they were read last.
+    revoked: Vec<String>,
     /// How much of the object log was seen.
     seen: u64,
 }
 
 impl Watched {
-    /// The members as of now. After an error there are none until reading them succeeds.
+    /// The members as of now. After an error there are none until reading them succeeds. It is one,
+    /// too, if a revocation is not there any more.
     pub fn get(
         &mut self,
         store: &ObjectStore,
@@ -408,7 +411,18 @@ impl Watched {
         }
         let members = match self.members.take() {
             Some(members) => members,
-            None => Arc::new(Members::load(store, roots, decided)?),
+            None => {
+                let members = Members::load(store, roots, decided)?;
+                let is_there = |oid: &&String| members.revoked.binary_search(oid).is_ok();
+                if let Some(oid) = self.revoked.iter().find(|oid| !is_there(oid)) {
+                    return Err(StoreError::Corrupt {
+                        oid: oid.clone(),
+                        reason: "it was there before, and is not any more".into(),
+                    });
+                }
+                self.revoked.clone_from(&members.revoked);
+                Arc::new(members)
+            }
         };
         self.seen = len;
         self.members = Some(members.clone());

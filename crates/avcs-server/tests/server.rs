@@ -3026,6 +3026,103 @@ fn a_repository_is_served_again_with_its_pack_from_a_backup() {
     }
 }
 
+/// A repository with two packs: one with the members `human:a` and `human:g`, both admins, and one
+/// with a revocation of the latter.
+fn two_packs(data: &TempDir) -> (Server, [Keypair; 2], Json) {
+    let s = start(data);
+    let keys = ["human:a", "human:g"].map(|who| s.enlist(who, "admin"));
+    s.look_after();
+    let end = revocation("human:g", &keys[1], "admin", &s.root);
+    assert_eq!(s.post("root", &s.root, "/objects", &end).status, 200);
+    s.look_after();
+    (s, keys, end)
+}
+
+#[test]
+fn revocations_hold_in_a_damaged_repository() {
+    let cases = [(false, true), (true, true), (true, false), (false, false)];
+    let (one, both) = (&cases[..], &cases[..3]);
+    for (lost, cases) in [
+        (&["pack"][..], one),
+        (&["idx"], one),
+        (&["pack", "idx"], both),
+    ] {
+        for &(worse_copy, running) in cases {
+            let case = format!("{lost:?}, worse copy: {worse_copy}, running: {running}");
+            let data = TempDir::new().unwrap();
+            let (s, [a, gone], end) = two_packs(&data);
+            let (repo, root) = (data.path().join("acme/web"), s.root.clone());
+            let lose = || {
+                for kind in lost {
+                    let file = repo.join(format!(".avcs/packs/pack-1.{kind}"));
+                    fs::remove_file(file).unwrap();
+                }
+                if worse_copy {
+                    replace_copy(&repo, &unsigned(end.clone()));
+                }
+            };
+            let s = match running {
+                true => {
+                    lose();
+                    s
+                }
+                false => {
+                    drop(s);
+                    lose();
+                    start_as(data.path(), root, ReadAccess::Public)
+                }
+            };
+            let put = |who: &str, key: &Keypair| s.post(who, key, "/objects", &intent("x")).status;
+            assert_ne!(put("human:g", &gone), 200, "{case}");
+            // After each of these, the memberships are read again.
+            for who in ["human:b", "human:c"] {
+                let m = membership(who, &generate_keypair().unwrap(), "proposer", &s.root);
+                _ = s.post("root", &s.root, "/objects", &m);
+                assert_ne!(put("human:g", &gone), 200, "{case}");
+            }
+            if !running {
+                assert_eq!((put("human:a", &a), s_version(&s)), (503, json!(true)));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pack_without_an_index_closes_its_repository_only_if_something_is_nowhere_else() {
+    let data = TempDir::new().unwrap();
+    let (s, [a, gone], _) = two_packs(&data);
+    let root = s.root.clone();
+    let m = membership("human:a", &a, "proposer", &root).to_string();
+    let auth = credential("root", &root, "POST", "/acme/api", "/objects", &m);
+    let r = s.send("POST", "/acme/api/objects", Some(&auth), &m);
+    assert_eq!(r.status, 200);
+    let have = s.get("/have").body;
+    drop(s);
+    let packs = data.path().join("acme/web/.avcs/packs");
+    // One that a killed server left repeats what is there.
+    fs::copy(packs.join("pack-1.pack"), packs.join("pack-2.pack")).unwrap();
+    let s = start_as(data.path(), root.clone(), ReadAccess::Public);
+    assert_eq!((s_version(&s), s.get("/have").body), (json!(false), have));
+    assert_eq!(s.post("human:a", &a, "/objects", &intent("x")).status, 200);
+    let r = s.post("human:g", &gone, "/objects", &intent("x"));
+    assert_eq!(r.status, 401);
+    drop(s);
+
+    let index = fs::read(packs.join("pack-1.idx")).unwrap();
+    fs::remove_file(packs.join("pack-1.idx")).unwrap();
+    let s = start_as(data.path(), root.clone(), ReadAccess::Public);
+    assert_eq!((s_version(&s), s.get("/have").status), (json!(true), 503));
+    assert_eq!(s.send("GET", "/acme/api/have", None, "").status, 200);
+    drop(s);
+    // This does the same check, and gives the reason.
+    let why = adopt(&data, &root, "acme/web", json!({})).unwrap_err();
+    assert!(why.contains("pack-1.pack: the pack has no index"), "{why}");
+    fs::write(packs.join("pack-1.idx"), index).unwrap();
+    let s = start_as(data.path(), root, ReadAccess::Public);
+    let r = s.post("human:g", &gone, "/objects", &intent("x"));
+    assert_eq!((s_version(&s), r.status), (json!(false), 401));
+}
+
 /// The order in the README, under "Repair a damaged pack".
 #[test]
 fn a_repository_is_built_anew_from_the_objects_of_its_members() {

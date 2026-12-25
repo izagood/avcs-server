@@ -129,7 +129,8 @@ a proxy that is not named sends no header at all.
   server remembers that it has done this; do not set it.
 - **Start**: before it listens, the server cleans up after a killed one and checks every repository.
   After a crash this can take over 70 seconds, and longer with much data. Set the start timeout of
-  your supervisor accordingly.
+  your supervisor accordingly. A large pack without an index is read as a whole, which takes some
+  seconds more for each 100 MB and more memory than the pack is large.
 - **Packing**: once a minute the server looks for repositories with many loose objects and puts those
   into one file under `.avcs/packs`. Blobs stay loose. Requests go on meanwhile; a write that has to
   choose between two copies of an object can get a 503 if it waits for more than ten seconds. If
@@ -179,11 +180,12 @@ a proxy that is not named sends no header at all.
 
 | It says | What may have changed | What to do |
 |---|---|---|
-| somebody *has to decide about* memberships | Usually nothing. If it could read or see a membership only after it had cleaned up, the same as in the next row | Decide, and run it again |
-| anything else, or it was killed | Temporary files are gone, some objects are read from a better copy, the logs are complete, memberships from your file are stored. Refs and the content of blobs are as before, unless `.avcs/avcs-server.json` is there | Repair what it names, and run it again |
+| somebody *has to decide about* memberships | Nothing, or the same as in the next row: some memberships are seen only after it has cleaned up, and the message does not tell which it was | Decide, and run it again |
+| anything else, or it was killed | Temporary files are gone or were put in their place as objects, some objects are read from a better copy, the logs are complete, memberships from your file are stored. Refs and the content of blobs are as before, unless `.avcs/avcs-server.json` is there | See [below](#repair-a-damaged-pack) if something is damaged, and run it again |
 
-To go back to the Node server instead, put the **backup** back, unless `adopt` only asked you to decide. Always
-do so if `.avcs/avcs-server.json` is there: refs may have changed and redactions may have been applied.
+**To go back to the Node server** after `adopt` has run, always put the **backup** of the repository back first,
+whatever `adopt` said: the whole directory `<data>/<org>/<repo>`, in place of the one that is there. A repository
+that `adopt` was not run on needs none of this.
 
 ### Decide about memberships
 
@@ -236,14 +238,21 @@ has any only to try this out, and keep the Node server and the backup for work.
 
 ## Repair a damaged pack
 
-The log names what is damaged: an object, or an index `pack-<n>.idx`. A pack that is cut off or
-missing can also show as `cleaning up failed`. The other repositories go on.
+The log names what is damaged, or the first of it: an object, an index `pack-<n>.idx` that does not fit its
+pack, or a pack `pack-<n>.pack` that has no index though something in it is nowhere else. If a pack is
+missing or damaged, it can also name an object that *may have lost its signature*. The other repositories
+go on.
+
+**Do not delete, edit or rename anything in `.avcs`**, not even a file that the log names. There is no
+command yet that saves what is left in a damaged pack, so put the files back from a backup.
 
 1. Stop the server. Copy the whole directory `<data>/<org>/<repo>` to another disk, and work on the
    original only.
 2. If there is a backup of `.avcs/packs/pack-<n>.pack` and `.idx`, put **both** files back, from the same
-   backup. A pack never changes once it is written, so an old backup is as good as a new one. Start
-   the server. If it serves the repository, you are done.
+   backup, also if only one of them is missing or damaged. A pack never changes once it is written, so an
+   old backup is as good as a new one. Start the server. If it serves the repository, you are done.
+   Do not put back the whole repository from a backup that is older than its last write: what came since,
+   also revocations, would be missing.
 3. Without a backup, build the repository anew, in a second server that nobody else can reach. The
    damaged one can stay where it is meanwhile: it answers 503, and the others are served.
    1. Start another server with the same root keys, an empty `AVCS_SERVER_DATA` on the same disk,
@@ -285,8 +294,8 @@ missing can also show as `cleaning up failed`. The other repositories go on.
    It holds positions in the log of the old repository. The next pull compares everything once and
    makes the file again.
 
-Do not delete or edit single files in `.avcs/packs`. Without its index a pack is not read at all, and
-nothing would tell what is missing.
+If the server answers 500 to requests with a login, and the log names a membership or a pack, stop it and go
+on as above. In any case, compare the names in `.avcs/packs` with those in the backup, and put back what is missing.
 
 ## Develop
 
