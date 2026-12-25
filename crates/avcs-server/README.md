@@ -103,9 +103,10 @@ They are there only if there is something to tell, and the reference client pass
 |---|---|---|
 | `unknownOperations` | `oid`, `kind` | Operations that this version does not know |
 | `missingContents` | `operation`, `oid` | Operations that wait for the blob `oid` |
-| `pendingOperations` | oids | Operations that wait for another operation, or were built on one that waits. Those in the two lists above are not named again |
+| `overlongOperations` | oids | Operations that do not count and name too many others to keep track of. What was built on them waits |
+| `pendingOperations` | oids | Operations that wait for another operation, or were built on one that waits. Those in the three lists above are not counted again. If more than 1,000 are in `overlongOperations`, `first` is empty |
 | `malformedObjects` | oids | Objects that were left out, as they lack the form of their type |
-| `absentElsewhere` | `oid`, `namedBy` | What the protected heads of other views were built on and is not here |
+| `absentElsewhere` | `oid`, `namedBy` | What the protected heads of other views were built on and is not here, or is there but cannot be used |
 
 `governed: false` says that there are no members and nothing was checked. A server has a root key, so
 it is not expected here.

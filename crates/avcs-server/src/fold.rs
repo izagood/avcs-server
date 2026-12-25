@@ -26,7 +26,7 @@ use crate::repo::{Repo, lock};
 
 /// Goes into every tag. To be changed when the same objects give another answer than before, as
 /// after an update of the crates that reduce them.
-const RULES: u32 = 1;
+const RULES: u32 = 2;
 /// How often a view is reduced again because the repository changed meanwhile.
 const ATTEMPTS: usize = 3;
 
@@ -75,6 +75,8 @@ struct Body<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     missing_contents: Option<Notice<MissingContent<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    overlong_operations: Option<Notice<&'a String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pending_operations: Option<Notice<&'a String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     malformed_objects: Option<Notice<&'a String>>,
@@ -116,14 +118,23 @@ struct MissingContent<'a> {
     oid: &'a str,
 }
 
-/// The operations that wait for another operation, and not for anything else that is told.
-fn waiting(fold: &Fold) -> Vec<&String> {
+/// The operations that wait for another operation, and not for anything else that is told: how many
+/// there are, and those of them that can be named.
+fn waiting(fold: &Fold) -> (usize, Vec<&String>) {
     let missing = fold.missing.iter().map(|m| &m.operation);
     let told: HashSet<_> = missing
         .chain(fold.unknown.iter().map(|u| &u.operation))
+        .chain(&fold.overlong.first)
         .collect();
     let pending = fold.pending.iter();
-    pending.filter(|oid| !told.contains(oid)).collect()
+    let mut pending: Vec<_> = pending.filter(|oid| !told.contains(oid)).collect();
+    // Some that are too long are only counted. Then nobody can tell which ones those are.
+    let unnamed = fold.overlong.count - fold.overlong.first.len();
+    let count = pending.len().saturating_sub(unnamed);
+    if unnamed > 0 {
+        pending.clear();
+    }
+    (count, pending)
 }
 
 /// The name of a kind, of which whoever made it chose the length.
@@ -153,7 +164,7 @@ impl io::Write for Bounded {
 
 impl Reduced {
     fn new(view: &str, tag: &Tag, fold: Fold, max: usize) -> Result<Self, Answer> {
-        let pending = waiting(&fold);
+        let (waiting, pending) = waiting(&fold);
         let r = &fold.reduction;
         let has_room = r.tree.len() <= REDUCED_TREE;
         let statuses = r.statuses.iter();
@@ -168,7 +179,7 @@ impl Reduced {
             operation: &m.operation,
             oid: &m.blob,
         });
-        let malformed = &fold.malformed;
+        let (malformed, overlong) = (&fold.malformed, &fold.overlong);
         let body = Body {
             view,
             cursor: tag.cursor,
@@ -186,7 +197,8 @@ impl Reduced {
             unknown_operations: Notice::of(fold.unknown.len(), unknown),
             absent_elsewhere: Notice::of(elsewhere.count, absent),
             missing_contents: Notice::of(fold.missing.len(), missing),
-            pending_operations: Notice::of(pending.len(), pending.iter().copied()),
+            overlong_operations: Notice::of(overlong.count, overlong.first.iter()),
+            pending_operations: Notice::of(waiting, pending.iter().copied()),
             malformed_objects: Notice::of(malformed.count, malformed.first.iter()),
             governed: fold.governed,
         };
@@ -499,7 +511,8 @@ fn notes_of(fold: &Fold) -> Vec<(&'static str, String)> {
     if let Some(first) = elsewhere.first.first() {
         let (oid, by, n) = (&first.oid, &first.named_by, elsewhere.count);
         notes.push(format!(
-            "heads of other views lack {n} objects, such as {oid}, named by {by}"
+            "heads of other views rest on {n} objects that are not here or cannot be used, \
+             such as {oid}, named by {by}"
         ));
     }
     if let Some(first) = fold.missing.first() {
@@ -508,12 +521,18 @@ fn notes_of(fold: &Fold) -> Vec<(&'static str, String)> {
             "{n} operations lack a content, such as {by}: {oid}"
         ));
     }
-    let pending = waiting(fold);
-    if let Some(first) = pending.first() {
-        let n = pending.len();
+    if let Some(first) = fold.overlong.first.first() {
+        let n = fold.overlong.count;
         notes.push(format!(
-            "{n} operations wait for another one, such as {first}"
+            "{n} operations do not count and name too many others, so what was built on them \
+             waits, such as on {first}"
         ));
+    }
+    let (n, pending) = waiting(fold);
+    if n > 0 {
+        let such = pending.first().map(|first| format!(", such as {first}"));
+        let such = such.unwrap_or_default();
+        notes.push(format!("{n} operations wait for another one{such}"));
     }
     if !fold.governed {
         notes.push("there are no members, so nothing is checked".into());
@@ -531,7 +550,8 @@ fn why_not(e: &RepoError) -> Vec<(&'static str, String)> {
     if let RepoError::TooMuch { shares, .. } = e {
         notes.extend(crate::first(shares.iter().map(|s| {
             let (actor, key, bytes) = (&s.actor, &s.public_key, s.bytes);
-            format!("{bytes} bytes are signed by {actor} with the key {key}")
+            let revoked = if s.revoked { "revoked " } else { "" };
+            format!("{bytes} bytes are signed by {actor} with the {revoked}key {key}")
         })));
     }
     notes.into_iter().map(|note| ("error", note)).collect()
@@ -612,7 +632,7 @@ mod tests {
     use avcs_core::identity::{PublicKey, generate_keypair};
     use avcs_reducer::Limit;
     use avcs_repo::Share;
-    use avcs_store::ObjectStore;
+    use avcs_store::{Listed, ObjectStore};
     use serde_json::Value as Json;
     use std::cell::Cell;
 
@@ -1011,6 +1031,7 @@ mod tests {
             "absentElsewhere",
             "missingContents",
             "malformedObjects",
+            "overlongOperations",
             "pendingOperations",
         ] {
             assert!(plain.get(list).is_none());
@@ -1059,6 +1080,116 @@ mod tests {
             json!({ "count": 2, "first": both })
         );
         assert_eq!(told["tree"], plain["tree"]);
+    }
+
+    #[test]
+    fn what_was_built_on_too_much_is_told_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        write(&repo, "a", "put_file", &[]);
+        // They do not count, as they lack the form of an operation.
+        let long = vec![ABSENT; 100_000];
+        let mut longs: Vec<String> = (0..12)
+            .map(|i| {
+                put(
+                    &repo,
+                    json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+                        "body": { "kind": "note" }, "causalDeps": long, "lamport": i }),
+                )
+            })
+            .collect();
+        longs.sort();
+        let on: Vec<_> = longs
+            .iter()
+            .map(|l| write(&repo, l, "put_file", &[l]))
+            .collect();
+        let fold = fold_view_until(&repo.store, "main", &FoldOptions::default(), &|| false);
+        let fold = fold.unwrap();
+        let overlong = fold.overlong.clone();
+        assert!(overlong.count > 0 && overlong.count < 12);
+        let notes = format!("{:?}", notes_of(&fold));
+        assert!(notes.contains(&format!("such as on {}", overlong.first[0])));
+        let tag = repo.tag("main").unwrap();
+        let told = Reduced::new("main", &tag, fold, REDUCED_BYTES).unwrap();
+        let told = json(&told.answer(None));
+        assert_eq!(
+            told["overlongOperations"],
+            json!({ "count": overlong.count, "first": overlong.first })
+        );
+        // All others wait for what is absent.
+        let mut waits: Vec<_> = longs.iter().chain(&on).collect();
+        waits.retain(|oid| !overlong.first.contains(oid));
+        waits.sort();
+        assert_eq!(
+            told["pendingOperations"],
+            json!({ "count": 24 - overlong.count, "first": waits })
+        );
+        assert_eq!(told["tree"].as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn what_is_only_counted_is_not_told_as_something_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let fold = fold_view_until(&repo.store, "main", &FoldOptions::default(), &|| false);
+        let mut fold = fold.unwrap();
+        let ops = |of: std::ops::Range<usize>| of.map(|i| format!("operation_{i:032x}"));
+        fold.pending = ops(0..3000).collect();
+        fold.overlong = ops(0..1000).collect();
+        assert_eq!(waiting(&fold).0, 2000);
+        assert!(waiting(&fold).1.into_iter().eq(&fold.pending[1000..]));
+        fold.overlong = ops(0..1500).collect();
+        assert_eq!((fold.overlong.count, Listed::<String>::MAX), (1500, 1000));
+        assert_eq!(waiting(&fold), (1500, Vec::new()));
+        let notes = format!("{:?}", notes_of(&fold));
+        assert!(notes.contains("1500 operations wait for another one\""));
+        let tag = repo.tag("main").unwrap();
+        let told = Reduced::new("main", &tag, fold, REDUCED_BYTES).unwrap();
+        let told = json(&told.answer(None));
+        assert_eq!(told["overlongOperations"]["count"], 1500);
+        assert_eq!(
+            told["overlongOperations"]["first"]
+                .as_array()
+                .unwrap()
+                .len(),
+            NOTICES
+        );
+        assert_eq!(
+            told["pendingOperations"],
+            json!({ "count": 1500, "first": [] })
+        );
+    }
+
+    #[test]
+    fn the_log_says_which_key_was_revoked() {
+        let share = |revoked, bytes| Share {
+            actor: "human:a".into(),
+            public_key: "KEY".into(),
+            revoked,
+            bytes,
+        };
+        let source = ReduceError::LimitExceeded {
+            limit: Limit::ObjectBytes,
+            max: 1,
+            actual: 2,
+        };
+        let shares = vec![share(false, 7), share(true, 5)];
+        let notes = why_not(&RepoError::TooMuch { source, shares });
+        let text = |i: usize| (notes[i].0, notes[i].1.as_str());
+        let of = "bytes are signed by human:a with the";
+        assert_eq!(text(1), ("error", &*format!("7 {of} key KEY")));
+        assert_eq!(text(2), ("error", &*format!("5 {of} revoked key KEY")));
+    }
+
+    /// If this fails, look whether the same objects may give another answer now.
+    #[test]
+    fn the_rules_go_with_the_crates_that_reduce() {
+        let toml = include_str!("../Cargo.toml");
+        let pins: HashSet<_> = toml.lines().filter(|l| l.starts_with("avcs-")).collect();
+        let revs = pins.iter().map(|l| l.split("rev = ").nth(1).unwrap());
+        let revs: HashSet<_> = revs.collect();
+        let rev = "\"53878921297bac4a75ea3b91a7c5ea1542f65313\" }";
+        assert_eq!((pins.len(), revs, RULES), (5, [rev].into(), 2));
     }
 
     #[test]
