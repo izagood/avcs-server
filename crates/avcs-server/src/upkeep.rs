@@ -161,6 +161,8 @@ impl Repo {
             path: dir.clone(),
             source,
         };
+        // Before looking, so that nobody remembers a pack meanwhile that is newer than the look.
+        let mut upkeep = lock(&self.upkeep);
         let mut there = BTreeSet::new();
         match fs::read_dir(&dir) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -171,7 +173,6 @@ impl Repo {
                 }
             }
         }
-        let mut upkeep = lock(&self.upkeep);
         if let Some(gone) = upkeep.packs.difference(&there).next() {
             return Err(StoreError::Io {
                 path: dir.join(gone),
@@ -311,5 +312,40 @@ async fn repeat(work: impl Fn() + Clone + Send + 'static) {
         if let Err(e) = tokio::task::spawn_blocking(work).await {
             crate::log("error", format_args!("upkeep failed: {e}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use avcs_store::ObjectStore;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::members::Decided;
+
+    #[test]
+    fn a_pack_that_is_remembered_during_a_look_is_there() {
+        let dir = TempDir::new().unwrap();
+        let store = ObjectStore::new(dir.path());
+        store.init().unwrap();
+        let repo = Repo::new(store, Vec::new(), Decided::default()).unwrap();
+        let packs = repo.store.root().join("packs");
+        fs::create_dir_all(&packs).unwrap();
+        thread::scope(|s| {
+            let mut upkeep = lock(&repo.upkeep);
+            let look = s.spawn(|| repo.see_to_packs());
+            // Long enough to get to where it waits.
+            thread::sleep(Duration::from_millis(300));
+            for file in ["pack-0.pack", "pack-0.idx"] {
+                fs::write(packs.join(file), "").unwrap();
+                upkeep.packs.insert(file.into());
+            }
+            drop(upkeep);
+            look.join().unwrap().unwrap();
+        });
+        fs::remove_file(packs.join("pack-0.idx")).unwrap();
+        repo.see_to_packs().unwrap_err();
     }
 }

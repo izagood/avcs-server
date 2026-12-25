@@ -118,7 +118,7 @@ If there is no answer, `code` says why. The log has the details, such as whose k
 | 409 | `incomplete` | Something that a protected head was built on is not here. Send it |
 | 422 | `too_much` | The view is over a limit, which is named in `limit` and `max` |
 | 422 | `malformed`, `unknown_kind` | The view rests on an object that cannot be used, or on a damaged copy |
-| 500 | none | The repository could not be read, or a revocation that was there is not there any more. See [below](#repair-a-damaged-pack) |
+| 500 | none | The repository could not be read, or a revocation or a pack that was there is not there any more. See [below](#repair-a-damaged-pack) |
 | 503 | `stopped` | It took longer than 30 seconds. It is not tried again for five minutes |
 | 503 | none | Too many wait, or the repository changed meanwhile. Ask again |
 
@@ -360,14 +360,19 @@ command yet that saves what is left in a damaged pack, so put the files back fro
    4. Start the server where nobody else can reach it. For a repository that is not taken over yet, go on with
       [taking it over](#take-over-a-repository) instead, and read "serves" below as "`adopt` is done". If it serves the repository, the files that you did not
       replace were other packs, and you are done with this backup.
-   5. If the log still names a pack that you copied under a new number by its **old** number, stop the server.
-      Look whether both copies are there under the new number. Only then move the two files with the old
-      number out of `.avcs/packs`, to a place outside of `.avcs`, and do step 3 again. This is the one case in
-      which you take something out of `.avcs`. Start the server as before.
+   5. If the log still names a pack that you copied under a new number by its **old** number, or says that
+      an object in that pack is damaged, stop the server. `grep -l <oid> .avcs/packs/*.idx` tells which packs
+      have an object. Look whether both copies are there under the new number. Only then move the two files
+      with the old number out of `.avcs/packs`, to a place outside of `.avcs`, and do step 3 again. This is
+      the one case in which you take something out of `.avcs`. Start the server as before.
    6. If it now says that memberships are missing, the damaged pack had something that the backup lacks: go on
       with the step for missing memberships below. Otherwise compare `/have` with `.avcs/objlog`, and the
       revocations with the records of the root. Have members send again what is missing, before you let others
       reach the server.
+   7. If the log warns that a ref `member:<actor>` *points at* another membership than it is set to, take it
+      that a revocation is missing, also if the server serves the repository. Let nobody else reach the
+      server until you compared the revocations with the records of the root, and the root revoked again
+      every key that should be revoked and is not.
 
    The number of a pack can be used again when both of its files are gone, so another pack may have the
    name now, which is needed as well. Begin with the newest backup, and do the same with an older one if
@@ -426,9 +431,9 @@ command yet that saves what is left in a damaged pack, so put the files back fro
    It holds positions in the log of the old repository. The next pull compares everything once and
    makes the file again.
 
-If the server answers 500 to requests with a login, and the log names a membership or a pack, stop it and go
-on as above. In any case, compare `.avcs/packs` with the backup as in step 2, also if the server serves the
-repository.
+If the server answers 500 to requests with a login or to `/reduced`, and the log names a membership or a
+pack, stop it and go on as above. In any case, compare `.avcs/packs` with the backup as in step 2, also if
+the server serves the repository.
 
 ## Develop
 
