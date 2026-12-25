@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use avcs_store::PackLimit;
+
 use crate::places::Share;
 
 /// Bytes in the body of a write. Advertised as `batchMaxBytes`.
@@ -28,8 +30,20 @@ pub const REDACTIONS: usize = 128;
 pub const MEMBERSHIPS: usize = 10_000;
 /// Redactions without effect that the answer to a write names.
 pub const UNAPPLIED_NAMED: usize = 128;
-/// Bytes of loose objects that are packed at once. A pack holds them in memory.
-pub const PACK_BYTES: u64 = 256 * 1024 * 1024;
+/// What goes into one pack. It is held in memory, and whoever stores a membership or a redaction
+/// waits meanwhile, for ten seconds at most. How long it takes depends on the number of objects.
+pub const PACK: PackLimit = PackLimit {
+    bytes: 64 * 1024 * 1024,
+    objects: 1000,
+};
+/// The pause after each pack, for those who wait.
+pub const PACK_PAUSE: Duration = Duration::from_millis(300);
+/// Packs that are made in a repository before the others get their turn. What is left waits for the
+/// next look.
+pub const PACKS_AT_ONCE: usize = 32;
+/// How often the list of members is read without keeping others from writing, when it changes
+/// before redactions are applied by it. After that nobody else writes until it is done.
+pub const ROSTER_ATTEMPTS: usize = 5;
 /// Names in one `POST /landed`.
 pub const LANDED_NAMES: usize = 4096;
 /// Names in the landed set of a repository.

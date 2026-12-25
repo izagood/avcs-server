@@ -6,12 +6,14 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::thread;
 use std::time::{Duration, Instant};
 
-use avcs_store::StoreError;
+use avcs_store::{Packed, StoreError};
 
 use crate::errors::{Failure, Kind};
-use crate::limits::PACK_BYTES;
+use crate::limits::{PACK, PACK_PAUSE, PACKS_AT_ONCE};
 use crate::members::Members;
 use crate::repo::{Repo, SIGNED, confirmed, lock};
 use crate::repos::Repos;
@@ -30,8 +32,8 @@ pub(crate) struct Upkeep {
     seen: Option<u64>,
     /// When the last pack failed, if it did.
     failed: Option<Instant>,
-    /// Whether the last look found more loose objects than can be packed at once.
-    too_large: bool,
+    /// Whether the last look left something to pack.
+    more: bool,
     /// The files of the packs that were there. A pack is never deleted.
     packs: BTreeSet<String>,
     /// The revocations at the last look for unconfirmed objects.
@@ -45,6 +47,15 @@ impl Repos {
     pub fn look_after(&self, after: Option<usize>) {
         for (name, repo) in self.all_open() {
             repo.look_after(&name, after);
+        }
+    }
+}
+
+impl Repos {
+    /// Begin no further pack, as the server ends. The one that is being made is finished.
+    pub fn stop_packing(&self) {
+        for (_, repo) in self.all_open() {
+            repo.ending.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -87,11 +98,6 @@ impl Repo {
         lock(&self.upkeep).failed.is_some()
     }
 
-    /// Whether packing waits for an operator, as there are too many bytes of loose objects.
-    pub fn too_large_to_pack(&self) -> bool {
-        lock(&self.upkeep).too_large
-    }
-
     /// The objects whose stored copy was signed with a key that is revoked by now. They stay, as
     /// what a member did before stays; a copy that another key signed takes their place.
     pub fn unconfirmed(&self) -> Arc<Vec<String>> {
@@ -104,55 +110,73 @@ impl Repo {
             let mut upkeep = lock(&self.upkeep);
             let news = upkeep.seen != Some(now);
             upkeep.seen = Some(now);
-            (upkeep.failed.map_or(news, |at| at.elapsed() >= AGAIN), news)
+            let due = news || upkeep.more;
+            (upkeep.failed.map_or(due, |at| at.elapsed() >= AGAIN), news)
         };
         if let Some(after) = after.filter(|_| due) {
-            let mut too_large = false;
             match self.loose() {
-                Ok((count, _)) if count < after => {}
-                Ok((count, bytes)) if bytes > PACK_BYTES => {
-                    too_large = true;
-                    crate::log(
-                        "warning",
-                        format_args!("{name}: {count} loose objects are too large to pack at once"),
-                    );
-                }
+                Ok(count) if count < after => lock(&self.upkeep).more = false,
                 Ok(_) => _ = self.pack(name),
                 Err(e) => crate::log("error", format_args!("{name}: {e}")),
             }
-            lock(&self.upkeep).too_large = too_large;
         }
         if let Err(e) = news.then(|| self.look_for_unconfirmed(name)).transpose() {
             crate::log("error", format_args!("{name}: {e}"));
         }
     }
 
-    /// Put the loose objects in a pack. Others may write meanwhile: a write that has to choose
-    /// between copies waits, and is asked to try again after ten seconds.
+    /// Put the loose objects in packs, one after the other. Others may write meanwhile: a write
+    /// that has to choose between copies waits for the pack that is being made, and is asked to try
+    /// again after ten seconds. Returns how many objects were packed.
     pub fn pack(&self, name: &str) -> Result<usize, Failure> {
+        let (mut count, mut more) = (0, true);
+        let mut result = Ok(());
+        for n in 0..PACKS_AT_ONCE {
+            if n > 0 {
+                // Nothing is held now, so those who waited get their turn.
+                thread::sleep(PACK_PAUSE);
+            }
+            if self.ending.load(Ordering::Relaxed) {
+                break;
+            }
+            match self.pack_some() {
+                Ok(done) => (count, more) = (count + done.packed, done.more),
+                Err(e) => result = Err(e),
+            }
+            if !more || result.is_err() {
+                break;
+            }
+        }
+        if count > 0 || result.is_ok() {
+            crate::log("info", format_args!("{name}: {count} objects packed"));
+        }
+        if let Err(e) = &result {
+            crate::log(
+                "error",
+                format_args!("{name}: packing failed, and is tried again later: {e}"),
+            );
+        }
+        let mut upkeep = lock(&self.upkeep);
+        upkeep.more = more;
+        upkeep.failed = result.is_err().then(Instant::now);
+        result.map(|()| count)
+    }
+
+    /// Make one pack.
+    fn pack_some(&self) -> Result<Packed, Failure> {
         // Not while temporary files are removed: some may be of this pack.
         let _alone = lock(&self.packing);
         let note = self.packing_note();
         // The number of a pack that is gone would be given to another one.
-        let packed = self.see_to_packs().and_then(|()| {
-            fs::write(&note, "").map_err(|source| StoreError::Io {
-                path: note.clone(),
-                source,
-            })?;
-            let packed = self.store.pack();
-            _ = fs::remove_file(&note);
-            self.see_to_packs()?;
-            Ok(packed?)
-        });
-        match &packed {
-            Ok(n) => crate::log("info", format_args!("{name}: {n} objects packed")),
-            Err(e) => crate::log(
-                "error",
-                format_args!("{name}: packing failed, and is tried again later: {e}"),
-            ),
-        }
-        lock(&self.upkeep).failed = packed.is_err().then(Instant::now);
-        packed
+        self.see_to_packs()?;
+        fs::write(&note, "").map_err(|source| StoreError::Io {
+            path: note.clone(),
+            source,
+        })?;
+        let packed = self.store.pack_up_to(PACK);
+        _ = fs::remove_file(&note);
+        self.see_to_packs()?;
+        Ok(packed?)
     }
 
     /// Remember the packs that are there. Fails if one is gone, or a file of it, until it is back.
@@ -210,28 +234,25 @@ impl Repo {
         self.store.root().with_file_name(PACKING)
     }
 
-    /// How many objects a pack would take in, and their size.
-    fn loose(&self) -> Result<(usize, u64), StoreError> {
+    /// How many loose objects there are that go into packs.
+    fn loose(&self) -> Result<usize, StoreError> {
         let dir = self.store.root().join("objects");
-        let count = || -> io::Result<(usize, u64)> {
-            let (mut count, mut bytes) = (0, 0);
+        let count = || -> io::Result<usize> {
+            let mut count = 0;
             for shard in fs::read_dir(&dir)? {
                 let shard = shard?;
                 if !shard.file_type()?.is_dir() {
                     continue;
                 }
                 for file in fs::read_dir(shard.path())? {
-                    let file = file?;
-                    let name = file.file_name();
+                    let name = file?.file_name();
                     let name = name.to_string_lossy();
                     if name.ends_with(".json") && !name.starts_with("blob_") {
                         count += 1;
-                        // One that is gone by now takes no room.
-                        bytes += file.metadata().map_or(0, |m| m.len());
                     }
                 }
             }
-            Ok((count, bytes))
+            Ok(count)
         };
         count().map_err(|source| StoreError::Io {
             path: dir.clone(),
@@ -347,5 +368,25 @@ mod tests {
         });
         fs::remove_file(packs.join("pack-0.idx")).unwrap();
         repo.see_to_packs().unwrap_err();
+    }
+
+    #[test]
+    fn what_a_look_leaves_is_packed_at_the_next_one() {
+        let dir = TempDir::new().unwrap();
+        let store = ObjectStore::new(dir.path());
+        store.init().unwrap();
+        let intent = r#"{"type":"intent","title":"t","createdAt":"t"}"#;
+        store
+            .put(&avcs_core::Value::from_json(intent).unwrap())
+            .unwrap();
+        let repo = Repo::new(store, Vec::new(), Decided::default()).unwrap();
+        repo.ending.store(true, Ordering::Relaxed);
+        repo.look_after("r", Some(1));
+        assert_eq!(repo.loose().unwrap(), 1);
+        repo.ending.store(false, Ordering::Relaxed);
+        // Nothing was written since.
+        repo.look_after("r", Some(1));
+        assert_eq!(repo.loose().unwrap(), 0);
+        assert!(!lock(&repo.upkeep).more);
     }
 }
