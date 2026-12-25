@@ -11,7 +11,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 [[package]]
 name = "avcs-core"
 version = "0.1.0"
-source = "git+https://github.com/izagood/avcs?rev=f39d7d8ec3232c8522dbed149e8dae695d7a1224#f39d7d8ec3232c8522dbed149e8dae695d7a1224"
+source = "git+https://github.com/izagood/avcs?rev=dcc991bfa058b8533803d428f0f56041c7ef46a4#dcc991bfa058b8533803d428f0f56041c7ef46a4"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -26,7 +26,7 @@ dependencies = [
 [[package]]
 name = "avcs-objects"
 version = "0.1.0"
-source = "git+https://github.com/izagood/avcs?rev=f39d7d8ec3232c8522dbed149e8dae695d7a1224#f39d7d8ec3232c8522dbed149e8dae695d7a1224"
+source = "git+https://github.com/izagood/avcs?rev=dcc991bfa058b8533803d428f0f56041c7ef46a4#dcc991bfa058b8533803d428f0f56041c7ef46a4"
 dependencies = [
  "avcs-core",
  "serde",
@@ -54,7 +54,7 @@ dependencies = [
 [[package]]
 name = "avcs-store"
 version = "0.1.0"
-source = "git+https://github.com/izagood/avcs?rev=f39d7d8ec3232c8522dbed149e8dae695d7a1224#f39d7d8ec3232c8522dbed149e8dae695d7a1224"
+source = "git+https://github.com/izagood/avcs?rev=dcc991bfa058b8533803d428f0f56041c7ef46a4#dcc991bfa058b8533803d428f0f56041c7ef46a4"
 dependencies = [
  "avcs-core",
  "avcs-objects",
