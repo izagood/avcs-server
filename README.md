@@ -46,6 +46,11 @@ Anything else should set `AVCS_SERVER_GATED=1`, whose member directory is core-n
 `member:<keyId>` refs pointing at Membership objects already in the store. Read tokens, custom
 key directories and product hooks are for embedders — see [Embedding](#embedding).
 
+### Rust server (in progress)
+
+A Rust implementation is being built in [`crates/avcs-server`](./crates/avcs-server/README.md). It
+does not serve every endpoint yet and does not open the data directory of the Node server.
+
 ## Protocol support
 
 Every level below is verified by the avcs conformance suite in CI, with zero skips. Extensions

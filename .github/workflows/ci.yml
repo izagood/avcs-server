@@ -88,3 +88,55 @@ jobs:
         run: |
           cd avcs
           AVCS_CONFORMANCE_URL=http://127.0.0.1:8419/acme/web npm run conformance
+
+  rust:
+    name: rust fmt + clippy + test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo doc --workspace --no-deps --locked
+        env: { RUSTDOCFLAGS: -D warnings }
+
+  rust-conformance:
+    # Rust 서버에 같은 스위트를 돌린다. 쓰기에는 늘 로그인이 필요하므로 멤버의 키를 준다.
+    # 아직 없는 능력(queue 레벨, reduced 확장)은 광고하지 않아 스위트가 건너뛴다.
+    name: avcs conformance (rust)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: server }
+      - uses: actions/checkout@v4
+        with: { repository: izagood/avcs, path: avcs }
+      - uses: actions/setup-node@v4
+        with: { node-version: '22.x' }
+      - name: Install
+        run: |
+          (cd server && npm ci && rustup toolchain install stable --profile minimal && cargo +stable build --locked)
+          (cd avcs && npm ci)
+      - name: Start server + seed one repo
+        run: |
+          cd server
+          mkdir "$RUNNER_TEMP/keys"
+          prepare=crates/avcs-server/tests/conformance.ts
+          node --experimental-strip-types "$prepare" keys "$RUNNER_TEMP/keys"
+          AVCS_SERVER_DATA="$RUNNER_TEMP/data" AVCS_SERVER_ROOT_KEYS="$RUNNER_TEMP/keys/root.pem" PORT=8419 \
+            target/debug/avcs-server &
+          for _ in $(seq 1 30); do
+            curl -sf http://127.0.0.1:8419/healthz >/dev/null 2>&1 && break
+            sleep 1
+          done
+          node --experimental-strip-types "$prepare" seed "$RUNNER_TEMP/keys" http://127.0.0.1:8419/acme/web
+      - name: Conformance
+        env:
+          AVCS_CONFORMANCE_URL: http://127.0.0.1:8419/acme/web
+          AVCS_CONFORMANCE_KEYID: human:ci
+        run: |
+          cd avcs
+          export AVCS_CONFORMANCE_PRIVATE_KEY_FILE="$RUNNER_TEMP/keys/member.key"
+          npm run conformance | tee "$RUNNER_TEMP/out"
+          # 광고가 빠져 조용히 건너뛰는 일이 없게, 적용된 레벨을 확인한다.
+          grep -q '적용 레벨 = core, sync, governance)' "$RUNNER_TEMP/out"

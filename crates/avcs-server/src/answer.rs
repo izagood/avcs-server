@@ -1,0 +1,70 @@
+//! What the protocol answers, before it becomes HTTP.
+
+use avcs_store::StoreError;
+use serde_json::{Value as Json, json};
+
+/// A status and a JSON body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Answer {
+    /// The HTTP status.
+    pub status: u16,
+    /// The body.
+    pub body: Json,
+    /// Seconds for the `Retry-After` header.
+    pub retry_after: Option<u64>,
+}
+
+impl Answer {
+    /// Success.
+    pub fn ok(body: Json) -> Self {
+        Self {
+            status: 200,
+            body,
+            retry_after: None,
+        }
+    }
+
+    /// A refusal with a reason.
+    pub fn error(status: u16, reason: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: json!({ "error": reason.into() }),
+            retry_after: None,
+        }
+    }
+
+    /// The request asks for more than `limit` allows.
+    pub fn too_large(limit: &str, max: usize) -> Self {
+        Self {
+            status: 413,
+            body: json!({ "error": format!("{limit} exceeds {max}"), "limit": limit, "max": max }),
+            retry_after: None,
+        }
+    }
+
+    /// Nothing is wrong with the request, but it has to be sent again later.
+    pub fn again(status: u16, reason: &str, seconds: u64) -> Self {
+        Self {
+            retry_after: Some(seconds),
+            ..Self::error(status, reason)
+        }
+    }
+
+    /// There is no such thing here. To a client this means: do without.
+    pub fn not_found() -> Self {
+        Self::error(404, "not found")
+    }
+}
+
+impl From<StoreError> for Answer {
+    /// Paths stay in the log.
+    fn from(e: StoreError) -> Self {
+        match e {
+            StoreError::LockTimeout(_) => Self::again(503, "the repository is busy", 5),
+            e => {
+                crate::log("error", format_args!("{e}"));
+                Self::error(500, "the repository could not be read or written")
+            }
+        }
+    }
+}

@@ -1,0 +1,689 @@
+//! One repository: every request as a function from its parts to an [`Answer`].
+//!
+//! These block, on the disk and on locks. The binding calls them off the async threads, and
+//! only one write per repository at a time, so what a write checks still holds when it stores.
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use avcs_core::identity::PublicKey;
+use avcs_core::value::Map;
+use avcs_core::{Value, assert_interop_safe, base64, compute_oid};
+use avcs_store::{ObjectStore, StoreError};
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value as Json, json};
+use tokio::sync::watch;
+
+use crate::answer::Answer;
+use crate::auth::{Credential, Nonces, Signed, Spent};
+use crate::limits::{
+    BATCH_OBJECTS, FETCH_BYTES, FETCH_OIDS, LANDED_NAME_BYTES, LANDED_NAMES, LANDED_TOTAL,
+    OTHER_COPIES, OTHER_COPIES_PER_MINUTE, SIGNED_BY,
+};
+use crate::members::{Members, Role, Watched, is_endorsed, is_usable, signature};
+
+/// The ref to the set of landed workspaces.
+const LANDED: &str = "workspaces.landed";
+
+/// Who sent a request.
+#[derive(Debug, Clone)]
+pub struct Sender {
+    /// The actor id.
+    actor: String,
+    /// The key the request was signed with. `None` for a root key.
+    key: Option<PublicKey>,
+}
+
+impl Sender {
+    /// What the sender may do now. `None` when they are no member any more.
+    fn role(&self, members: &Members) -> Option<Role> {
+        match &self.key {
+            None => Some(Role::Admin),
+            Some(key) => members.role(&self.actor, |k| k == key),
+        }
+    }
+}
+
+/// Find out who sent a request, and spend its credential.
+pub fn authenticate(
+    members: &Members,
+    roots: &[PublicKey],
+    credential: &Credential,
+    request: Signed<'_>,
+    nonces: &Mutex<Nonces>,
+    now: i64,
+) -> Result<Sender, Answer> {
+    let by = |key: &PublicKey| credential.is_signed_by(key, request);
+    let (sender, key) = if let Some(root) = roots.iter().find(|key| by(key)) {
+        let actor = "root".into();
+        (Sender { actor, key: None }, *root)
+    } else {
+        let actor = credential.key_id.clone();
+        let found = std::cell::Cell::new(None);
+        let signed = |key: &PublicKey| {
+            let signed = by(key);
+            if signed {
+                found.set(Some(*key));
+            }
+            signed
+        };
+        let role = members.role(&actor, signed);
+        let Some(key) = role.and(found.get()) else {
+            return Err(Answer::error(
+                401,
+                "the request is not signed by a member of this repository",
+            ));
+        };
+        let sender = Sender {
+            actor,
+            key: Some(key),
+        };
+        (sender, key)
+    };
+    match lock(nonces).spend(credential, &key, now) {
+        Ok(()) => Ok(sender),
+        Err(Spent::Used) => Err(Answer::error(401, "nonce already used (replay)")),
+        Err(Spent::TooMany) => Err(Answer::again(429, "too many requests with this key", 60)),
+        Err(Spent::Full) => Err(Answer::again(503, "too many requests", 60)),
+    }
+}
+
+/// Lock, also when another thread panicked with the lock: what is guarded here stays consistent.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Why an object is not taken.
+#[derive(Debug, PartialEq)]
+struct Refusal {
+    status: u16,
+    reason: String,
+}
+
+fn refuse<T>(status: u16, reason: impl Into<String>) -> Result<T, Refusal> {
+    Err(Refusal {
+        status,
+        reason: reason.into(),
+    })
+}
+
+/// What came of each object in a request.
+type Verdicts = Vec<Option<Result<String, Refusal>>>;
+
+/// An open repository.
+#[derive(Debug)]
+pub struct Repo {
+    store: ObjectStore,
+    roots: Vec<PublicKey>,
+    members: Mutex<Watched>,
+    /// When each account last sent objects that are stored with another signature.
+    copies: Mutex<HashMap<String, VecDeque<Instant>>>,
+    /// Changes with every write.
+    changed: watch::Sender<u64>,
+    /// Held during a write.
+    pub(crate) writing: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Repo {
+    /// A repository on `store`, which was opened with the same `roots`.
+    pub fn new(store: ObjectStore, roots: Vec<PublicKey>) -> Result<Self, StoreError> {
+        let repo = Self {
+            store,
+            roots,
+            members: Mutex::default(),
+            copies: Mutex::default(),
+            changed: watch::Sender::new(0),
+            writing: Arc::default(),
+        };
+        // A server that was killed may have stored a membership and not its ref.
+        repo.point_at_members(&repo.members()?)?;
+        Ok(repo)
+    }
+
+    /// The members as of now.
+    pub fn members(&self) -> Result<Members, StoreError> {
+        lock(&self.members).get(&self.store, &self.roots).cloned()
+    }
+
+    fn point_at_members(&self, members: &Members) -> Result<(), StoreError> {
+        for (name, oid) in members.refs() {
+            if self.store.get_ref(&name)?.as_deref() != Some(oid) {
+                self.store.set_ref(&name, oid)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Tells of every write from now on.
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    fn wake(&self) {
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    // ── reading ─────────────────────────────────────────────────────────────────────────────
+
+    /// `GET /have`
+    pub fn have(&self) -> Result<Answer, Answer> {
+        Ok(Answer::ok(json!(self.store.list_oids(None)?)))
+    }
+
+    /// The objects logged after position `since`, and the position now. A position counts lines
+    /// of the log, also those that are left out here: repeated ones, and ones without an object.
+    fn since(&self, since: usize) -> Result<(Vec<String>, usize), StoreError> {
+        let mut lines = self.store.read_obj_log_lines()?;
+        let cursor = lines.len();
+        if since <= cursor {
+            lines.drain(..since);
+        }
+        let mut told = HashSet::new();
+        lines.retain(|oid| told.insert(oid.clone()));
+        if lines.len() > 256 {
+            let stored: HashSet<_> = self.store.list_oids(None)?.into_iter().collect();
+            lines.retain(|oid| stored.contains(oid));
+        } else {
+            let mut there = Vec::with_capacity(lines.len());
+            for oid in lines {
+                if self.has(&oid)? {
+                    there.push(oid);
+                }
+            }
+            lines = there;
+        }
+        Ok((lines, cursor))
+    }
+
+    /// Whether an object is stored. Nothing is stored under what is not an oid.
+    fn has(&self, oid: &str) -> Result<bool, StoreError> {
+        match is_oid(oid) {
+            true => self.store.has(oid),
+            false => Ok(false),
+        }
+    }
+
+    /// `GET /sync`
+    pub fn sync(&self, since: usize) -> Result<Answer, Answer> {
+        let (oids, cursor) = self.since(since)?;
+        Ok(Answer::ok(json!({ "oids": oids, "cursor": cursor })))
+    }
+
+    /// `GET /events`, without the waiting. Also tells whether there is any news.
+    pub fn events(&self, since: usize) -> Result<(Answer, bool), Answer> {
+        let (oids, cursor) = self.since(since)?;
+        let news = !oids.is_empty();
+        let refs = self.store.list_refs()?;
+        let body = json!({ "cursor": cursor, "oids": oids, "refs": refs });
+        Ok((Answer::ok(body), news))
+    }
+
+    /// `GET /objects/:oid`
+    pub fn object(&self, oid: &str) -> Result<Answer, Answer> {
+        Ok(match self.find(oid)? {
+            Some(object) => Answer::ok(Json::from(&object)),
+            None => Answer::not_found(),
+        })
+    }
+
+    fn find(&self, oid: &str) -> Result<Option<Value>, StoreError> {
+        if !self.has(oid)? {
+            return Ok(None);
+        }
+        match self.store.get(oid) {
+            Ok(object) => Ok(Some(object)),
+            Err(StoreError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `POST /objects/fetch`
+    pub fn fetch(&self, body: &[u8]) -> Result<Answer, Answer> {
+        let Asked { oids, count } = asked(body)?;
+        if count > FETCH_OIDS {
+            return Err(Answer::too_large("fetchOids", FETCH_OIDS));
+        }
+        let mut objects = Vec::new();
+        let mut bytes = 0;
+        for oid in &oids {
+            let Some(object) = self.find(oid)? else {
+                continue;
+            };
+            let object = Json::from(&object);
+            bytes += object.to_string().len();
+            objects.push(object);
+            // Checked after adding one: an answer without any would look like no progress.
+            if bytes >= FETCH_BYTES {
+                break;
+            }
+        }
+        let truncated = bytes >= FETCH_BYTES;
+        Ok(Answer::ok(
+            json!({ "objects": objects, "truncated": truncated }),
+        ))
+    }
+
+    /// `GET /refs`
+    pub fn refs(&self) -> Result<Answer, Answer> {
+        Ok(Answer::ok(json!({ "refs": self.store.list_refs()? })))
+    }
+
+    /// `GET /landed`
+    pub fn landed(&self) -> Result<Answer, Answer> {
+        Ok(Answer::ok(json!({ "landed": self.landed_names()? })))
+    }
+
+    fn landed_names(&self) -> Result<BTreeSet<String>, Answer> {
+        let Some(oid) = self.store.get_ref(LANDED)? else {
+            return Ok(BTreeSet::new());
+        };
+        let blob = self.store.get(&oid)?;
+        let data = base64::decode_lenient(blob.str_field("data").unwrap_or_default());
+        // An error, not an empty set: the next write would make that the set.
+        serde_json::from_slice(&data).map_err(|e| {
+            crate::log("error", format_args!("{LANDED} points at {oid}: {e}"));
+            Answer::error(500, "the set of landed workspaces cannot be read")
+        })
+    }
+
+    // ── writing ─────────────────────────────────────────────────────────────────────────────
+
+    /// `POST /landed`: add names to the set.
+    pub fn land(&self, sender: &Sender, body: &[u8]) -> Result<Answer, Answer> {
+        if sender.role(&self.members()?) < Some(Role::Proposer) {
+            return Err(Answer::error(403, READ_ONLY));
+        }
+        let shape = || Answer::error(400, "landed requires { workspaces: string[] }");
+        let body = parse(body)?;
+        let Some(Value::Arr(names)) = body.get("workspaces") else {
+            return Err(shape());
+        };
+        if names.len() > LANDED_NAMES {
+            return Err(Answer::too_large("landedNames", LANDED_NAMES));
+        }
+        let mut landed = self.landed_names()?;
+        let before = landed.len();
+        for name in names {
+            let name = name.as_str().ok_or_else(shape)?;
+            if name.len() > LANDED_NAME_BYTES {
+                return Err(Answer::too_large("landedNameBytes", LANDED_NAME_BYTES));
+            }
+            landed.insert(name.to_owned());
+        }
+        if landed.len() > LANDED_TOTAL {
+            return Err(Answer::too_large("landedTotal", LANDED_TOTAL));
+        }
+        if landed.len() > before {
+            let blob = json!({
+                "type": "blob",
+                "data": base64::encode(json!(landed).to_string().as_bytes()),
+                "encoding": "base64",
+            });
+            let oid = self.store.put(&blob.into())?;
+            self.store.set_ref(LANDED, &oid)?;
+            self.wake();
+        }
+        Ok(Answer::ok(json!({ "landed": landed })))
+    }
+
+    /// `POST /objects`
+    pub fn put(&self, sender: &Sender, body: &[u8]) -> Result<Answer, Answer> {
+        let object = parse(body)?;
+        match self.store_all(sender, vec![object])?.pop().flatten() {
+            Some(Ok(oid)) => Ok(Answer::ok(json!({ "oid": oid }))),
+            Some(Err(r)) => Err(Answer::error(r.status, r.reason)),
+            None => Err(Answer::error(500, "no verdict")),
+        }
+    }
+
+    /// `POST /objects/batch`
+    pub fn batch(&self, sender: &Sender, body: &[u8]) -> Result<Answer, Answer> {
+        let Value::Obj(mut body) = parse(body)? else {
+            return Err(Answer::error(400, "batch requires { objects: [...] }"));
+        };
+        let Some(Value::Arr(objects)) = body.remove("objects") else {
+            return Err(Answer::error(400, "batch requires { objects: [...] }"));
+        };
+        if objects.len() > BATCH_OBJECTS {
+            return Err(Answer::too_large("batchObjects", BATCH_OBJECTS));
+        }
+        let verdicts = self.store_all(sender, objects)?;
+        let results: Vec<_> = verdicts
+            .into_iter()
+            .map(|v| match v {
+                Some(Ok(oid)) => json!({ "oid": oid, "status": "stored" }),
+                Some(Err(r)) => json!({ "oid": null, "status": "rejected", "reason": r.reason }),
+                None => json!({ "oid": null, "status": "rejected", "reason": "no verdict" }),
+            })
+            .collect();
+        Ok(Answer::ok(json!({ "results": results })))
+    }
+
+    /// Check objects one by one, and store those that pass. Memberships come first, as they
+    /// decide who may send the rest.
+    fn store_all(&self, sender: &Sender, objects: Vec<Value>) -> Result<Verdicts, Answer> {
+        let mut verdicts: Verdicts = objects.iter().map(|_| None).collect();
+        let mut seen = HashSet::new();
+        let mut copies = 0;
+        let is_membership = |o: &Value| o.str_field("type") == Some("membership");
+        let (first, rest): (Vec<_>, Vec<_>) = objects
+            .into_iter()
+            .enumerate()
+            .partition(|(_, o)| is_membership(o));
+        for group in [first, rest] {
+            if group.is_empty() {
+                continue;
+            }
+            let members = self.members()?;
+            let role = sender.role(&members);
+            let mut accepted = Vec::new();
+            for (at, object) in group {
+                match self.check(&members, role, object, &mut seen) {
+                    Ok((oid, object)) => {
+                        copies += usize::from(self.is_other_copy(&oid, &object)?);
+                        accepted.push((at, object));
+                    }
+                    Err(refusal) => verdicts[at] = Some(Err(refusal)),
+                }
+            }
+            if copies > OTHER_COPIES {
+                return Err(Answer::too_large("otherCopies", OTHER_COPIES));
+            }
+            self.store_checked(sender, accepted, copies > 0, &mut verdicts)?;
+        }
+        Ok(verdicts)
+    }
+
+    fn store_checked(
+        &self,
+        sender: &Sender,
+        accepted: Vec<(usize, Value)>,
+        copies: bool,
+        verdicts: &mut Verdicts,
+    ) -> Result<(), Answer> {
+        if accepted.is_empty() {
+            return Ok(());
+        }
+        if copies {
+            self.count_copies(&sender.actor)?;
+        }
+        let (at, objects): (Vec<_>, Vec<_>) = accepted.into_iter().unzip();
+        let stored = self.store.put_many(&objects);
+        // Also after an error, as some may be stored.
+        self.wake();
+        for (at, put) in at.into_iter().zip(stored?) {
+            verdicts[at] = Some(match put.unreadable {
+                false => Ok(put.oid),
+                true => refuse(409, format!("the stored copy of {} is damaged", put.oid)),
+            });
+        }
+        if objects
+            .iter()
+            .any(|o| o.str_field("type") == Some("membership"))
+        {
+            self.point_at_members(&self.members()?)?;
+            self.wake();
+        }
+        Ok(())
+    }
+
+    /// Whether an object is stored with another signature, or cannot be read.
+    fn is_other_copy(&self, oid: &str, object: &Value) -> Result<bool, StoreError> {
+        match self.find(oid) {
+            Ok(old) => Ok(old.is_some_and(|old| old.get("sig") != object.get("sig"))),
+            Err(StoreError::Corrupt { .. }) => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Comparing copies is expensive, so an account may ask for it only so often.
+    fn count_copies(&self, actor: &str) -> Result<(), Answer> {
+        const MINUTE: Duration = Duration::from_secs(60);
+        let mut copies = lock(&self.copies);
+        copies.retain(|_, times| {
+            times.retain(|t| t.elapsed() < MINUTE);
+            !times.is_empty()
+        });
+        let times = copies.entry(actor.to_owned()).or_default();
+        if times.len() >= OTHER_COPIES_PER_MINUTE {
+            let reason = "too many requests with objects that are stored with another signature";
+            return Err(Answer::again(429, reason, 60));
+        }
+        times.push_back(Instant::now());
+        Ok(())
+    }
+
+    /// Whether this sender may store this object. Returns its oid, and it without the claimed one.
+    fn check(
+        &self,
+        members: &Members,
+        role: Option<Role>,
+        object: Value,
+        seen: &mut HashSet<String>,
+    ) -> Result<(String, Value), Refusal> {
+        let (Value::Obj(mut map), Some(role)) = (object, role) else {
+            return match role {
+                None => refuse(403, "the sender is not a member any more"),
+                Some(_) => refuse(400, "object must have a string `type`"),
+            };
+        };
+        if role < Role::Proposer {
+            return refuse(403, READ_ONLY);
+        }
+        let Some(kind) = map.get("type").and_then(Value::as_str).map(str::to_owned) else {
+            return refuse(400, "object must have a string `type`");
+        };
+        if !is_type(&kind) {
+            return refuse(
+                400,
+                "a `type` is 1 to 64 lowercase letters, digits, `_` and `-`",
+            );
+        }
+        map.remove("oid");
+        let oid = address(&kind, &map).or_else(|e| refuse(400, e))?;
+        let object = Value::Obj(map);
+        authorize(members, &self.roots, role, &kind, &object)?;
+        if !seen.insert(oid.clone()) {
+            return refuse(400, "the request holds this object twice");
+        }
+        Ok((oid, object))
+    }
+}
+
+const READ_ONLY: &str = "role reader may not write";
+
+fn address(kind: &str, map: &Map) -> Result<String, String> {
+    let object = Value::Obj(map.clone());
+    assert_interop_safe(&object, kind).map_err(|e| e.to_string())?;
+    compute_oid(kind, map).map_err(|e| e.to_string())
+}
+
+/// Whether an object may be stored: some count only with the signature of a member who may make
+/// them, and are refused without it. The others change nothing by being there.
+fn authorize(
+    members: &Members,
+    roots: &[PublicKey],
+    sender: Role,
+    kind: &str,
+    object: &Value,
+) -> Result<(), Refusal> {
+    let actor = |field| object.get(field).and_then(|a| a.str_field("id"));
+    let by = || object.str_field("by");
+    let (signers, least) = match kind {
+        "operation" => (vec![actor("actor")], Role::Proposer),
+        "evidence" => (vec![actor("producedBy")], Role::Proposer),
+        "decision" => (vec![actor("decidedBy")], Role::Reviewer),
+        "approval" | "promotion" => (vec![by()], Role::Reviewer),
+        "override" => (vec![by()], Role::Admin),
+        "release" => {
+            let Some(Value::Arr(names)) = object.get("signedBy") else {
+                return refuse(400, "a release needs a list `signedBy`");
+            };
+            if names.len() > SIGNED_BY {
+                return refuse(413, format!("signedBy exceeds {SIGNED_BY}"));
+            }
+            let names: BTreeSet<_> = names.iter().map(Value::as_str).collect();
+            (names.into_iter().collect(), Role::Proposer)
+        }
+        "membership" => {
+            if sender < Role::Admin {
+                return refuse(403, "only an admin or a root may send memberships");
+            }
+            if !is_endorsed(roots, object) {
+                return refuse(403, "no root key of this server signed this membership");
+            }
+            if !is_usable(object) {
+                return refuse(
+                    400,
+                    "a membership needs an actorId, a role and a usable key",
+                );
+            }
+            return Ok(());
+        }
+        "protection" | "policy" if sender < Role::Admin => {
+            return refuse(403, format!("only an admin may send a {kind}"));
+        }
+        "integration" => {
+            return refuse(
+                403,
+                "integration objects are authored by the integration queue; they cannot be pushed",
+            );
+        }
+        "redaction" => return refuse(403, "redaction propagation is not served yet"),
+        _ => return Ok(()),
+    };
+    let Some((oid, sig)) = signature(kind, object) else {
+        return refuse(403, "object is unsigned");
+    };
+    let role = signers
+        .into_iter()
+        .flatten()
+        .filter_map(|who| members.role(who, |key| key.verify(&oid, sig)))
+        .max();
+    match role {
+        None => refuse(403, "object is not signed by the member it names"),
+        Some(r) if r < least => refuse(403, format!("role {r:?} is below {least:?}")),
+        Some(_) => Ok(()),
+    }
+}
+
+fn parse(body: &[u8]) -> Result<Value, Answer> {
+    std::str::from_utf8(body)
+        .ok()
+        .and_then(|text| Value::from_json(text).ok())
+        .ok_or_else(|| Answer::error(400, "invalid JSON"))
+}
+
+/// The body of `POST /objects/fetch`.
+#[derive(Deserialize)]
+struct Fetch {
+    oids: Asked,
+}
+
+/// The oids that a fetch asks for: only what can be an oid, and no more than are allowed.
+#[derive(Default)]
+struct Asked {
+    oids: Vec<String>,
+    /// How long the list was.
+    count: usize,
+}
+
+impl<'de> Deserialize<'de> for Asked {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        from.deserialize_seq(AskedVisitor)
+    }
+}
+
+struct AskedVisitor;
+
+impl<'de> Visitor<'de> for AskedVisitor {
+    type Value = Asked;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a list of oids")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Asked, A::Error> {
+        let mut asked = Asked::default();
+        while let Some(Item(oid)) = list.next_element()? {
+            asked.count += 1;
+            asked.oids.extend(oid.filter(|_| asked.count <= FETCH_OIDS));
+        }
+        Ok(asked)
+    }
+}
+
+/// An oid, or nothing for all else that may be in a list.
+struct Item(Option<String>);
+
+impl<'de> Deserialize<'de> for Item {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        from.deserialize_any(ItemVisitor)
+    }
+}
+
+struct ItemVisitor;
+
+impl<'de> Visitor<'de> for ItemVisitor {
+    type Value = Item;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("anything")
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<Item, E> {
+        Ok(Item(is_oid(text).then(|| text.to_owned())))
+    }
+
+    fn visit_unit<E>(self) -> Result<Item, E> {
+        Ok(Item(None))
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Item, E> {
+        Ok(Item(None))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Item, E> {
+        Ok(Item(None))
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Item, E> {
+        Ok(Item(None))
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Item, E> {
+        Ok(Item(None))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, list: A) -> Result<Item, A::Error> {
+        IgnoredAny.visit_seq(list).map(|_| Item(None))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Item, A::Error> {
+        IgnoredAny.visit_map(map).map(|_| Item(None))
+    }
+}
+
+fn asked(body: &[u8]) -> Result<Asked, Answer> {
+    match serde_json::from_slice::<Fetch>(body) {
+        Ok(fetch) if body.trim_ascii_start().starts_with(b"{") => Ok(fetch.oids),
+        Err(e) if !e.is_data() => Err(Answer::error(400, "invalid JSON")),
+        _ => Err(Answer::error(400, "fetch requires { oids: [...] }")),
+    }
+}
+
+fn is_type(kind: &str) -> bool {
+    let is_word = |b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-');
+    (1..=64).contains(&kind.len()) && kind.bytes().all(is_word)
+}
+
+/// Whether `oid` is a type, `_`, and 32 lowercase hex digits.
+fn is_oid(oid: &str) -> bool {
+    oid.rsplit_once('_').is_some_and(|(kind, hex)| {
+        let is_hex = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+        is_type(kind) && hex.len() == 32 && hex.bytes().all(is_hex)
+    })
+}
