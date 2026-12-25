@@ -1330,6 +1330,8 @@ mod tests {
         let revs: HashSet<_> = revs.collect();
         let rev = "\"4370101608d7998056667f4fcdafa421ab9cf7be\" }";
         assert_eq!((pins.len(), revs, RULES), (5, [rev].into(), 4));
+        // What `avcs-repo` counts for a name.
+        assert_eq!(crate::limits::OPERATION_DEP_BYTES, 96);
     }
 
     #[test]
