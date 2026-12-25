@@ -1,5 +1,6 @@
 //! The server over HTTP, on a new data directory each time.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -1499,4 +1500,77 @@ fn a_repository_is_served_again_with_its_pack_from_a_backup() {
         let r = s.post("human:a", &a, "/objects", &intent("x"));
         assert_eq!(r.status, 200, "{name}");
     }
+}
+
+/// The order in the README, under "Repair a damaged pack".
+#[test]
+fn a_repository_is_built_anew_from_the_objects_of_its_members() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let gone = s.enlist("human:g", "proposer");
+    let admin = s.enlist("human:c", "admin");
+    let stays = s.enlist("human:a", "proposer");
+    let secret = blob("secret");
+    let rest = [
+        signed(operation("human:g", 1), "human:g", &gone),
+        signed(operation("human:a", 2), "human:a", &stays),
+        secret.clone(),
+    ];
+    let redactions = [redaction(&oid(&secret), "r", "human:c", &admin)];
+    let revocations = [
+        revocation("human:g", &gone, "proposer", &s.root),
+        revocation("human:c", &admin, "admin", &s.root),
+    ];
+    let memberships = [
+        membership("human:g", &gone, "proposer", &s.root),
+        membership("human:c", &admin, "admin", &s.root),
+        membership("human:a", &stays, "proposer", &s.root),
+    ];
+    let steps = [&memberships[..], &rest, &redactions, &revocations];
+    let send = |s: &Server| {
+        for objects in steps {
+            let r = s.post(
+                "root",
+                &s.root,
+                "/objects/batch",
+                &json!({ "objects": objects }),
+            );
+            assert_eq!(r.status, 200, "{}", r.body);
+            for (result, object) in r.body["results"].as_array().unwrap().iter().zip(objects) {
+                assert_eq!(result["status"], "stored", "{result} {object}");
+            }
+            let last = objects[0] == revocations[0];
+            assert!(last || r.body.get("unappliedRedactions").is_none());
+        }
+    };
+    send(&s);
+    let root = s.root.clone();
+    drop(s);
+
+    let old = data.path().join("acme/web");
+    let named: BTreeSet<_> = ObjectStore::new(&old)
+        .read_obj_log_lines()
+        .unwrap()
+        .into_iter()
+        .collect();
+    let second = TempDir::new().unwrap();
+    let s = start_as(second.path(), root.clone(), ReadAccess::Public);
+    send(&s);
+    drop(s);
+    fs::rename(&old, data.path().join("damaged")).unwrap();
+    fs::rename(second.path().join("acme/web"), &old).unwrap();
+
+    let s = start_as(data.path(), root, ReadAccess::Public);
+    let have: Vec<String> = serde_json::from_value(s.get("/have").body).unwrap();
+    assert_eq!(have.into_iter().collect::<BTreeSet<_>>(), named);
+    let get = |o: &Json| s.get(&format!("/objects/{}", oid(o))).body;
+    assert_eq!(get(&rest[0])["sig"], rest[0]["sig"]);
+    assert_eq!(get(&secret)["redacted"], true);
+    let write = |who: &str, key: &Keypair| s.post(who, key, "/objects", &intent("x")).status;
+    assert_eq!(write("human:g", &gone), 401);
+    assert_eq!(write("human:c", &admin), 401);
+    assert_eq!(write("human:a", &stays), 200);
+    // The original does not come back by being sent once more.
+    assert_eq!(s.post("human:a", &stays, "/objects", &secret).status, 200);
+    assert_eq!(get(&secret)["redacted"], true);
 }
