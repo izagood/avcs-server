@@ -15,8 +15,8 @@ use avcs_core::identity::{Keypair, PublicKey, generate_keypair, sign_message};
 use avcs_core::{Value, compute_oid, sha256_hex};
 use avcs_server::config::ReadAccess;
 use avcs_server::limits::{
-    ASKING, BODY_TIME, PACK_BYTES, PLACE_TIME, READING, RECEIVING, SENDING, SIG_ALG_BYTES,
-    SIG_BYTES, SIG_KEY_ID_BYTES, STOP_TIME, STORING, WAITING, WRITING,
+    ASKING, BODY_TIME, FETCH_OIDS, PACK_BYTES, PLACE_TIME, READING, SENDING, SIG_ALG_BYTES,
+    SIG_BYTES, SIG_KEY_ID_BYTES, STOP_TIME, STORING, UNPROVEN, WAITING, WRITING,
 };
 use avcs_server::repos::Repos;
 use avcs_store::ObjectStore;
@@ -376,11 +376,15 @@ impl Server {
     fn write_from(&self, address: &str, repo: &str, body: &Json) -> String {
         let body = body.to_string();
         let auth = credential("root", &self.root, "POST", repo, "/objects", &body);
-        let length = body.len();
-        let request = format!(
-            "POST {repo}/objects HTTP/1.1\r\nauthorization: {auth}\r\ncontent-length: {length}\r\n\r\n{body}"
-        );
-        self.status_from(address, &request)
+        self.status_from(address, &write(repo, &auth, "", &body))
+    }
+
+    /// The same with the hash of the body before it.
+    fn write_with_hash(&self, address: &str, repo: &str, body: &Json) -> String {
+        let body = body.to_string();
+        let auth = credential("root", &self.root, "POST", repo, "/objects", &body);
+        let hash = hash_header(&sha256_hex(&body));
+        self.status_from(address, &write(repo, &auth, &hash, &body))
     }
 
     fn status_from(&self, address: &str, request: &str) -> String {
@@ -396,6 +400,119 @@ impl Server {
         assert!(status != "503" || head.contains("retry-after: "));
         status
     }
+}
+
+/// A request to write `body`, with more headers.
+fn write(repo: &str, auth: &str, more: &str, body: &str) -> String {
+    let length = body.len();
+    format!(
+        "POST {repo}/objects HTTP/1.1\r\nauthorization: {auth}\r\n{more}content-length: {length}\r\n\r\n{body}"
+    )
+}
+
+fn hash_header(hash: &str) -> String {
+    format!("avcs-content-sha256: {hash}\r\n")
+}
+
+/// A request without its body.
+fn head(request: &str) -> &str {
+    &request[..request.find("\r\n\r\n").unwrap() + 4]
+}
+
+#[test]
+fn a_write_may_tell_the_hash_of_its_body_first() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let reader = s.enlist("human:r", "reader");
+    let body = intent("x").to_string();
+    let hash = hash_header(&sha256_hex(&body));
+    let auth = |who, key: &Keypair| credential(who, key, "POST", REPO, "/objects", &body);
+    let begin = Instant::now();
+    // Who may write is known before the body, and a credential is good for one request.
+    let whole = write(REPO, &auth("human:a", &a), &hash, &body);
+    assert_eq!(s.status_from("1.1.1.1", &whole), "200");
+    assert_eq!(s.status_from("1.1.1.1", head(&whole)), "401");
+    let other = write(REPO, &auth("human:a", &reader), &hash, &body);
+    assert_eq!(s.status_from("1.1.1.1", head(&other)), "401");
+    let reads = write(REPO, &auth("human:r", &reader), &hash, &body);
+    assert_eq!(s.status_from("1.1.1.1", head(&reads)), "403");
+    // Nor does it help to leave the hash out after that, or to add it later.
+    let unsaid = whole.replace(&hash, "");
+    assert_eq!(s.status_from("1.1.1.1", &unsaid), "401");
+    // The hash has to be the one that is signed, and that of the body.
+    let wrong = hash_header(&sha256_hex("y"));
+    let unsigned = write(REPO, &auth("human:a", &a), &wrong, &body);
+    assert_eq!(s.status_from("1.1.1.1", head(&unsigned)), "401");
+    let swapped = write(REPO, &auth("human:a", &a), &hash, &intent("y").to_string());
+    assert_eq!(s.status_from("1.1.1.1", &swapped), "400");
+    assert_eq!(
+        s.get(&format!("/objects/{}", oid(&intent("y")))).status,
+        404
+    );
+    for bad in [
+        hash_header(""),
+        hash_header(&sha256_hex(&body).to_uppercase()),
+        hash.repeat(2),
+    ] {
+        let bad = write(REPO, &auth("human:a", &a), &bad, &body);
+        assert_eq!(s.status_from("1.1.1.1", head(&bad)), "400");
+    }
+    assert!(begin.elapsed() < BODY_TIME);
+}
+
+#[test]
+fn a_key_that_is_revoked_before_the_body_is_there_writes_nothing() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let body = intent("x").to_string();
+    let auth = credential("human:a", &a, "POST", REPO, "/objects", &body);
+    let whole = write(REPO, &auth, &hash_header(&sha256_hex(&body)), &body);
+    let mut slow = s.begin("1.1.1.1", head(&whole));
+    thread::sleep(Duration::from_millis(300));
+    let r = revocation("human:a", &a, "proposer", &s.root);
+    assert_eq!(s.write_with_hash("2.2.2.2", REPO, &r), "200");
+    slow.write_all(body.as_bytes()).unwrap();
+    let mut status = [0; 12];
+    slow.read_exact(&mut status).unwrap();
+    assert_eq!(&status, b"HTTP/1.1 403");
+}
+
+#[test]
+fn writes_that_tell_the_hash_of_their_body_have_places_of_their_own() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let m = membership("human:a", &a, "proposer", &s.root);
+    assert_eq!(s.write_with_hash("9.9.9.9", "/acme/other", &m), "200");
+    let mut slow = Vec::new();
+    for n in 0..UNPROVEN.total {
+        let address = format!("1.1.1.{}", n / UNPROVEN.address);
+        let repo = [REPO, "/acme/other"][n % 2];
+        let auth = credential("human:a", &a, "POST", repo, "/objects", "{}");
+        slow.push(s.begin(&address, head(&write(repo, &auth, "", "{}"))));
+    }
+    thread::sleep(Duration::from_millis(300));
+    let begin = Instant::now();
+    assert_eq!(s.write_with_hash("2.2.2.2", REPO, &intent("x")), "200");
+    assert!(begin.elapsed() < PLACE_TIME);
+    drop(slow);
+    assert_eq!(s.write_from("2.2.2.2", REPO, &intent("y")), "200");
+}
+
+#[test]
+fn the_longest_list_of_oids_fits_into_a_fetch() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    s.enlist("human:a", "proposer");
+    let ask = |n| {
+        let oids = vec![format!("integration_{}", "0".repeat(32)); n];
+        let body = json!({ "oids": oids }).to_string();
+        s.send("POST", "/acme/web/objects/fetch", None, &body)
+    };
+    assert_eq!(ask(FETCH_OIDS).status, 200);
+    assert_eq!(ask(FETCH_OIDS + 1).body["limit"], "fetchOids");
 }
 
 const FETCH: &str = "POST /acme/web/objects/fetch HTTP/1.1\r\ncontent-length: 11\r\n\r\n";
@@ -427,7 +544,7 @@ fn bodies_that_need_no_login_leave_places_for_writes() {
     let m = membership("human:a", &a, "proposer", &s.root);
     assert_eq!(s.write_from("9.9.9.9", "/acme/other", &m), "200");
     let mut slow = Vec::new();
-    for n in 0..RECEIVING.total.max(ASKING.total) {
+    for n in 0..UNPROVEN.total.max(ASKING.total) {
         let address = format!("1.1.1.{}", n / ASKING.address);
         // No repository has all the places either.
         let to = ["web", "other"][n % 2];

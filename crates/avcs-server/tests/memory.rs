@@ -68,6 +68,8 @@ fn the_number_of_arenas_is_set_unless_the_operator_did() {
         (None, Some("2")),
         (Some((ARENAS, "7")), Some("7")),
         (Some(("GLIBC_TUNABLES", TUNED)), None),
+        // It starts itself again only once, whatever came of it.
+        (Some(("AVCS_SERVER_STARTED_AGAIN", "1")), None),
     ];
     for (set, expected) in cases {
         let dir = TempDir::new().unwrap();

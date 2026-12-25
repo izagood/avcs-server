@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use avcs_core::sha256_hex;
 use axum::body::{Body, Bytes, HttpBody, to_bytes};
 use axum::extract::Request;
-use axum::http::{Method, Response, header};
+use axum::http::{HeaderMap, Method, Response, header};
 use hyper::body::{Frame, SizeHint};
 use serde_json::{Value as Json, json};
 use tokio::net::TcpListener;
@@ -23,7 +24,7 @@ use crate::config::ReadAccess;
 use crate::connection::{self, Doubt, Network, client};
 use crate::limits::{
     ASKING, BODY_BYTES, BODY_PLACE_TIME, BODY_RATE, BODY_TIME, FETCH_BODY_BYTES, PLACE_TIME,
-    READING, RECEIVING, SENDING, SMALL_ANSWER, STORING, WAITING, WAKE_TIME, WRITING,
+    READING, RECEIVING, SENDING, SMALL_ANSWER, STORING, UNPROVEN, WAITING, WAKE_TIME, WRITING,
 };
 use crate::members::Members;
 use crate::places::{Key, Place, Places, Turns};
@@ -34,6 +35,9 @@ use crate::repos::{Found, Repos, is_name};
 const PROTOCOL: u32 = 5;
 /// The version of the merge that goes with the objects.
 const MATERIALIZER: &str = "avcs-text3/0.4.0";
+/// The SHA-256 of the body of a write, in lowercase hex, as the credential signs it. With it the
+/// server knows who sends a body before the body is there.
+const BODY_HASH: &str = "avcs-content-sha256";
 /// How many peers the log names for each [`Doubt`], as anybody can cause some of them.
 const TOLD: usize = 16;
 /// Long enough for a place that is free, and too short to wait for one.
@@ -45,6 +49,7 @@ struct Server {
     proxies: Vec<Network>,
     nonces: Mutex<Nonces>,
     receiving: Places,
+    unproven: Places,
     asking: Places,
     writing: Places,
     storing: Turns,
@@ -92,6 +97,7 @@ pub async fn serve(
         proxies,
         nonces: Mutex::default(),
         receiving: Places::new(RECEIVING),
+        unproven: Places::new(UNPROVEN),
         asking: Places::new(ASKING),
         writing: Places::new(WRITING),
         storing: Turns::new(STORING),
@@ -298,7 +304,7 @@ impl Server {
                     let request = Signed {
                         method: method.as_str(),
                         path: &path,
-                        body: bytes,
+                        hash: &sha256_hex(bytes),
                     };
                     server.sender(repo.as_deref(), &credential, request)?;
                 }
@@ -419,7 +425,7 @@ impl Server {
                 let request = Signed {
                     method: "GET",
                     path: "/version",
-                    body: &[],
+                    hash: &sha256_hex([]),
                 };
                 match server.sender(Some(&repo), &credential, request) {
                     Ok(_) => Ok(Some(repo.state()?)),
@@ -458,6 +464,27 @@ impl Server {
         authenticate(&members, roots, credential, request, &self.nonces, now())
     }
 
+    /// The same for a write with a body of this hash. The sender may write, as far as is known
+    /// without a repository.
+    fn writer(
+        &self,
+        repo: Option<&Repo>,
+        credential: &Credential,
+        path: &str,
+        hash: &str,
+    ) -> Result<Sender, Answer> {
+        let request = Signed {
+            method: "POST",
+            path,
+            hash,
+        };
+        let sender = self.sender(repo, credential, request)?;
+        if let Some(repo) = repo {
+            sender.may_write(repo)?;
+        }
+        Ok(sender)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn write(
         self: &Arc<Self>,
@@ -465,31 +492,53 @@ impl Server {
         name: String,
         path: String,
         auth: Option<String>,
-        headers: &axum::http::HeaderMap,
+        headers: &HeaderMap,
         body: Body,
         found: Found,
     ) -> Result<Answer, Answer> {
         // Before the body is read, which costs memory.
         let credential = credential(auth.as_deref(), &name)?;
-        let body = receive(&self.receiving, way, headers, body, BODY_BYTES).await?;
+        let hash = body_hash(headers)?;
         let repo = match found {
             Found::Open(repo) => Some(repo),
             _ => None,
         };
+        let known = match hash {
+            Some(hash) => {
+                let (server, repo) = (self.clone(), repo.clone());
+                let (credential, path) = (credential.clone(), path.clone());
+                let admit = move || {
+                    let sender = server.writer(repo.as_deref(), &credential, &path, &hash)?;
+                    Ok((sender, hash))
+                };
+                // This spends the credential, so it is good for one place only.
+                Some(blocking(admit).await?)
+            }
+            None => None,
+        };
+        let places = match known {
+            Some(_) => &self.receiving,
+            None => &self.unproven,
+        };
+        let body = receive(places, way, headers, body, BODY_BYTES).await?;
         let server = self.clone();
         let key = Key::Repo(name.clone());
         let (sender, repo, path, body) = blocking(move || {
-            let request = Signed {
-                method: "POST",
-                path: &path,
-                body: &body.bytes,
+            let hash = sha256_hex(&body.bytes);
+            let sender = match known {
+                Some((sender, claimed)) if claimed == hash => sender,
+                Some(_) => {
+                    let reason = format!("the body is not the one that {BODY_HASH} tells");
+                    return Err(Answer::error(400, reason));
+                }
+                None => server.writer(repo.as_deref(), &credential, &path, &hash)?,
             };
-            let sender = server.sender(repo.as_deref(), &credential, request)?;
             // Without members, only a root gets here.
             let repo = match repo {
                 Some(repo) => repo,
                 None => server.create(&name)?,
             };
+            // Also when that was so before the body, as the key may be revoked since.
             sender.may_write(&repo)?;
             Ok((sender, repo, path, body))
         })
@@ -577,7 +626,7 @@ impl Server {
 async fn receive(
     places: &Places,
     way: &Way,
-    headers: &axum::http::HeaderMap,
+    headers: &HeaderMap,
     body: Body,
     max: usize,
 ) -> Result<Received, Answer> {
@@ -599,6 +648,24 @@ async fn receive(
         }),
         // Either too long or cut off; whoever cut it off does not read this.
         Ok(Err(_)) => Err(Answer::too_large("bodyBytes", max)),
+    }
+}
+
+/// What a client says that the hash of its body is.
+fn body_hash(headers: &HeaderMap) -> Result<Option<String>, Answer> {
+    let mut all = headers.get_all(BODY_HASH).iter();
+    let Some(hash) = all.next() else {
+        return Ok(None);
+    };
+    let is_hex = |b: &u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    let hash = hash.to_str().ok();
+    let hash = hash.filter(|h| h.len() == 64 && h.as_bytes().iter().all(is_hex));
+    match (hash, all.next()) {
+        (Some(hash), None) => Ok(Some(hash.to_owned())),
+        _ => {
+            let reason = format!("{BODY_HASH} has to be one SHA-256 in lowercase hex");
+            Err(Answer::error(400, reason))
+        }
     }
 }
 

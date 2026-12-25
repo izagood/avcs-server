@@ -53,6 +53,11 @@ with the signature of a member it names, whose role allows it. Another member ma
 A `sig`, on whatever object, holds `keyId`, `alg` and `sig` and nothing else, each a string of at most 256,
 32 and 128 bytes. A blob has none.
 
+**The hash of a body**: a write may say in `AVCS-Content-SHA256` what its body will be: the SHA-256 in
+lowercase hex, the same that the credential signs. The server then checks who sends it before it
+receives the body, and gives it a place that only writes with this header use. A body with another
+hash is refused with 400. Without the header, a write works as before.
+
 **Redactions** need the signature of an admin. The server applies them when everything in the request
 is stored, and again at each start. One request may hold 128. A stored redaction has no effect while
 no admin of now signed it, as after the key of that admin was revoked: the log names it, answers to
@@ -73,7 +78,7 @@ Over a limit the answer is 413 with its name in `limit`; the values are in
 [`limits.rs`](./src/limits.rs). `503` and `429` carry `Retry-After`. One key can sign 10,000 requests in
 five minutes.
 
-Receiving the bodies of writes, receiving those of `/objects/fetch`, writing, reading, sending large
+Receiving the bodies of writes with and without `AVCS-Content-SHA256`, receiving those of `/objects/fetch`, writing, reading, sending large
 answers and waiting for `/events` each have their own places: so many in all, for each address and for
 each repository. A request waits up to five seconds for one, or eight before its body is read, and then
 gets a 503. A read whose answer has no room yet gives its place to others while it waits. `bodyMemory` limits the memory that a parsed
@@ -117,6 +122,9 @@ a proxy that is not named sends no header at all.
 - **Memory**: on Linux with glibc, the server sets `MALLOC_ARENA_MAX=2` for itself and starts itself once
   more with it, as the same process. If you set that, or `glibc.malloc.arena_max` in `GLIBC_TUNABLES`,
   your value stays. If the log warns that this failed, set `MALLOC_ARENA_MAX=2` in its environment.
+  Do not give the program file capabilities, setuid or setgid: glibc then ignores the setting, and the log
+  says that it has no effect. For a low port, use the proxy. `AVCS_SERVER_STARTED_AGAIN` is how the
+  server remembers that it has done this; do not set it.
 - **Start**: before it listens, the server cleans up after a killed one and checks every repository.
   After a crash this can take over 70 seconds, and longer with much data. Set the start timeout of
   your supervisor accordingly.
@@ -158,7 +166,11 @@ missing can also show as `cleaning up failed`. The other repositories go on.
       those that it cannot confirm.
    4. If there is a revocation of a key but no membership without `revokedAt`, let the root sign a new
       membership for this key, with the role it had. It goes with the first step below.
-   5. Let the root send them to the same `<org>/<repo>`, in this order, each step complete before the
+   5. Look for each `redaction_` that the old `.avcs/objlog` names and that nobody has. What it redacted are
+      the blobs in the old `.avcs/objects` whose `redactionOid` names it. Let an admin sign a new redaction
+      for each of them, or the redacted content can come back from a clone. It goes with the redactions
+      below.
+   6. Let the root send them to the same `<org>/<repo>`, in this order, each step complete before the
       next:
       1. the memberships **without** `revokedAt`,
       2. everything else but redactions,

@@ -1,7 +1,7 @@
 //! Places for what takes memory or time: so many in all, and so many for each address and each
 //! repository, so that one of them cannot take what the others need.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -134,7 +134,8 @@ pub struct Turns {
 }
 
 /// How often others may go first in a repository while someone waits for a share of its address.
-/// After that the repository waits too, so that everybody has a turn at some time.
+/// After that one share of the address is kept for them, so that everybody has a turn at some
+/// time. The repository goes on: only what the same address sent later has to wait.
 const PASSES: usize = 8;
 
 #[derive(Debug, Default)]
@@ -205,15 +206,16 @@ impl Turns {
 impl Queue {
     /// Give turns to all who can have one now.
     fn give(&mut self, share: Share) {
-        let mut kept: Vec<Key> = Vec::new();
+        // Addresses of which one share is for somebody further ahead.
+        let mut kept: HashSet<Key> = HashSet::new();
         let mut i = 0;
         while self.total < share.total && i < self.waiting.len() {
             let w = &self.waiting[i];
             let free = |key, most| self.taken.get(key).is_none_or(|n| *n < most);
-            let repo = free(&w.repo, share.repo) && !kept.contains(&w.repo);
-            if !repo || !free(&w.address, share.address) {
-                if repo && w.passed >= PASSES {
-                    kept.push(w.repo.clone());
+            let address = share.address - usize::from(kept.contains(&w.address));
+            if !free(&w.repo, share.repo) || !free(&w.address, address) {
+                if w.passed >= PASSES {
+                    kept.insert(w.address.clone());
                 }
                 i += 1;
                 continue;
@@ -250,7 +252,7 @@ impl Drop for Turn {
                 }
             }
         }
-        // Also when a wish is gone: a repository may have waited for it.
+        // Also when a wish is gone: a share may have been kept for it.
         queue.give(self.share);
     }
 }
@@ -353,10 +355,47 @@ mod tests {
         for _ in 0..PASSES {
             drop(soon(take(2, "a")).await.unwrap());
         }
-        assert!(soon(take(2, "a")).await.is_none());
+        // The others go on in the repository, and the next share of the address is for it, even
+        // when the repository is not free at that moment.
+        let a = soon(take(2, "a")).await.unwrap();
+        let mut later = Box::pin(take(1, "z"));
+        assert!(timeout(Duration::ZERO, &mut later).await.is_err());
         drop(x);
-        drop(waiting.await.unwrap());
-        drop(soon(take(2, "a")).await.unwrap());
+        assert!(soon(&mut later).await.is_none());
+        drop(soon(take(3, "z")).await.unwrap());
+        drop(a);
+        let waited = soon(waiting).await.unwrap();
+        assert!(soon(&mut later).await.is_none(), "both shares are used");
+        drop(waited);
+        drop(soon(later).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_address_keeps_one_share_and_not_more() {
+        let turns = Turns::new(ONE_EACH);
+        let take = |a, r| turns.take(from(a), to(r));
+        let x = soon(take(1, "x")).await.unwrap();
+        let y = soon(take(1, "y")).await.unwrap();
+        let mut waiting = Vec::new();
+        for repo in ["a", "b"] {
+            let mut turn = Box::pin(take(1, repo));
+            assert!(timeout(Duration::ZERO, &mut turn).await.is_err());
+            waiting.push(turn);
+            for _ in 0..PASSES {
+                drop(soon(take(2, repo)).await.unwrap());
+            }
+        }
+        // Both have to wait for others now, and the address goes on elsewhere.
+        let a = soon(take(2, "a")).await.unwrap();
+        let b = soon(take(3, "b")).await.unwrap();
+        drop((x, y));
+        for _ in 0..PASSES {
+            drop(soon(take(1, "c")).await.unwrap());
+        }
+        drop((a, b));
+        for turn in waiting {
+            drop(soon(turn).await.unwrap());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

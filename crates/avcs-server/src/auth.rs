@@ -38,8 +38,8 @@ pub struct Signed<'a> {
     pub method: &'a str,
     /// The path below the repository, as sent.
     pub path: &'a str,
-    /// The body.
-    pub body: &'a [u8],
+    /// The SHA-256 of the body, in lowercase hex.
+    pub hash: &'a str,
 }
 
 fn field<'h>(header: &'h str, name: &str) -> Option<&'h str> {
@@ -98,8 +98,7 @@ impl Credential {
 
     /// Whether `key` signed this request, and that it is for this repository.
     pub fn is_signed_by(&self, key: &PublicKey, request: Signed<'_>) -> bool {
-        let Signed { method, path, body } = request;
-        let hash = sha256_hex(body);
+        let Signed { method, path, hash } = request;
         let message = format!("{method}\n{path}\n{}\n{}\n{hash}", self.ts, self.nonce);
         key.verify(&message, &self.sig)
             && key.verify(&format!("{message}\n{}", self.scope), &self.bsig)
