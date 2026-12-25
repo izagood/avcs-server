@@ -19,7 +19,7 @@ AVCS_SERVER_ROOT_KEYS=./root.pem cargo run --release
 | `AVCS_SERVER_DATA` | `./data` | Data root: one store per `<org>/<repo>` |
 | `HOST` | `127.0.0.1` | IP address to listen on |
 | `PORT` | `8420` | Port |
-| `AVCS_SERVER_PROXIES` | unset | Addresses or networks of your reverse proxies, such as `127.0.0.1,10.0.0.0/8` |
+| `AVCS_SERVER_PROXIES` | unset | Addresses of your reverse proxies, such as `127.0.0.1,10.0.3.7`; see [below](#reverse-proxy) |
 | `AVCS_SERVER_PACK_AFTER` | `1000` | Pack a repository with this many loose objects. `0`: never |
 | `AVCS_SERVER_READ` | `public` | `public`: everybody reads without a login. `members`: reads need the credential of a member, too |
 
@@ -40,7 +40,7 @@ open mode.
   was killed, it can be answered with 503 for about 30 seconds, like any write. Send it again until it is
   stored.
 - What a member did before a revocation stays. `GET /unconfirmed` lists the objects that are signed only
-  with revoked keys, and `/version` counts them (`unconfirmedObjects`); it takes about a minute after
+  with revoked keys, and `/version` counts them for members (`unconfirmedObjects`); it takes about a minute after
   the revocation until they are there. If somebody has a copy that another key signed, have them send
   exactly these objects again: it takes the place of the old one and is told to everybody. Clients do
   not do that by themselves, as they skip what the server has.
@@ -53,12 +53,16 @@ with the signature of a member it names, whose role allows it. Another member ma
 **Redactions** need the signature of an admin. The server applies them when everything in the request
 is stored, and again at each start. One request may hold 128. A stored redaction has no effect while
 no admin of now signed it, as after the key of that admin was revoked: the log names it, answers to
-writes list it in `unappliedRedactions`, and `/version` tells how many there are. What it redacted
+writes list it in `unappliedRedactions`, and `/version` tells members how many there are. What it redacted
 before stays redacted.
 
 **Changing the root key**: memberships and revocations signed with the old one have no effect any
 more. Sign them again with the new one, *revocations first*, or list both keys in the file.
-`/version` tells how many are left (`unverifiedMemberships`), and the log names them at the start.
+`/version` tells members how many are left (`unverifiedMemberships`), and the log names them at the start.
+
+**`/version`** tells everybody what the server can do. With the credential of a member or a root it also
+tells how the repository is: `packFailed`, `tooLargeToPack`, `unappliedRedactions`, `unconfirmedObjects`
+and `unverifiedMemberships`, always all of them. If they are missing, the credential did not count.
 
 ## Limits
 
@@ -68,7 +72,8 @@ five minutes.
 
 Receiving bodies, writing, reading, sending large answers and waiting for `/events` each have their own
 places: so many in all, for each address and for each repository. A request waits up to five seconds for
-one, or eight before its body is read, and then gets a 503. `bodyMemory` limits the memory that a parsed
+one, or eight before its body is read, and then gets a 503. A read whose answer has no room yet gives its
+place to others while it waits. `bodyMemory` limits the memory that a parsed
 body takes, by an estimate: a full body of file content or of oids is below it. A client that sends or
 takes data too slowly is cut off. When the server is told to stop, requests have ten seconds to finish.
 
@@ -84,6 +89,22 @@ Name the proxy in `AVCS_SERVER_PROXIES`. The limits then count for the last addr
 not one of your proxies. From any other peer the header is ignored. Without the setting, all clients behind
 the proxy share the limits of one address. IPv6 addresses count by their first 64 bits.
 
+**Name only the proxies**, each by its address. Do not name a network such as `10.0.0.0/8` that clients can
+be in as well: whatever has an address in it is believed, and can choose the address it counts for. If the
+address of a proxy changes, give it a fixed one, or a small network of its own that nothing else can join.
+
+The server warns in the log, once for each peer, when the settings do not seem to fit:
+
+| The log says | What to do |
+|---|---|
+| a peer *says that it is a proxy* | If it is yours, add its address to `AVCS_SERVER_PROXIES` |
+| a proxy *sends no X-Forwarded-For* | Let the proxy append the address of the client |
+| it *does not end with an address* | Let the proxy append the address alone, without a port |
+| it *names only addresses in AVCS_SERVER_PROXIES* | Take out networks that clients are in |
+
+Look for these after every change of the proxy. Requests for `/healthz` cause none. Nothing is said if
+a proxy that is not named sends no header at all.
+
 ## Operation
 
 - **Disk**: the data directory needs hard links and an atomic swap of two files. The server checks
@@ -98,7 +119,8 @@ the proxy share the limits of one address. IPv6 addresses count by their first 6
   choose between two copies of an object can get a 503 if it waits for more than ten seconds. If
   packing fails, the log says why, `/version` says `packFailed`, and it is tried again after ten
   minutes. If the server is killed on the way, the next start puts things right and says so. More than
-  256 MiB of loose objects are not packed, as they would have to fit into memory.
+  256 MiB of loose objects are not packed, as they would have to fit into memory: the log and `/version`
+  (`tooLargeToPack`) say so. The repository is served as before, but each object stays a file of its own.
 - **Damage**: a repository with damaged or foreign files answers 503 and the log says what was found.
   The others are served. Make a copy of it before you repair anything.
 - **Repositories of other programs**: only repositories that this server made are opened, which

@@ -206,6 +206,17 @@ impl Repo {
         lock(&self.unapplied).clone()
     }
 
+    /// How the repository is, for `/version`: what an operator or a member may have to look after.
+    pub(crate) fn state(&self) -> Result<Json, StoreError> {
+        Ok(json!({
+            "packFailed": self.pack_failed(),
+            "tooLargeToPack": self.too_large_to_pack(),
+            "unappliedRedactions": self.unapplied_redactions().len(),
+            "unconfirmedObjects": self.unconfirmed().len(),
+            "unverifiedMemberships": self.members()?.unverified.len(),
+        }))
+    }
+
     /// For the log.
     pub(crate) fn name(&self) -> std::path::Display<'_> {
         let avcs = self.store.root();
@@ -935,4 +946,51 @@ fn is_oid(oid: &str) -> bool {
         let is_hex = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
         is_type(kind) && hex.len() == 32 && hex.bytes().all(is_hex)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn repo(dir: &std::path::Path) -> Repo {
+        let store = ObjectStore::new(dir);
+        store.init().unwrap();
+        Repo::new(store, Vec::new()).unwrap()
+    }
+
+    #[test]
+    fn who_asks_the_same_of_the_same_repository_shares_the_answer() {
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [one, other] = dirs.each_ref().map(|d| repo(d.path()));
+        let found = Cell::new(0);
+        let large = "x".repeat(SMALL_ANSWER + 1);
+        let ask = |repo: &Repo, ask, text: &str| {
+            let find = || {
+                found.set(found.get() + 1);
+                Ok((Answer::text(text.to_owned()), true))
+            };
+            let (answer, news) = repo.shared(ask, find).unwrap();
+            assert!(news);
+            (answer.body, found.replace(0))
+        };
+        assert_eq!(ask(&one, Ask::Sync(1), "a"), ("a".into(), 1));
+        assert_eq!(ask(&one, Ask::Sync(1), "b"), ("a".into(), 0));
+        // Not with another question, nor with another repository.
+        assert_eq!(ask(&one, Ask::Sync(2), "c"), ("c".into(), 1));
+        assert_eq!(ask(&one, Ask::Events(1), "d"), ("d".into(), 1));
+        assert_eq!(ask(&other, Ask::Sync(1), "e"), ("e".into(), 1));
+        // Not after a write, by this server or by another process.
+        one.wake();
+        assert_eq!(ask(&one, Ask::Sync(1), "f"), ("f".into(), 1));
+        let blob = json!({ "type": "blob", "data": "eA==", "encoding": "base64" });
+        one.store.put(&blob.into()).unwrap();
+        assert_eq!(ask(&one, Ask::Sync(1), "g"), ("g".into(), 1));
+        // A large one only for as long as somebody has it.
+        let (held, count) = ask(&one, Ask::Have, &large);
+        assert_eq!((held.len(), count), (large.len(), 1));
+        assert_eq!(ask(&one, Ask::Have, "h").1, 0);
+        drop(held);
+        assert_eq!(ask(&one, Ask::Have, "h"), ("h".into(), 1));
+    }
 }

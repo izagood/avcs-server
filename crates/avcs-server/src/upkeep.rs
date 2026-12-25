@@ -28,6 +28,8 @@ pub(crate) struct Upkeep {
     seen: Option<u64>,
     /// When the last pack failed, if it did.
     failed: Option<Instant>,
+    /// Whether the last look found more loose objects than can be packed at once.
+    too_large: bool,
     /// The revocations at the last look for unconfirmed objects.
     revoked: Vec<String>,
     /// Objects whose stored copy is not signed by a member of now.
@@ -49,6 +51,11 @@ impl Repo {
         lock(&self.upkeep).failed.is_some()
     }
 
+    /// Whether packing waits for an operator, as there are too many bytes of loose objects.
+    pub fn too_large_to_pack(&self) -> bool {
+        lock(&self.upkeep).too_large
+    }
+
     /// The objects whose stored copy was signed with a key that is revoked by now. They stay, as
     /// what a member did before stays; a copy that another key signed takes their place.
     pub fn unconfirmed(&self) -> Arc<Vec<String>> {
@@ -64,15 +71,20 @@ impl Repo {
             (upkeep.failed.map_or(news, |at| at.elapsed() >= AGAIN), news)
         };
         if let Some(after) = after.filter(|_| due) {
+            let mut too_large = false;
             match self.loose() {
                 Ok((count, _)) if count < after => {}
-                Ok((count, bytes)) if bytes > PACK_BYTES => crate::log(
-                    "warning",
-                    format_args!("{name}: {count} loose objects are too large to pack at once"),
-                ),
+                Ok((count, bytes)) if bytes > PACK_BYTES => {
+                    too_large = true;
+                    crate::log(
+                        "warning",
+                        format_args!("{name}: {count} loose objects are too large to pack at once"),
+                    );
+                }
                 Ok(_) => _ = self.pack(name),
                 Err(e) => crate::log("error", format_args!("{name}: {e}")),
             }
+            lock(&self.upkeep).too_large = too_large;
         }
         if let Err(e) = news.then(|| self.look_for_unconfirmed(name)).transpose() {
             crate::log("error", format_args!("{name}: {e}"));

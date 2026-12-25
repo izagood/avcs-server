@@ -1,9 +1,9 @@
 //! The axum binding: from HTTP to the functions of [`Repo`], and back.
 
+use std::collections::HashSet;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -12,7 +12,7 @@ use axum::body::{Body, Bytes, HttpBody, to_bytes};
 use axum::extract::Request;
 use axum::http::{Method, Response, header};
 use hyper::body::{Frame, SizeHint};
-use serde_json::json;
+use serde_json::{Value as Json, json};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 use tokio::time::timeout;
@@ -20,20 +20,24 @@ use tokio::time::timeout;
 use crate::answer::Answer;
 use crate::auth::{Credential, Nonces, Signed, now};
 use crate::config::ReadAccess;
-use crate::connection::{self, Network, client};
+use crate::connection::{self, Doubt, Network, client};
 use crate::limits::{
     BODY_BYTES, BODY_PLACE_TIME, BODY_RATE, BODY_TIME, FETCH_BODY_BYTES, PLACE_TIME, READING,
     RECEIVING, SENDING, SMALL_ANSWER, STORING, WAITING, WAKE_TIME, WRITING,
 };
 use crate::members::Members;
 use crate::places::{Key, Place, Places};
-use crate::repo::{Repo, Sender, asked, authenticate};
+use crate::repo::{Repo, Sender, asked, authenticate, lock};
 use crate::repos::{Found, Repos, is_name};
 
 /// The version of the protocol.
 const PROTOCOL: u32 = 5;
 /// The version of the merge that goes with the objects.
 const MATERIALIZER: &str = "avcs-text3/0.4.0";
+/// How many peers the log names for each [`Doubt`], as anybody can cause some of them.
+const TOLD: usize = 16;
+/// Long enough for a place that is free, and too short to wait for one.
+const NOW: Duration = Duration::from_millis(1);
 
 struct Server {
     repos: Arc<Repos>,
@@ -47,8 +51,8 @@ struct Server {
     sending: Places,
     waiting: Places,
     stopping: watch::Receiver<bool>,
-    /// Whether it was said that a proxy is there which the settings do not name.
-    told: AtomicBool,
+    /// What was said already about the settings of proxies.
+    told: Mutex<HashSet<(Doubt, IpAddr)>>,
 }
 
 /// A body, with its place among those that are received at once.
@@ -93,7 +97,7 @@ pub async fn serve(
         sending: Places::new(SENDING),
         waiting: Places::new(WAITING),
         stopping: stopping.clone(),
-        told: AtomicBool::new(false),
+        told: Mutex::default(),
     });
     tokio::spawn(async move {
         stop.await;
@@ -107,31 +111,22 @@ pub async fn serve(
 }
 
 async fn handle(server: Arc<Server>, peer: SocketAddr, request: Request) -> Response<Body> {
-    let address = client(peer.ip(), request.headers(), &server.proxies);
-    let forwarded = request.headers().contains_key("x-forwarded-for");
-    if forwarded && server.proxies.is_empty() && !server.told.swap(true, Ordering::Relaxed) {
-        crate::log(
-            "warning",
-            format_args!(
-                "{} says that it is a proxy. If it is yours, name it in AVCS_SERVER_PROXIES: \
-                 until then all its clients share the limits of one address",
-                peer.ip()
-            ),
-        );
+    let (address, doubt) = client(peer.ip(), request.headers(), &server.proxies);
+    // Whoever looks whether the server is up may do so directly.
+    if let Some(doubt) = doubt.filter(|_| !is_health(request.uri().path())) {
+        server.tell(doubt, peer.ip());
     }
     let answer = server.clone().route(Key::Address(address), request).await;
-    // Large answers are counted until they are sent, and so is the work of finding them until
-    // there is room.
+    // Large answers are counted until they are sent.
     let (answer, place) = match answer {
-        Ok((answer, _)) if answer.body.len() <= SMALL_ANSWER => (answer, None),
-        Ok((answer, found)) => {
-            let kib = answer.body.len().div_ceil(1024);
-            let keys = found.way.keys();
-            match server.sending.take(&keys, kib, PLACE_TIME).await {
-                Some(place) => (answer, Some(place)),
+        Ok((answer, Out { room: None, way })) if answer.body.len() > SMALL_ANSWER => {
+            let keys = way.keys();
+            match server.sending.take(&keys, kib(&answer), PLACE_TIME).await {
+                Some(room) => (answer, Some(room)),
                 None => (busy(), None),
             }
         }
+        Ok((answer, out)) => (answer, out.room),
         Err(refusal) => (refusal, None),
     };
     let mut response = Response::builder()
@@ -179,14 +174,17 @@ impl HttpBody for Sending {
     }
 }
 
-/// How an answer was found: its way, and the place of the work, which is held until there is
-/// room to send it.
-struct Work {
+/// The way of an answer, and the room to send it if it has that already.
+struct Out {
     way: Way,
-    _place: Option<Place>,
+    room: Option<Place>,
 }
 
-type Routed = Result<(Answer, Work), Answer>;
+type Routed = Result<(Answer, Out), Answer>;
+
+fn kib(answer: &Answer) -> usize {
+    answer.body.len().div_ceil(1024)
+}
 
 fn busy() -> Answer {
     Answer::again(503, "too many requests at once", 1)
@@ -223,10 +221,10 @@ impl Server {
             repo: None,
         };
         let small = |answer, way| {
-            let _place = None;
-            Ok((answer, Work { way, _place }))
+            let room = None;
+            Ok((answer, Out { way, room }))
         };
-        if get && matches!(raw_path.as_str(), "/healthz" | "/health") {
+        if get && is_health(&raw_path) {
             return small(Answer::ok(json!({ "ok": true })), way);
         }
         let segments: Vec<_> = raw_path.split('/').filter(|s| !s.is_empty()).collect();
@@ -250,7 +248,7 @@ impl Server {
         }
 
         if get && path == "/version" {
-            return small(self.version(found).await?, way);
+            return small(self.version(found, auth, &name).await?, way);
         }
         if matches!(found, Found::Closed) {
             return Err(Answer::error(503, "this repository needs its operator"));
@@ -322,35 +320,76 @@ impl Server {
             };
             return small(Answer::ok(empty), way);
         };
-        self.look(way, PLACE_TIME, move || match (path.as_str(), oid) {
+        let read = move || match (path.as_str(), &oid) {
             ("/have", _) => repo.have(),
             ("/sync", _) => repo.sync(since),
             ("/refs", _) => repo.refs(),
             ("/landed", _) => repo.landed(),
             ("/unconfirmed", _) => repo.unconfirmed_oids(),
             ("/objects/fetch", _) if fetches => repo.fetch(&oids),
-            (_, Some(oid)) => repo.object(&oid),
+            (_, Some(oid)) => repo.object(oid),
             _ => Err(Answer::not_found()),
-        })
-        .await
+        };
+        let read = move || Ok((read()?, false));
+        let ((answer, _), room) = self.look(&way, PLACE_TIME, read).await?;
+        Ok((answer, Out { way, room }))
     }
 
-    /// Read something from a repository, when there is a place.
-    async fn look<T: Send + 'static>(
+    /// Read something from a repository, when there is a place, and take the room to send it if
+    /// it is large. `read` also tells whether there is news.
+    ///
+    /// Who has to wait for room does so without a place among those who read, and without the
+    /// answer: that is read again. So whoever leaves answers unsent stands in nobody's way here.
+    async fn look(
         &self,
-        way: Way,
+        way: &Way,
         wait: Duration,
-        read: impl FnOnce() -> Result<T, Answer> + Send + 'static,
-    ) -> Result<(T, Work), Answer> {
-        let place = self.reading.take(&way.keys(), 1, wait).await;
-        let place = place.ok_or_else(busy)?;
-        // Moved in and out again: it is taken until the work is done, also when the client leaves.
-        let (found, place) = blocking(move || Ok((read()?, place))).await?;
-        let _place = Some(place);
-        Ok((found, Work { way, _place }))
+        read: impl Fn() -> Result<(Answer, bool), Answer> + Send + Sync + 'static,
+    ) -> Result<((Answer, bool), Option<Place>), Answer> {
+        let keys = way.keys();
+        let read = Arc::new(read);
+        let mut kept: Option<(usize, Place)> = None;
+        loop {
+            let place = self.reading.take(&keys, 1, wait).await;
+            let place = place.ok_or_else(busy)?;
+            let read = read.clone();
+            // Moved in and out again: it is taken until the work is done, also when the client
+            // leaves.
+            let (found, place) = blocking(move || Ok((read()?, place))).await?;
+            if found.0.body.len() <= SMALL_ANSWER {
+                return Ok((found, None));
+            }
+            let need = kib(&found.0);
+            let again = kept.is_some();
+            let room = match kept.take() {
+                Some((n, room)) if n >= need => Some(room),
+                smaller => {
+                    drop(smaller);
+                    self.sending.take(&keys, need, NOW).await
+                }
+            };
+            if room.is_some() {
+                return Ok((found, room));
+            }
+            if again {
+                return Err(busy());
+            }
+            drop((found, place));
+            // A little more, as it may have grown until it is read again.
+            let n = need + need / 8;
+            let room = self.sending.take(&keys, n, PLACE_TIME).await;
+            kept = Some((n, room.ok_or_else(busy)?));
+        }
     }
 
-    async fn version(&self, found: Found) -> Result<Answer, Answer> {
+    /// `GET /version`. Everybody learns what the server can do, and only members how the
+    /// repository is.
+    async fn version(
+        self: &Arc<Self>,
+        found: Found,
+        auth: Option<String>,
+        name: &str,
+    ) -> Result<Answer, Answer> {
         let mut body = json!({
             "name": "avcs-server",
             "protocol": PROTOCOL,
@@ -363,24 +402,36 @@ impl Server {
             "batchMaxBytes": BODY_BYTES,
             "reduced": false,
         });
-        if let Found::Open(repo) = found {
-            let unapplied = repo.unapplied_redactions().len();
-            let unconfirmed = repo.unconfirmed().len();
-            if unconfirmed > 0 {
-                body["unconfirmedObjects"] = unconfirmed.into();
-            }
-            if repo.pack_failed() {
-                body["packFailed"] = true.into();
-            }
-            let members = blocking(move || Ok(repo.members()?)).await?;
-            if !members.unverified.is_empty() {
-                body["unverifiedMemberships"] = members.unverified.len().into();
-            }
-            if unapplied > 0 {
-                body["unappliedRedactions"] = unapplied.into();
+        // A credential that does not count is no error: a client asks this before all else.
+        let credential = credential(auth.as_deref(), name).ok();
+        if let (Found::Open(repo), Some(credential)) = (found, credential) {
+            let server = self.clone();
+            let state = blocking(move || {
+                let request = Signed {
+                    method: "GET",
+                    path: "/version",
+                    body: &[],
+                };
+                match server.sender(Some(&repo), &credential, request) {
+                    Ok(_) => Ok(Some(repo.state()?)),
+                    Err(e) if e.status == 500 => Err(e),
+                    Err(_) => Ok(None),
+                }
+            });
+            if let (Some(Json::Object(state)), Some(body)) = (state.await?, body.as_object_mut()) {
+                body.extend(state);
             }
         }
         Ok(Answer::ok(body))
+    }
+
+    /// Tell the operator, once for each peer, what looks wrong with the settings of a proxy.
+    fn tell(&self, doubt: Doubt, peer: IpAddr) {
+        let mut told = lock(&self.told);
+        let count = told.iter().filter(|(d, _)| *d == doubt).count();
+        if count < TOLD && told.insert((doubt, peer)) {
+            crate::log("warning", format_args!("{}", doubt.advice(peer)));
+        }
     }
 
     /// Who sent a request to `repo`, or to one that is not there yet.
@@ -499,8 +550,7 @@ impl Server {
     /// `GET /events`: answer when there is news, or after `wait` milliseconds.
     async fn events(&self, way: Way, repo: Option<Arc<Repo>>, since: usize, wait: u64) -> Routed {
         let wait = Duration::from_millis(wait.clamp(10, 120_000));
-        let now = Duration::from_millis(1);
-        let place = self.waiting.take(&way.keys(), 1, now).await;
+        let place = self.waiting.take(&way.keys(), 1, NOW).await;
         let _place =
             place.ok_or_else(|| Answer::again(503, "too many parked /events waiters", 5))?;
         let mut stopping = self.stopping.clone();
@@ -508,17 +558,20 @@ impl Server {
         let Some(repo) = repo else {
             _ = timeout(wait, stopped).await;
             let empty = Answer::ok(json!({ "cursor": 0, "oids": [], "refs": {} }));
-            return Ok((empty, Work { way, _place: None }));
+            return Ok((empty, Out { way, room: None }));
         };
         // Before looking, so that nothing is missed in between.
         let mut changes = repo.changes();
-        let look = |repo: Arc<Repo>, way, wait| self.look(way, wait, move || repo.events(since));
-        let ((answer, news), work) = look(repo.clone(), way.clone(), PLACE_TIME).await?;
+        let look = |wait| {
+            let repo = repo.clone();
+            self.look(&way, wait, move || repo.events(since))
+        };
+        let ((answer, news), room) = look(PLACE_TIME).await?;
         if news {
-            return Ok((answer, work));
+            return Ok((answer, Out { way, room }));
         }
-        // Nobody waits with a place among those who work.
-        drop(work);
+        // Nobody waits for news with room that others could use.
+        drop(room);
         let changed = async {
             tokio::select! {
                 _ = changes.changed() => {}
@@ -526,14 +579,18 @@ impl Server {
             }
         };
         match timeout(wait, changed).await {
-            Err(_) => Ok((answer, Work { way, _place: None })),
+            Err(_) => Ok((answer, Out { way, room: None })),
             Ok(()) => {
                 // Many are woken at once. Most of them get what the first one finds.
-                let ((answer, _), work) = look(repo, way, WAKE_TIME).await?;
-                Ok((answer, work))
+                let ((answer, _), room) = look(WAKE_TIME).await?;
+                Ok((answer, Out { way, room }))
             }
         }
     }
+}
+
+fn is_health(path: &str) -> bool {
+    matches!(path, "/healthz" | "/health")
 }
 
 fn credential(header: Option<&str>, name: &str) -> Result<Credential, Answer> {

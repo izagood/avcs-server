@@ -74,13 +74,62 @@ impl Network {
     }
 }
 
+/// What looks wrong with the settings of a proxy: the client behind it could not be told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Doubt {
+    /// `X-Forwarded-For` comes from a peer that the settings do not name.
+    Unnamed,
+    /// One of our proxies does not send `X-Forwarded-For`.
+    Missing,
+    /// It sends something that is not an address, such as one with a port.
+    Unreadable,
+    /// It sends nothing but addresses of our proxies.
+    OnlyProxies,
+}
+
+impl Doubt {
+    /// What to tell the operator about `peer`.
+    pub(crate) fn advice(self, peer: IpAddr) -> String {
+        let peer = peer.to_canonical();
+        let shared = "Until then its clients share the limits of one address";
+        match self {
+            Self::Unnamed => format!(
+                "{peer} says that it is a proxy, but AVCS_SERVER_PROXIES does not name it. If it \
+                 is yours, add this address. {shared}"
+            ),
+            Self::Missing => format!(
+                "the proxy {peer} sends no X-Forwarded-For. Let it append the address of the \
+                 client. {shared}"
+            ),
+            Self::Unreadable => format!(
+                "the proxy {peer} sends an X-Forwarded-For that does not end with an address. Let \
+                 it append the address alone, without a port. {shared}"
+            ),
+            Self::OnlyProxies => format!(
+                "the X-Forwarded-For from {peer} names only addresses in AVCS_SERVER_PROXIES. If \
+                 clients have such addresses, name only the proxies there. {shared}"
+            ),
+        }
+    }
+}
+
 /// The address that limits count for. The peer says so itself unless it is one of our own
 /// `proxies`: then it is the last address in `X-Forwarded-For` that is not one of them. What
 /// stands before that was sent by the client, which can write anything.
-pub fn client(peer: IpAddr, headers: &HeaderMap, proxies: &[Network]) -> IpAddr {
+///
+/// Also tells if that looks like a mistake in the settings.
+pub fn client(peer: IpAddr, headers: &HeaderMap, proxies: &[Network]) -> (IpAddr, Option<Doubt>) {
     let ours = |address| proxies.iter().any(|p| p.has(address));
     let mut found = peer;
-    if ours(peer) {
+    let mut doubt;
+    if !ours(peer) {
+        doubt = headers
+            .contains_key("x-forwarded-for")
+            .then_some(Doubt::Unnamed);
+    } else if !headers.contains_key("x-forwarded-for") {
+        doubt = Some(Doubt::Missing);
+    } else {
+        doubt = Some(Doubt::OnlyProxies);
         let lines: Vec<_> = headers.get_all("x-forwarded-for").iter().collect();
         let names = lines.iter().rev().flat_map(|line| {
             let line = line.to_str().unwrap_or("?");
@@ -88,19 +137,22 @@ pub fn client(peer: IpAddr, headers: &HeaderMap, proxies: &[Network]) -> IpAddr 
         });
         for name in names {
             let Ok(address) = name.trim().parse() else {
+                doubt = Some(Doubt::Unreadable);
                 break;
             };
             found = address;
             if !ours(address) {
+                doubt = None;
                 break;
             }
         }
     }
     // Who has one IPv6 address usually has all that begin like it.
-    match found.to_canonical() {
+    let found = match found.to_canonical() {
         IpAddr::V6(v6) => IpAddr::V6((v6.to_bits() >> 64 << 64).into()),
         v4 => v4,
-    }
+    };
+    (found, doubt)
 }
 
 /// A connection that ends with an error when the other side takes too little of what is sent.
@@ -171,7 +223,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
 
 /// Take connections and answer each request with `answer` until `stopping`. Then finish what is
 /// going on, for no longer than [`STOP_TIME`].
-pub(crate) async fn accept<F, A>(
+pub(crate) async fn accept<F, A>(listener: TcpListener, stopping: watch::Receiver<bool>, answer: F)
+where
+    F: Fn(SocketAddr, Request) -> A + Clone + Send + Sync + 'static,
+    A: Future<Output = Response<Body>> + Send + 'static,
+{
+    accept_up_to(CONNECTIONS, listener, stopping, answer).await;
+}
+
+/// [`accept`], with no more than `most` connections at once.
+async fn accept_up_to<F, A>(
+    most: usize,
     listener: TcpListener,
     mut stopping: watch::Receiver<bool>,
     answer: F,
@@ -179,7 +241,7 @@ pub(crate) async fn accept<F, A>(
     F: Fn(SocketAddr, Request) -> A + Clone + Send + Sync + 'static,
     A: Future<Output = Response<Body>> + Send + 'static,
 {
-    let places = Arc::new(Semaphore::new(CONNECTIONS));
+    let places = Arc::new(Semaphore::new(most));
     let mut open = JoinSet::new();
     loop {
         let next = async {
@@ -271,6 +333,39 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn no_more_connections_are_served_than_there_are_places_for() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopping) = watch::channel(false);
+        let answer = |_, _| async { Response::new(Body::empty()) };
+        let served = tokio::spawn(accept_up_to(2, listener, stopping, answer));
+        let ask = || async {
+            let mut s = TcpStream::connect(address).await.unwrap();
+            s.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n")
+                .await
+                .unwrap();
+            s
+        };
+        let is_answered = async |s: &mut TcpStream| {
+            let mut into = [0; 1024];
+            let read = s.read(&mut into);
+            matches!(timeout(Duration::from_millis(500), read).await, Ok(Ok(n)) if n > 0)
+        };
+        // Idle ones count, too.
+        let (mut one, mut two) = (ask().await, ask().await);
+        assert!(is_answered(&mut one).await && is_answered(&mut two).await);
+        let mut three = ask().await;
+        assert!(!is_answered(&mut three).await);
+        drop(one);
+        assert!(is_answered(&mut three).await);
+        drop((two, three));
+        stop.send(true).unwrap();
+        served.await.unwrap();
+    }
+
     #[test]
     fn only_our_proxies_tell_who_the_client_is() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
@@ -283,24 +378,77 @@ mod tests {
             client(ip(peer), &headers, &proxies)
         };
         let ours = ["127.0.0.1", "10.0.0.0/8"];
-        for (peer, lines, proxies, expected) in [
-            ("9.9.9.9", &["1.1.1.1"][..], &ours[..], "9.9.9.9"),
-            ("127.0.0.1", &["1.1.1.1"], &[], "127.0.0.1"),
-            ("127.0.0.1", &["1.1.1.1"], &ours, "1.1.1.1"),
-            ("127.0.0.1", &["6.6.6.6, 1.1.1.1"], &ours, "1.1.1.1"),
+        use Doubt::{Missing, OnlyProxies, Unnamed, Unreadable};
+        for (peer, lines, proxies, expected, doubt) in [
+            (
+                "9.9.9.9",
+                &["1.1.1.1"][..],
+                &ours[..],
+                "9.9.9.9",
+                Some(Unnamed),
+            ),
+            ("9.9.9.9", &[], &ours, "9.9.9.9", None),
+            ("127.0.0.1", &["1.1.1.1"], &[], "127.0.0.1", Some(Unnamed)),
+            ("127.0.0.1", &["1.1.1.1"], &ours, "1.1.1.1", None),
+            ("127.0.0.1", &["6.6.6.6, 1.1.1.1"], &ours, "1.1.1.1", None),
+            ("127.0.0.1", &["x:1, 1.1.1.1"], &ours, "1.1.1.1", None),
             (
                 "127.0.0.1",
                 &["6.6.6.6", "1.1.1.1, 10.1.2.3"],
                 &ours,
                 "1.1.1.1",
+                None,
             ),
-            ("127.0.0.1", &["1.1.1.1, x"], &ours, "127.0.0.1"),
-            ("127.0.0.1", &["1.1.1.1, x, 10.1.2.3"], &ours, "10.1.2.3"),
-            ("127.0.0.1", &[], &ours, "127.0.0.1"),
-            ("::ffff:10.0.0.1", &["::ffff:1.1.1.1"], &ours, "1.1.1.1"),
-            ("2001:db8::1:2:3:4", &[], &[], "2001:db8::"),
+            (
+                "127.0.0.1",
+                &["1.1.1.1, x"],
+                &ours,
+                "127.0.0.1",
+                Some(Unreadable),
+            ),
+            (
+                "127.0.0.1",
+                &["1.1.1.1:80"],
+                &ours,
+                "127.0.0.1",
+                Some(Unreadable),
+            ),
+            (
+                "127.0.0.1",
+                &["[2001:db8::1]:80"],
+                &ours,
+                "127.0.0.1",
+                Some(Unreadable),
+            ),
+            (
+                "127.0.0.1",
+                &["1.1.1.1, x, 10.1.2.3"],
+                &ours,
+                "10.1.2.3",
+                Some(Unreadable),
+            ),
+            (
+                "127.0.0.1",
+                &["10.1.2.3"],
+                &ours,
+                "10.1.2.3",
+                Some(OnlyProxies),
+            ),
+            ("127.0.0.1", &[], &ours, "127.0.0.1", Some(Missing)),
+            (
+                "::ffff:10.0.0.1",
+                &["::ffff:1.1.1.1"],
+                &ours,
+                "1.1.1.1",
+                None,
+            ),
+            ("2001:db8::1:2:3:4", &[], &[], "2001:db8::", None),
         ] {
-            assert_eq!(of(peer, lines, proxies), ip(expected), "{peer} {lines:?}");
+            assert_eq!(
+                of(peer, lines, proxies),
+                (ip(expected), doubt),
+                "{peer} {lines:?}"
+            );
         }
         for bad in ["", "x", "10.0.0.0/33", "10.0.0.0/x", "::/129"] {
             assert!(bad.parse::<Network>().is_err(), "{bad}");
