@@ -121,7 +121,8 @@ impl Server {
     /// `None` if the server does not answer.
     fn try_send(&self, method: &str, path: &str, auth: Option<&str>, body: &str) -> Option<Reply> {
         let mut s = TcpStream::connect(self.address).ok()?;
-        s.set_read_timeout(Some(Duration::from_secs(30))).ok()?;
+        // A write of many objects waits for the disk once for each.
+        s.set_read_timeout(Some(Duration::from_secs(120))).ok()?;
         let auth = auth
             .map(|a| format!("authorization: {a}\r\n"))
             .unwrap_or_default();
