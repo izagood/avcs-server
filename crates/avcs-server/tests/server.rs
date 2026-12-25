@@ -1,6 +1,6 @@
 //! The server over HTTP, on a new data directory each time.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -19,7 +19,7 @@ use avcs_server::limits::{
     SENDING, SIG_ALG_BYTES, SIG_BYTES, SIG_KEY_ID_BYTES, STOP_TIME, STORING, UNPROVEN, WAITING,
     WRITING,
 };
-use avcs_server::repos::{MARK, Repos, adopt};
+use avcs_server::repos::{Decisions, MARK, Repos};
 use avcs_store::ObjectStore;
 use serde_json::{Value as Json, json};
 use tempfile::TempDir;
@@ -53,7 +53,7 @@ struct Reply {
 
 fn start_as(data: &Path, root: Keypair, read: ReadAccess) -> Server {
     let roots = [PublicKey::from_pem(&root.public_key).unwrap()];
-    let repos = Arc::new(Repos::open(data, &roots).unwrap());
+    let repos = Arc::new(once_free(|| Repos::open(data, &roots)).unwrap());
     let served = repos.clone();
     let proxies = vec!["127.0.0.1".parse().unwrap()];
     let (stop, stopped) = oneshot::channel::<()>();
@@ -74,6 +74,20 @@ fn start_as(data: &Path, root: Keypair, read: ReadAccess) -> Server {
         repos: Some(repos),
         stop: Some(stop),
         thread: Some(thread),
+    }
+}
+
+/// Call `take`, and again for up to a second while the data directory is in use. Where another test
+/// starts a process, that has the locks of this one for a moment, also those given back meanwhile.
+fn once_free<T>(take: impl Fn() -> Result<T, String>) -> Result<T, String> {
+    let start = Instant::now();
+    loop {
+        match take() {
+            Err(e) if e.contains("another server") && start.elapsed() < Duration::from_secs(1) => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
     }
 }
 
@@ -1566,9 +1580,50 @@ fn other_program(data: &Path, objects: &[Json], pack: bool) {
     store.init().unwrap();
     let objects: Vec<Value> = objects.iter().map(|o| o.clone().into()).collect();
     store.put_many(&objects).unwrap();
+    for m in objects
+        .iter()
+        .filter(|o| o.str_field("type") == Some("membership"))
+    {
+        let actor = m.str_field("actorId").unwrap_or_default();
+        let oid = compute_oid("membership", m.as_obj().unwrap()).unwrap();
+        store.set_ref(&format!("member:{actor}"), &oid).unwrap();
+    }
     if pack {
         store.pack().unwrap();
     }
+}
+
+fn adopt(data: &TempDir, root: &Keypair, name: &str, decisions: Json) -> Result<(), String> {
+    let decisions = Decisions::parse(&decisions.to_string())?;
+    let roots = root_of(root);
+    once_free(|| avcs_server::repos::adopt(data.path(), &roots, name, &decisions))
+}
+
+fn unsigned(mut o: Json) -> Json {
+    o.as_object_mut().unwrap().remove("sig");
+    o
+}
+
+/// The refs and blobs of a repository.
+fn refs_and_blobs(repo: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = files(&repo.join(".avcs"));
+    files.retain(|path, _| {
+        let path = path.to_string_lossy();
+        path.contains("/refs/") || path.contains("/blob_")
+    });
+    files
+}
+
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        match path.is_dir() {
+            true => found.extend(files(&path)),
+            false => _ = found.insert(path.clone(), fs::read(path).unwrap()),
+        }
+    }
+    found
 }
 
 #[test]
@@ -1594,11 +1649,11 @@ fn a_repository_that_was_taken_over_is_read_and_written() {
         // Not by itself.
         let s = start_as(data.path(), root.clone(), ReadAccess::Public);
         assert_eq!(s.get("/have").status, 503);
-        let busy = adopt(data.path(), &root_of(&root), "acme/web", false);
+        let busy = adopt(&data, &root, "acme/web", json!({}));
         assert!(busy.unwrap_err().contains("another server"));
         drop(s);
         for _ in 0..2 {
-            adopt(data.path(), &root_of(&root), "acme/web", false).unwrap();
+            adopt(&data, &root, "acme/web", json!({})).unwrap();
         }
         let s = start_as(data.path(), root, ReadAccess::Public);
         assert_eq!(s_version(&s), false);
@@ -1638,7 +1693,7 @@ fn a_repository_that_does_not_pass_is_not_taken_over() {
     let file = file_of(&data.path().join("acme/web"), &oid(&intent("x")));
     let good = fs::read(&file).unwrap();
     damage(data.path(), &oid(&intent("x")));
-    let take = |name: &str| adopt(data.path(), &root_of(&root), name, false);
+    let take = |name: &str| adopt(&data, &root, name, json!({}));
     assert!(take("acme/web").unwrap_err().contains("damaged"));
     for name in ["acme/none", "acme", "../acme/web", "acme/web/x", "acme/.."] {
         assert!(take(name).is_err(), "{name}");
@@ -1656,31 +1711,296 @@ fn a_repository_that_does_not_pass_is_not_taken_over() {
 }
 
 #[test]
-fn a_revocation_that_no_root_signed_has_to_be_decided_about() {
+fn what_a_ref_does_not_name_is_settled_before_anything_changes() {
+    for pack in [false, true] {
+        let data = TempDir::new().unwrap();
+        let root = generate_keypair().unwrap();
+        let [old, new, lower, again, ended, fresh] = [(); 6].map(|()| generate_keypair().unwrap());
+        let blobs = ["one", "two", "three", "four"].map(blob);
+        let first = [
+            membership("human:o", &old, "admin", &root),
+            membership("human:l", &lower, "admin", &root),
+            membership("human:e", &ended, "admin", &root),
+        ];
+        let mut objects = first.to_vec();
+        objects.extend([
+            membership("human:o", &new, "admin", &root),
+            membership("human:l", &lower, "reader", &root),
+            unsigned(revocation("human:e", &ended, "admin", &root)),
+        ]);
+        objects.extend(blobs.clone());
+        objects.extend([
+            redaction(&oid(&blobs[0]), "r", "human:o", &old),
+            redaction(&oid(&blobs[1]), "r", "human:l", &lower),
+            redaction(&oid(&blobs[2]), "r", "human:e", &ended),
+            redaction(&oid(&blobs[3]), "r", "human:o", &new),
+        ]);
+        other_program(data.path(), &objects, pack);
+        let repo = data.path().join("acme/web");
+        let left = repo.join(".avcs/objects/00/x.json.tmp-1-1");
+        fs::create_dir_all(left.parent().unwrap()).unwrap();
+        fs::write(&left, "x").unwrap();
+        let before = files(&repo);
+        let why = adopt(&data, &root, "acme/web", json!({})).unwrap_err();
+        for (object, open) in [
+            (0, true),
+            (1, true),
+            (2, false),
+            (3, false),
+            (4, false),
+            (5, true),
+        ] {
+            assert_eq!(
+                why.contains(&oid(&objects[object])),
+                open,
+                "{object}: {why}"
+            );
+        }
+        assert_eq!(files(&repo), before);
+
+        let store = [
+            revocation("human:o", &old, "admin", &root),
+            revocation("human:l", &lower, "admin", &root),
+            membership("human:l", &again, "reader", &root),
+            revocation("human:e", &ended, "admin", &root),
+        ];
+        // One is missing.
+        let some = json!({ "store": store[..3] });
+        let why = adopt(&data, &root, "acme/web", some).unwrap_err();
+        assert!(why.contains("about 1 memberships"), "{why}");
+        assert_eq!(files(&repo), before);
+        // Refs and blobs change only once the mark is there.
+        let before = refs_and_blobs(&repo);
+        let in_the_way = repo.join(format!(".avcs/{MARK}.new"));
+        fs::create_dir(&in_the_way).unwrap();
+        adopt(&data, &root, "acme/web", json!({ "store": store })).unwrap_err();
+        assert_eq!(refs_and_blobs(&repo), before);
+        fs::remove_dir(&in_the_way).unwrap();
+        adopt(&data, &root, "acme/web", json!({ "store": store })).unwrap();
+        for n in 0..2 {
+            let s = start_as(data.path(), root.clone(), ReadAccess::Public);
+            let put = |who, key| {
+                s.post(who, key, "/objects", &intent(&format!("{n}")))
+                    .status
+            };
+            assert_eq!(put("human:o", &old), 401);
+            assert_eq!(put("human:o", &new), 200);
+            assert_eq!(put("human:l", &lower), 401);
+            assert_eq!(put("human:l", &again), 403);
+            assert_eq!(put("human:e", &ended), 401);
+            let redacted = blobs.each_ref().map(|b| {
+                let stored = s.get(&format!("/objects/{}", oid(b))).body;
+                stored["redacted"] == true
+            });
+            assert_eq!(redacted, [false, false, false, true]);
+            // Now an actor may have several keys, and that is no question at the next start.
+            let more = membership("human:o", &fresh, "proposer", &root);
+            assert_eq!(s.post("root", &root, "/objects", &more).status, 200);
+            assert_eq!(put("human:o", &fresh), 200);
+        }
+        adopt(&data, &root, "acme/web", json!({})).unwrap();
+    }
+}
+
+#[test]
+fn every_membership_is_decided_about_by_its_oid() {
+    for pack in [false, true] {
+        let data = TempDir::new().unwrap();
+        let root = generate_keypair().unwrap();
+        let names: Vec<_> = (0..26).map(|n| format!("human:{n}")).collect();
+        let keys: Vec<_> = names.iter().map(|_| generate_keypair().unwrap()).collect();
+        let mut objects = Vec::new();
+        for (name, key) in names.iter().zip(&keys) {
+            objects.push(membership(name, key, "proposer", &root));
+        }
+        let mut ended = Vec::new();
+        for (name, key) in names.iter().zip(&keys) {
+            ended.push(unsigned(revocation(name, key, "proposer", &root)));
+        }
+        objects.extend(ended.clone());
+        other_program(data.path(), &objects, pack);
+        let ended: Vec<_> = ended.iter().map(oid).collect();
+        let why = adopt(&data, &root, "acme/web", json!({})).unwrap_err();
+        assert!(ended.iter().all(|oid| why.contains(oid)), "{why}");
+        let some = json!({ "ignore": ended[..20] });
+        let why = adopt(&data, &root, "acme/web", some).unwrap_err();
+        for (n, oid) in ended.iter().enumerate() {
+            assert_eq!(why.contains(oid), n >= 20, "{why}");
+        }
+        let signed: Vec<_> = (20..26)
+            .map(|n| revocation(&names[n], &keys[n], "proposer", &root))
+            .collect();
+        let all = json!({ "ignore": ended[..20], "store": signed });
+        adopt(&data, &root, "acme/web", all).unwrap();
+        for _ in 0..2 {
+            let s = start_as(data.path(), root.clone(), ReadAccess::Public);
+            for (n, (name, key)) in names.iter().zip(&keys).enumerate() {
+                let status = s.post(name, key, "/objects", &intent(name)).status;
+                assert_eq!(status, if n < 20 { 200 } else { 401 }, "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_revocation_of_another_program_closes_a_repository_that_was_taken_over() {
+    for pack in [false, true] {
+        let data = TempDir::new().unwrap();
+        let root = generate_keypair().unwrap();
+        let [a, second] = [(); 2].map(|()| generate_keypair().unwrap());
+        let member = membership("human:a", &a, "admin", &root);
+        let one = blob("one");
+        other_program(data.path(), &[member, one.clone()], pack);
+        adopt(&data, &root, "acme/web", json!({})).unwrap();
+        let s = start_as(data.path(), root.clone(), ReadAccess::Public);
+        let other = membership("human:a", &second, "proposer", &root);
+        assert_eq!(s.post("root", &root, "/objects", &other).status, 200);
+        // While the server runs, the key does not count from then on.
+        let ended = unsigned(revocation("human:a", &a, "admin", &root));
+        let red = redaction(&oid(&one), "r", "human:a", &a);
+        other_program(data.path(), &[ended.clone(), red], pack);
+        assert_eq!(s.post("human:a", &a, "/objects", &intent("x")).status, 401);
+        drop(s);
+        let repo = data.path().join("acme/web");
+        let before = refs_and_blobs(&repo);
+        let s = start_as(data.path(), root.clone(), ReadAccess::Public);
+        assert_eq!(s.get("/have").status, 503);
+        drop(s);
+        assert_eq!(refs_and_blobs(&repo), before);
+        let why = adopt(&data, &root, "acme/web", json!({})).unwrap_err();
+        // The other key of the actor is not what the ref names, either.
+        assert!(
+            why.contains(&oid(&ended)) && why.contains(&oid(&other)),
+            "{why}"
+        );
+        let signed = revocation("human:a", &a, "admin", &root);
+        let decisions = json!({ "store": [signed], "count": [oid(&other)] });
+        adopt(&data, &root, "acme/web", decisions).unwrap();
+        let s = start_as(data.path(), root.clone(), ReadAccess::Public);
+        assert_eq!(s.post("human:a", &a, "/objects", &intent("x")).status, 401);
+        assert_eq!(
+            s.post("human:a", &second, "/objects", &intent("x")).status,
+            200
+        );
+        let stored = s.get(&format!("/objects/{}", oid(&one))).body;
+        assert_eq!(stored["data"], one["data"]);
+    }
+}
+
+#[test]
+fn members_without_a_ref_are_named_and_can_be_counted() {
     let data = TempDir::new().unwrap();
     let root = generate_keypair().unwrap();
-    let [a, b] = [(); 2].map(|()| generate_keypair().unwrap());
-    let mut ended = revocation("human:a", &a, "admin", &root);
-    ended.as_object_mut().unwrap().remove("sig");
-    // One for a key that does not count anyway is no matter.
-    let mut other = revocation("human:b", &b, "admin", &root);
-    other.as_object_mut().unwrap().remove("sig");
-    let member = membership("human:a", &a, "admin", &root);
-    other_program(data.path(), &[member, ended.clone(), other.clone()], false);
-    let take = |ignore| adopt(data.path(), &root_of(&root), "acme/web", ignore);
-    let why = take(false).unwrap_err();
+    let [a, b, c, d] = [(); 4].map(|()| generate_keypair().unwrap());
+    let members = [
+        membership("human:a", &a, "proposer", &root),
+        membership("human:b", &b, "proposer", &root),
+        membership("human:c", &c, "proposer", &root),
+        membership("human:d", &d, "proposer", &root),
+    ];
+    other_program(data.path(), &members, false);
+    let store = ObjectStore::new(data.path().join("acme/web"));
+    let refs = files(&store.root().join("refs"));
+    let named = refs
+        .iter()
+        .find(|(_, text)| **text == oid(&members[0]).as_bytes());
+    fs::remove_file(named.unwrap().0).unwrap();
+    // One that names another object, and one that names a membership no root signed.
+    store.set_ref("member:human:b", &oid(&members[2])).unwrap();
+    let other = unsigned(membership("human:c", &a, "admin", &root));
+    store.put(&other.clone().into()).unwrap();
+    store.set_ref("member:human:c", &oid(&other)).unwrap();
+    let why = adopt(&data, &root, "acme/web", json!({})).unwrap_err();
+    let named = members.each_ref().map(|m| why.contains(&oid(m)));
+    assert_eq!(named, [true, true, true, false], "{why}");
+    let oids: Vec<_> = members[..3].iter().map(oid).collect();
+    adopt(&data, &root, "acme/web", json!({ "count": oids })).unwrap();
+    let s = start_as(data.path(), root.clone(), ReadAccess::Public);
+    for (who, key) in [
+        ("human:a", &a),
+        ("human:b", &b),
+        ("human:c", &c),
+        ("human:d", &d),
+    ] {
+        assert_eq!(s.post(who, key, "/objects", &intent(who)).status, 200);
+    }
+}
+
+#[test]
+fn a_membership_that_is_read_only_after_a_repair_is_named_too() {
+    let data = TempDir::new().unwrap();
+    let [root, old, new] = [(); 3].map(|()| generate_keypair().unwrap());
+    let first = membership("human:a", &old, "admin", &root);
+    let one = blob("one");
+    let objects = [
+        first.clone(),
+        membership("human:a", &new, "admin", &root),
+        one.clone(),
+        redaction(&oid(&one), "r", "human:a", &old),
+    ];
+    other_program(data.path(), &objects, true);
+    // A copy that is cut off hides the good one in the pack.
+    let repo = data.path().join("acme/web");
+    replace_copy(&repo, &first);
+    damage(data.path(), &oid(&first));
+    let before = refs_and_blobs(&repo);
+    let why = adopt(&data, &root, "acme/web", json!({})).unwrap_err();
+    assert!(why.contains(&oid(&first)), "{why}");
+    assert_eq!(refs_and_blobs(&repo), before);
+}
+
+#[test]
+fn a_repository_of_an_earlier_version_is_taken_over() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let one = s.enlist("human:a", "proposer");
+    let b = s.enlist("human:b", "proposer");
+    let two = s.enlist("human:a", "reviewer");
+    let root = s.root.clone();
+    drop(s);
+    fs::remove_file(data.path().join("acme/web/.avcs").join(MARK)).unwrap();
+    // The ref names the higher role; about the other key it tells nothing.
+    let why = adopt(&data, &root, "acme/web", json!({})).unwrap_err();
+    let other = oid(&membership("human:a", &one, "proposer", &root));
     assert!(
-        why.contains(&oid(&ended)) && !why.contains(&oid(&other)),
+        why.contains("about 1 memberships") && why.contains(&other),
         "{why}"
     );
-    let s = start_as(data.path(), root.clone(), ReadAccess::Public);
-    assert_eq!(s.get("/have").status, 503);
-    drop(s);
-    take(true).unwrap();
-    let s = start_as(data.path(), root.clone(), ReadAccess::Public);
-    let signed = revocation("human:a", &a, "admin", &root);
-    assert_eq!(s.post("root", &root, "/objects", &signed).status, 200);
-    assert_eq!(s.post("human:a", &a, "/objects", &intent("x")).status, 401);
+    adopt(&data, &root, "acme/web", json!({ "count": [other] })).unwrap();
+    let s = start_as(data.path(), root, ReadAccess::Public);
+    for (who, key) in [("human:a", &one), ("human:a", &two), ("human:b", &b)] {
+        assert_eq!(s.post(who, key, "/objects", &intent("x")).status, 200);
+    }
+}
+
+#[test]
+fn decisions_that_do_not_fit_are_refused() {
+    let data = TempDir::new().unwrap();
+    let [root, a, b] = [(); 3].map(|()| generate_keypair().unwrap());
+    let member = membership("human:a", &a, "admin", &root);
+    let ended = revocation("human:b", &b, "admin", &root);
+    other_program(data.path(), &[member.clone(), ended.clone()], false);
+    let before = refs_and_blobs(&data.path().join("acme/web"));
+    let none = oid(&membership("human:b", &b, "admin", &root));
+    for decisions in [
+        json!([]),
+        json!({ "ignored": [] }),
+        json!({ "ignore": "x" }),
+        json!({ "count": [1] }),
+        json!({ "ignore": [none] }),
+        json!({ "ignore": [oid(&member)] }),
+        json!({ "ignore": [oid(&ended)] }),
+        json!({ "count": [none] }),
+        json!({ "count": [oid(&ended)] }),
+        json!({ "store": [intent("x")] }),
+        json!({ "store": [unsigned(ended.clone())] }),
+        json!({ "store": [revocation("human:b", &b, "admin", &a)] }),
+    ] {
+        let result = adopt(&data, &root, "acme/web", decisions.clone());
+        assert!(result.is_err(), "{decisions}");
+    }
+    assert_eq!(refs_and_blobs(&data.path().join("acme/web")), before);
+    adopt(&data, &root, "acme/web", json!({ "count": [oid(&member)] })).unwrap();
 }
 
 #[test]
@@ -1727,7 +2047,7 @@ fn what_others_stored_does_not_keep_a_repository_closed() {
     };
     let deep = ["membership", "redaction", "operation"].map(deep);
     fs::write(objects.join("stray.json"), "{}").unwrap();
-    adopt(data.path(), &root_of(&root), "acme/web", false).unwrap();
+    adopt(&data, &root, "acme/web", json!({})).unwrap();
     let s = start_as(data.path(), root.clone(), ReadAccess::Public);
     let a = s.enlist("human:a", "proposer");
     for oid in &deep {
@@ -1868,13 +2188,17 @@ fn a_repository_can_be_taken_over_after_a_kill() {
         .map(|n| signed(operation("human:a", n), "human:a", &a))
         .collect();
     let blobs: Vec<_> = (0..25).map(|n| blob(&format!("content {n}"))).collect();
-    let admin = generate_keypair().unwrap();
+    let [admin, before] = [(); 2].map(|()| generate_keypair().unwrap());
+    let kept = blob("kept");
     let ended = revocation("human:g", &gone, "admin", &root);
     let mut objects = vec![
         membership("human:a", &a, "proposer", &root),
+        membership("human:c", &before, "admin", &root),
         membership("human:c", &admin, "admin", &root),
         membership("human:g", &gone, "admin", &root),
         ended.clone(),
+        kept.clone(),
+        redaction(&oid(&kept), "r", "human:c", &before),
     ];
     objects.extend(
         blobs
@@ -1894,11 +2218,16 @@ fn a_repository_can_be_taken_over_after_a_kill() {
     let mut forged = ended.clone();
     forged["sig"]["sig"] = "x".into();
     replace_copy(&repo, &forged);
+    let decisions = json!({ "store": [revocation("human:c", &before, "admin", &root)] });
+    fs::write(data.path().join("decisions.json"), decisions.to_string()).unwrap();
+    let untouched = refs_and_blobs(&repo);
     fs::write(data.path().join("root.pem"), &root.public_key).unwrap();
     let command = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_avcs-server"));
         command
-            .args(["adopt", "acme/web"])
+            .args(["adopt", "--decisions"])
+            .arg(data.path().join("decisions.json"))
+            .arg("acme/web")
             .env("AVCS_SERVER_DATA", data.path())
             .env("AVCS_SERVER_ROOT_KEYS", data.path().join("root.pem"))
             .stdout(Stdio::null())
@@ -1912,12 +2241,16 @@ fn a_repository_can_be_taken_over_after_a_kill() {
         _ = child.kill();
         let done = child.wait().unwrap().success();
         assert!(done || !mark.exists() || is_whole(&mark));
+        assert!(mark.exists() || refs_and_blobs(&repo) == untouched);
     }
     // Locks of the dead expire first.
     assert!(command().status().unwrap().success());
-    let s = start_as(data.path(), root, ReadAccess::Public);
+    let s = start_as(data.path(), root.clone(), ReadAccess::Public);
     let have: BTreeSet<String> = serde_json::from_value(s.get("/have").body).unwrap();
+    objects.push(revocation("human:c", &before, "admin", &root));
     assert_eq!(have, objects.iter().map(oid).collect());
+    let stored = s.get(&format!("/objects/{}", oid(&kept))).body;
+    assert_eq!(stored["data"], kept["data"]);
     for op in &ops {
         let stored = s.get(&format!("/objects/{}", oid(op))).body;
         assert_eq!(stored["sig"], op["sig"]);

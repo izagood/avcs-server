@@ -27,7 +27,9 @@ use crate::limits::{
     LANDED_TOTAL, MEMBERSHIPS, OTHER_COPIES, OTHER_COPIES_PER_MINUTE, REDACTIONS, SIG_ALG_BYTES,
     SIG_BYTES, SIG_KEY_ID_BYTES, SIGNED_BY, SMALL_ANSWER, UNAPPLIED_NAMED,
 };
-use crate::members::{Members, Role, Watched, is_endorsed, is_revocation, is_usable, signature};
+use crate::members::{
+    Decided, Members, Role, Watched, is_endorsed, is_revocation, is_usable, signature,
+};
 use crate::upkeep::Upkeep;
 use crate::weight::is_over;
 
@@ -145,6 +147,7 @@ struct Unapplied {
 pub struct Repo {
     pub(crate) store: ObjectStore,
     roots: Vec<PublicKey>,
+    decided: Decided,
     members: Mutex<Watched>,
     /// When each account last sent objects that are stored with another signature.
     copies: Mutex<HashMap<String, VecDeque<Instant>>>,
@@ -164,11 +167,17 @@ pub struct Repo {
 }
 
 impl Repo {
-    /// A repository on `store`, which was opened with the same `roots`.
-    pub fn new(store: ObjectStore, roots: Vec<PublicKey>) -> Result<Self, StoreError> {
+    /// A repository on `store`, which was opened with the same `roots`. This changes refs and evicts
+    /// blobs, so there must be no [questions](Members::questions) left but those `decided`.
+    pub fn new(
+        store: ObjectStore,
+        roots: Vec<PublicKey>,
+        decided: Decided,
+    ) -> Result<Self, StoreError> {
         let repo = Self {
             store,
             roots,
+            decided,
             members: Mutex::default(),
             copies: Mutex::default(),
             unapplied: Mutex::default(),
@@ -278,7 +287,7 @@ impl Repo {
 
     /// The members as of now.
     pub fn members(&self) -> Result<Arc<Members>, StoreError> {
-        lock(&self.members).get(&self.store, &self.roots)
+        lock(&self.members).get(&self.store, &self.roots, &self.decided)
     }
 
     fn point_at_members(&self, members: &Members) -> Result<(), StoreError> {
@@ -1054,7 +1063,7 @@ mod tests {
     fn repo(dir: &std::path::Path) -> Repo {
         let store = ObjectStore::new(dir);
         store.init().unwrap();
-        Repo::new(store, Vec::new()).unwrap()
+        Repo::new(store, Vec::new(), Decided::default()).unwrap()
     }
 
     #[test]

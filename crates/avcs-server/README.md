@@ -149,7 +149,7 @@ a proxy that is not named sends no header at all.
   lost its signature, the repository is not served any more.
 - **Repositories of other programs** are not opened before you have them [taken over](#take-over-a-repository).
   `avcs-server.json` in `.avcs` tells which are. Do not write that file yourself, and do not let another
-  program write to these directories.
+  program write to these directories: not everything it could change about members is noticed.
 
 ## Take over a repository
 
@@ -165,18 +165,60 @@ a proxy that is not named sends no header at all.
    AVCS_SERVER_ROOT_KEYS=./root.pem AVCS_SERVER_DATA=./data avcs-server adopt acme/web acme/api
    ```
 
-   It cleans up, sees to it that the best copy of each object is read, checks everything, completes the
-   logs, and applies the redactions. Only if all of that succeeds does it mark the repository as one to be
-   served. This can take long if there are many copies to replace. If it fails or is killed, run it
-   again: it goes on with what is left. One repository that fails does not keep the others from it.
+   It first looks whether there are memberships that somebody has to [decide about](#decide-about-memberships).
+   Then it cleans up, sees to it that the best copy of each object is read, checks everything, completes the
+   logs, marks the repository as one to be served, and applies the redactions. This can take long if there
+   are many copies to replace. If it is killed, run it again with the same arguments: it goes on with what is
+   left. One repository that fails does not keep the others from it.
 4. Read what it says. Of what is *left out* or *has no effect*, an admin checks the redactions, as what they were to
    evict is still there: go by the **number**, as only the first are named.
-5. If it says that **revocations are not signed by a root**, their keys would still count here. Find out
-   whether they are genuine. Then run it again with `adopt --ignore-unsigned-revocations acme/web`, start the
-   server with `HOST=127.0.0.1` where nobody else can reach it, and let the root send a signed revocation for each
-   key that was revoked. Only then let others in.
-6. Start the server. Memberships that no root key of this server signed have no effect; `/version` tells
+5. Start the server. Memberships that no root key of this server signed have no effect; `/version` tells
    members how many there are (`unverifiedMemberships`). Get signed copies from who has them, or sign them again.
+
+**If it fails**, the repository is not served, and what it had to change by then depends on what it says:
+
+| It says | What may have changed | What to do |
+|---|---|---|
+| somebody *has to decide about* memberships | Usually nothing. If a membership was unreadable at first, the same as in the next row | Decide, and run it again |
+| anything else, or it was killed | Temporary files are gone, some objects are read from a better copy, the logs are complete, memberships from your file are stored. Refs and the content of blobs are as before, unless `.avcs/avcs-server.json` is there | Repair what it names, and run it again |
+
+To go back to the Node server instead, put the **backup** back, unless `adopt` only asked you to decide. Always
+do so if `.avcs/avcs-server.json` is there: refs may have changed and redactions may have been applied.
+
+### Decide about memberships
+
+The Node server goes by the one membership that the ref `member:<actor>` points at. This server counts all
+that a root signed, until a root revokes the key. So `adopt` names **every** membership that would give
+somebody more than before, and every revocation that no root signed, and does not go on until each is
+settled:
+
+| It names | If it is right that the key or role has ended | If not |
+|---|---|---|
+| a membership that *goes beyond the ref* | `store` a revocation of the key | `count` it |
+| one that *revokes a key without the signature of a root* | `store` a revocation of the key | `ignore` it |
+
+**Ask an admin about each.** What a ref points at is a hint and no proof: refs are not signed, and a clone takes
+them from its server. Memberships that came in over HTTP have no ref, though they may be right.
+
+Write the decisions to a file, by oid, and run `avcs-server adopt --decisions decisions.json acme/web`:
+
+```json
+{
+  "ignore": ["membership_…"],
+  "count": ["membership_…"],
+  "store": [{ "type": "membership", "revokedAt": "…", "sig": {} }]
+}
+```
+
+- In `store` are whole memberships that the **root signed**. A revocation is the membership with a `revokedAt`,
+  signed anew. The private key of the root does not have to come near the server.
+- A revocation ends the key for good, with every role. For somebody whose role was *lowered*, `store` the
+  revocation and also a membership with a **new key** and the lower role.
+- What is not in the file stays open, and `adopt` names it again. What you ignore or count is kept in
+  `.avcs/avcs-server.json`. If that was a mistake, let the root send a revocation.
+
+If another program writes a revocation to a repository that this server has already taken over, the server
+does not serve it from the next start on. Settle it in the same way, with `adopt`.
 
 Operations that nobody signed come along with the directory, and everybody can read them. They cannot be
 sent to this server: it rejects them, and stores what else is in the request. Clients do not

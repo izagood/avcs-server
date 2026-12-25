@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use avcs_server::config::Config;
-use avcs_server::repos::{self, Repos};
+use avcs_server::repos::{self, Decisions, Repos};
 use avcs_server::{http, upkeep};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
@@ -19,21 +19,33 @@ fn main() -> ExitCode {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     match &args[..] {
         [] => serve(),
-        ["adopt", IGNORE, names @ ..] if !names.is_empty() => adopt(names, true),
-        ["adopt", names @ ..] if !names.is_empty() && !names.contains(&IGNORE) => {
-            adopt(names, false)
+        // They are about one repository, so others are not to go by them.
+        ["adopt", "--decisions", file, name] => match read_decisions(file) {
+            Ok(decisions) => adopt(&[name], &decisions),
+            Err(e) => {
+                eprintln!("avcs-server: {file}: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        ["adopt", names @ ..] if !names.is_empty() && !names.iter().any(|n| n.starts_with('-')) => {
+            adopt(names, &Decisions::default())
         }
         _ => {
-            eprintln!("usage: avcs-server [adopt [{IGNORE}] <org>/<repo>...]");
+            eprintln!(
+                "usage: avcs-server\n       avcs-server adopt <org>/<repo>...\n       \
+                 avcs-server adopt --decisions <file> <org>/<repo>"
+            );
             ExitCode::FAILURE
         }
     }
 }
 
-const IGNORE: &str = "--ignore-unsigned-revocations";
+fn read_decisions(file: &str) -> Result<Decisions, String> {
+    Decisions::parse(&std::fs::read_to_string(file).map_err(|e| e.to_string())?)
+}
 
 /// Take over repositories, one after the other. One that fails does not keep the others from it.
-fn adopt(names: &[&str], ignore_unsigned: bool) -> ExitCode {
+fn adopt(names: &[&str], decisions: &Decisions) -> ExitCode {
     let config = match Config::read(|name| std::env::var(name).ok()) {
         Ok(config) => config,
         Err(e) => {
@@ -45,7 +57,7 @@ fn adopt(names: &[&str], ignore_unsigned: bool) -> ExitCode {
     for name in names {
         println!("{name}: checking");
         let start = Instant::now();
-        match repos::adopt(&config.data, &config.roots, name, ignore_unsigned) {
+        match repos::adopt(&config.data, &config.roots, name, decisions) {
             Ok(()) => {
                 let seconds = start.elapsed().as_secs();
                 println!("{name}: will be served from the next start on ({seconds} s)");

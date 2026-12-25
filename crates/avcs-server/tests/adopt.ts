@@ -4,7 +4,7 @@
 //
 // Each has the same objects in another form: loose or packed, CBOR or the older JSON.
 import assert from "node:assert/strict";
-import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -89,6 +89,42 @@ async function signer() {
   return { signObject };
 }
 
+/** One whose members got other keys and roles, and what the root says about them. */
+async function makeChanged(name: string, json: boolean, pack: boolean) {
+  const dir = join(data, name);
+  const repo = await Repo.init(dir);
+  const [old, now, lowered, again, ended] = [0, 1, 2, 3, 4].map(() => generateKeypair());
+  const enlist = (actorId: string, keys: typeof old, role: "admin" | "reader") =>
+    repo.registerMembership({ actorId, publicKey: keys!.publicKey, role, root: rootKey });
+  const first = [await enlist("human:o", old, "admin"), await enlist("human:l", lowered, "admin"), await enlist("human:e", ended, "admin")];
+  const get = async (oid: string) => (await repo.store.get(oid)) as unknown as Record<string, unknown>;
+  const { signObject } = await signer();
+  const ends = await Promise.all(first.map(async (oid) =>
+    signObject({ ...(await get(oid)), oid: undefined, sig: undefined, revokedAt: new Date().toISOString() }, "root", root!.privateKey)));
+  await enlist("human:o", now, "admin");
+  await enlist("human:l", lowered, "reader");
+  await repo.revokeMembership("human:e", "human:o");
+  const revoked = (await repo.store.getRef("member:human:e"))!;
+  const { sig: _, ...enlisted } = await get((await repo.store.getRef("member:human:l"))!);
+  const more = signObject({ ...enlisted, oid: undefined, publicKey: again!.publicKey }, "root", root!.privateKey);
+  const blob = await repo.store.put({ type: "blob", data: Buffer.from("kept").toString("base64"), encoding: "base64" } as never);
+  const red = { type: "redaction", blobOid: blob, sha256: "", length: 4, reason: "r", by: "human:l", createdAt: new Date().toISOString() };
+  await repo.store.put(signObject(red, "human:l", lowered!.privateKey) as never);
+  if (json) await toJson(repo, dir);
+  if (pack) await repo.store.pack();
+  const decisions = join(home, `${name.replace("/", "-")}.json`);
+  await writeFile(decisions, JSON.stringify({ store: [...ends, more] }));
+  const open = [first[0]!, first[1]!, revoked];
+  const keys = [["human:o", old, 401], ["human:o", now, 200], ["human:l", lowered, 401], ["human:l", again, 403], ["human:e", ended, 401]] as const;
+  return { name, dir, open, blob, decisions, keys };
+}
+
+/** Who may do what, by the reference implementation. */
+async function known(dir: string) {
+  const repo = await Repo.open(dir);
+  return Promise.all(["human:o", "human:l", "human:e"].map((id) => repo.membershipOf(id)));
+}
+
 const url = (name: string) => `http://127.0.0.1:${port}/${name}`;
 async function get(name: string, path: string): Promise<{ status: number; body: any }> {
   const r = await fetch(`${url(name)}${path}`);
@@ -113,8 +149,33 @@ for (const { name } of made) assert.equal((await get(name, "/have")).status, 503
 await end(server);
 execFileSync(program, ["adopt", ...made.map((m) => m.name)], { env, stdio: "inherit" });
 
+const changed = [];
+for (const [json, pack] of [[false, false], [false, true], [true, false], [true, true]] as const)
+  changed.push(await makeChanged(`acme/changed-${json ? "json" : "cbor"}-${pack ? "packed" : "loose"}`, json, pack));
+for (const { name, dir, open, decisions } of changed) {
+  const before = await known(dir);
+  const { status, stderr } = spawnSync(program, ["adopt", name], { env, encoding: "utf8" });
+  assert.notEqual(status, 0, name);
+  assert.deepEqual([...new Set(stderr.match(/membership_[0-9a-f]+/g))].sort(), [...open].sort(), stderr);
+  assert.deepEqual(await known(dir), before, name);
+  execFileSync(program, ["adopt", "--decisions", decisions, name], { env, stdio: "inherit" });
+}
+
+const post = (name: string, keyId: string, privateKey: string, body: string) =>
+  fetch(`${url(name)}/objects`, {
+    method: "POST", body,
+    headers: { authorization: buildAuthHeader({ keyId, privateKey, method: "POST", path: "/objects", body, scope: `/${name}` }) },
+  });
+
 server = await serve();
 try {
+  for (const { name, blob, keys } of changed) {
+    for (const [who, key, status] of keys) {
+      const body = JSON.stringify({ type: "intent", title: who, owner: who, status: "open" });
+      assert.equal((await post(name, who, key!.privateKey, body)).status, status, `${name} ${who}`);
+    }
+    assert.equal((await get(name, `/objects/${blob}`)).body.redacted, undefined, name);
+  }
   for (const { name, op, sig, old, secret, other, oids } of made) {
     assert.deepEqual((await get(name, "/have")).body.sort(), oids, name);
     for (const blob of [secret, other]) {
@@ -126,12 +187,7 @@ try {
     assert.equal((await get(name, `/objects/${op}`)).body.sig.sig, sig, name);
     // A key that is revoked writes nothing.
     const body = JSON.stringify({ type: "intent", title: "x", owner: "human:g", status: "open" });
-    const as = (keyId: string, privateKey: string) =>
-      fetch(`${url(name)}/objects`, {
-        method: "POST", body,
-        headers: { authorization: buildAuthHeader({ keyId, privateKey, method: "POST", path: "/objects", body, scope: `/${name}` }) },
-      });
-    assert.equal((await as("human:g", gone!.privateKey)).status, 401, name);
+    assert.equal((await post(name, "human:g", gone!.privateKey, body)).status, 401, name);
 
     // The reference client clones it, adds to it and pushes: what is there is not sent again.
     const work = join(home, "work", name);
@@ -150,7 +206,7 @@ try {
     assert(left.length === rejected && left.every((oid) => oid.startsWith("policy_")), `${name}: ${left}`);
     assert.equal((await get(name, "/have")).body.length, before + pushed, name);
   }
-  console.log(`${made.length} repositories taken over, read and written`);
+  console.log(`${made.length + changed.length} repositories taken over, read and written`);
 } finally {
   await end(server);
   await rm(home, { recursive: true, force: true });
