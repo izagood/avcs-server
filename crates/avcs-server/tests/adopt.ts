@@ -49,7 +49,7 @@ async function make(name: string, json: boolean, pack: boolean) {
   const write = (path: string, content: string, signer?: typeof signWith) =>
     repo.proposeFileWrite({ sessionOid: session, intentOid: intent, actor, signWith: signer, path, content, declaredPurpose: "p" });
   const old = await write("old.txt", "old\n");
-  await write("a.txt", "a\n", signWith);
+  const op = await write("a.txt", "a\n", signWith);
   const secret = await repo.store.put({ type: "blob", data: Buffer.from("secret").toString("base64"), encoding: "base64" } as never);
   await repo.redact(secret, "r", "human:c", { keyId: "human:c", privateKey: admin!.privateKey });
   // One that was stored and not applied yet.
@@ -59,10 +59,21 @@ async function make(name: string, json: boolean, pack: boolean) {
   await repo.store.put(signObject({ ...applied, oid: undefined, sig: undefined, blobOid: other }, "human:c", admin!.privateKey) as never);
   // The key of human:g is revoked, by a root.
   const m = (await repo.membershipOf("human:g")) as unknown as Record<string, unknown>;
-  await repo.store.put(signObject({ ...m, oid: undefined, sig: undefined, revokedAt: new Date().toISOString() }, "root", root!.privateKey) as never);
+  const ended = await repo.store.put(signObject({ ...m, oid: undefined, sig: undefined, revokedAt: new Date().toISOString() }, "root", root!.privateKey) as never);
   if (json) await toJson(repo, dir);
-  if (pack) await repo.store.pack();
-  return { name, dir, old, secret, other, oids: (await repo.store.listOids()).sort() };
+  const { sig } = (await repo.store.get(op)) as unknown as { sig: { sig: string } };
+  if (pack) {
+    await repo.store.pack();
+    // Another pack, with copies that nobody vouches for.
+    for (const oid of [op, ended]) {
+      const copy = (await repo.store.get(oid)) as unknown as Record<string, unknown>;
+      await repo.store.overwriteAt(oid, { ...copy, sig: { keyId: "x", alg: "ed25519", sig: "x" } } as never);
+    }
+    await repo.store.pack();
+    const other = (await (await Repo.open(dir)).store.get(op)) as unknown as { sig: { sig: string } };
+    assert.equal(other.sig.sig, "x");
+  }
+  return { name, op, sig: sig.sig, old, secret, other, oids: (await repo.store.listOids()).sort() };
 }
 
 async function signer() {
@@ -104,7 +115,7 @@ execFileSync(program, ["adopt", ...made.map((m) => m.name)], { env, stdio: "inhe
 
 server = await serve();
 try {
-  for (const { name, old, secret, other, oids } of made) {
+  for (const { name, op, sig, old, secret, other, oids } of made) {
     assert.deepEqual((await get(name, "/have")).body.sort(), oids, name);
     for (const blob of [secret, other]) {
       const { body } = await get(name, `/objects/${blob}`);
@@ -112,6 +123,7 @@ try {
       assert(!Buffer.from(body.data, "base64").toString().match(/secret|other/), name);
     }
     assert.equal((await get(name, `/objects/${old}`)).body.sig, undefined, name);
+    assert.equal((await get(name, `/objects/${op}`)).body.sig.sig, sig, name);
     // A key that is revoked writes nothing.
     const body = JSON.stringify({ type: "intent", title: "x", owner: "human:g", status: "open" });
     const as = (keyId: string, privateKey: string) =>
