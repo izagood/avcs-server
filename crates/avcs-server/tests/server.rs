@@ -3414,10 +3414,13 @@ fn the_log_tells_of_an_error_once_and_not_for_each_request() {
 }
 
 /// Whether the owner of `dir` may write in it and below.
-fn set_writable(dir: &Path, writable: bool) {
+fn set_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
-    let mode = if writable { 0o755 } else { 0o555 };
-    fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn set_writable(dir: &Path, writable: bool) {
+    set_mode(dir, if writable { 0o755 } else { 0o555 });
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
@@ -3428,22 +3431,31 @@ fn set_writable(dir: &Path, writable: bool) {
 
 #[test]
 fn the_log_names_what_is_gone_whatever_else_it_tells() {
+    let both: &[&str] = &["idx", "pack"];
     let cases = [
-        ("reads", 1, "/reduced"),
-        ("reads", 0, "/reduced"),
-        ("reads", 1, "membership"),
-        ("reads", 1, "redaction"),
-        ("writes", 1, "/reduced"),
-        ("writes", 0, "/reduced"),
+        ("reads", 1, both, "/reduced"),
+        ("reads", 0, both, "/reduced"),
+        ("reads", 1, both, "membership"),
+        ("reads", 1, both, "redaction"),
+        ("writes", 1, both, "/reduced"),
+        ("writes", 0, both, "/reduced"),
+        ("checks", 1, &["pack"], "/reduced"),
     ];
-    for (others, pack, request) in cases {
-        let case = format!("{others}, pack-{pack}, {request}");
+    for (others, pack, lost, request) in cases {
+        let case = format!("{others}, pack-{pack}, {lost:?}, {request}");
         let data = TempDir::new().unwrap();
         let (s, [a, _], end) = two_packs(&data);
         let blobs = (0..25).map(|n| blob(&format!("content {n}")));
         let blobs: Vec<_> = blobs.collect();
         for blob in blobs.iter().filter(|_| others == "reads") {
             assert_eq!(s.post("human:a", &a, "/objects", blob).status, 200);
+        }
+        let mut checked = Vec::new();
+        for n in (0..12).filter(|_| others == "checks") {
+            let key = generate_keypair().unwrap();
+            let end = revocation(&format!("human:{n}"), &key, "proposer", &s.root);
+            assert_eq!(s.post("root", &s.root, "/objects", &end).status, 200);
+            checked.push(oid(&end));
         }
         let root = s.root.clone();
         drop(s);
@@ -3453,7 +3465,14 @@ fn the_log_names_what_is_gone_whatever_else_it_tells() {
         if others == "writes" {
             set_writable(&objects, false);
         }
-        for blob in &blobs {
+        for oid in &checked {
+            let file = file_of(&repo, oid);
+            set_mode(&file, 0o000);
+            let r = s.get("/reduced");
+            set_mode(&file, 0o644);
+            assert_eq!(r.status, 500, "{case}: {}", r.body);
+        }
+        for blob in blobs.iter().filter(|_| others != "checks") {
             let r = match others {
                 "reads" => {
                     fs::write(file_of(&repo, &oid(blob)), "{").unwrap();
@@ -3470,7 +3489,7 @@ fn the_log_names_what_is_gone_whatever_else_it_tells() {
             read()
         );
 
-        for kind in ["idx", "pack"] {
+        for kind in lost {
             fs::remove_file(repo.join(format!(".avcs/packs/pack-{pack}.{kind}"))).unwrap();
         }
         let r = match request {
@@ -3492,6 +3511,7 @@ fn the_log_names_what_is_gone_whatever_else_it_tells() {
         set_writable(&objects, true);
 
         let name = match pack {
+            1 if others == "checks" => "pack-1.pack".to_owned(),
             1 => oid(&end),
             _ => "pack-0.".to_owned(),
         };

@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io::ErrorKind;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -49,13 +51,25 @@ pub struct Failure {
 impl Failure {
     /// The memberships could not be read, or not all of them.
     pub(crate) fn of_memberships(error: StoreError) -> Self {
-        let kind = match error {
-            // This may be another file each time, and says nothing about what is stored.
+        let kind = match &error {
+            StoreError::Io { path, source }
+                if source.kind() == ErrorKind::NotFound && is_pack(path) =>
+            {
+                Kind::Pack
+            }
+            // This may be another file each time, and says nothing about what is stored. One that
+            // is not there may just have been moved or tidied up.
             StoreError::Io { .. } => Kind::Check,
             _ => Kind::Membership,
         };
         Self { kind, error }
     }
+}
+
+/// Whether `path` is where a pack should be: its index is there. One that is being made, and may be
+/// given up, has none yet.
+fn is_pack(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "pack") && path.with_extension("idx").exists()
 }
 
 impl From<StoreError> for Failure {
@@ -299,6 +313,19 @@ mod tests {
         let kind = |e| Failure::of_memberships(e).kind;
         let (path, source) = ("x".into(), std::io::Error::other("x"));
         assert_eq!(kind(StoreError::Io { path, source }), Kind::Check);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pack-1.idx"), "").unwrap();
+        let of_file = |name: &str, why: ErrorKind| {
+            let (path, source) = (dir.path().join(name), why.into());
+            kind(StoreError::Io { path, source })
+        };
+        let gone = ErrorKind::NotFound;
+        assert_eq!(of_file("pack-1.pack", gone), Kind::Pack);
+        for name in ["pack-1.idx", "pack-1.json", "pack-2.pack", "objlog", ""] {
+            assert_eq!(of_file(name, gone), Kind::Check, "{name}");
+        }
+        let denied = ErrorKind::PermissionDenied;
+        assert_eq!(of_file("pack-1.pack", denied), Kind::Check);
         assert_eq!(kind(StoreError::NotFound("x".into())), Kind::Membership);
         let (oid, reason) = ("x".into(), "x".into());
         assert_eq!(kind(StoreError::Corrupt { oid, reason }), Kind::Membership);
