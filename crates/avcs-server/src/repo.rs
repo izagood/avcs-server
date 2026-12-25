@@ -5,14 +5,15 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use avcs_core::identity::PublicKey;
 use avcs_core::value::Map;
-use avcs_core::{Value, assert_interop_safe, base64, compute_oid};
+use avcs_core::{Value, assert_interop_safe, base64, canonicalize, compute_oid};
 use avcs_store::redaction::apply_redactions;
 use avcs_store::{ObjectStore, StoreError};
+use axum::body::Bytes;
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value as Json, json};
@@ -21,11 +22,12 @@ use tokio::sync::watch;
 use crate::answer::Answer;
 use crate::auth::{Credential, Nonces, Signed, Spent};
 use crate::limits::{
-    BATCH_OBJECTS, FETCH_BYTES, FETCH_OIDS, LANDED_NAME_BYTES, LANDED_NAMES, LANDED_TOTAL,
-    OTHER_COPIES, OTHER_COPIES_PER_MINUTE, REDACTIONS, SIGNED_BY,
+    BATCH_OBJECTS, BODY_MEMORY, FETCH_BYTES, FETCH_OIDS, LANDED_NAME_BYTES, LANDED_NAMES,
+    LANDED_TOTAL, OTHER_COPIES, OTHER_COPIES_PER_MINUTE, REDACTIONS, SIGNED_BY, SMALL_ANSWER,
 };
 use crate::members::{Members, Role, Watched, is_endorsed, is_usable, signature};
 use crate::upkeep::Upkeep;
+use crate::weight::is_over;
 
 /// The ref to the set of landed workspaces.
 const LANDED: &str = "workspaces.landed";
@@ -40,6 +42,14 @@ pub struct Sender {
 }
 
 impl Sender {
+    /// Refuse whoever may not write at all, before anything of the body is looked at.
+    pub fn may_write(&self, repo: &Repo) -> Result<(), Answer> {
+        match self.role(&repo.members()?) {
+            Some(role) if role >= Role::Proposer => Ok(()),
+            _ => Err(Answer::error(403, READ_ONLY)),
+        }
+    }
+
     /// What the sender may do now. `None` when they are no member any more.
     fn role(&self, members: &Members) -> Option<Role> {
         match &self.key {
@@ -87,6 +97,10 @@ pub fn authenticate(
     };
     match lock(nonces).spend(credential, &key, now) {
         Ok(()) => Ok(sender),
+        Err(Spent::Late) => Err(Answer::error(
+            401,
+            "request timestamp outside freshness window",
+        )),
         Err(Spent::Used) => Err(Answer::error(401, "nonce already used (replay)")),
         Err(Spent::TooMany) => Err(Answer::again(429, "too many requests with this key", 60)),
         Err(Spent::Full) => Err(Answer::again(503, "too many requests", 60)),
@@ -126,6 +140,8 @@ pub struct Repo {
     /// The stored redactions that have no effect, as no admin signed them.
     unapplied: Mutex<Vec<String>>,
     pub(crate) upkeep: Mutex<Upkeep>,
+    /// Answers of a moment ago, for others who ask the same.
+    recent: Mutex<Vec<Recent>>,
     /// Held while packing, and while temporary files are removed.
     pub(crate) packing: Mutex<()>,
     /// Changes with every write.
@@ -144,6 +160,7 @@ impl Repo {
             copies: Mutex::default(),
             unapplied: Mutex::default(),
             upkeep: Mutex::default(),
+            recent: Mutex::default(),
             packing: Mutex::default(),
             changed: watch::Sender::new(0),
             writing: Arc::default(),
@@ -220,9 +237,60 @@ impl Repo {
 
     // ── reading ─────────────────────────────────────────────────────────────────────────────
 
+    /// Answer a question about the whole repository. Whoever asks the same meanwhile gets the same
+    /// answer, as when a write wakes all who wait: finding it takes time and memory.
+    fn shared(
+        &self,
+        ask: Ask,
+        find: impl FnOnce() -> Result<(Answer, bool), Answer>,
+    ) -> Result<(Answer, bool), Answer> {
+        // Held while finding it, so that the others wait for the answer and do not look, too.
+        let mut recent = lock(&self.recent);
+        // Read before looking: an answer may be newer than this says, but not older.
+        let state = (*self.changed.borrow(), self.log_size());
+        recent.retain(|r| r.state == state && r.at.elapsed() < Duration::from_secs(1));
+        let same = recent.iter().find(|r| r.ask == ask);
+        if let Some((body, news)) = same.and_then(|r| Some((r.body()?, r.news))) {
+            let text = Bytes::from_owner(Shared(body));
+            let retry_after = None;
+            let status = 200;
+            return Ok((
+                Answer {
+                    status,
+                    body: text,
+                    retry_after,
+                },
+                news,
+            ));
+        }
+        let (answer, news) = find()?;
+        let body = Arc::new(answer.body);
+        recent.retain(|r| r.ask != ask);
+        recent.truncate(7);
+        recent.insert(
+            0,
+            Recent {
+                ask,
+                state,
+                at: Instant::now(),
+                news,
+                kept: (body.len() <= SMALL_ANSWER).then(|| body.clone()),
+                sent: Arc::downgrade(&body),
+            },
+        );
+        let body = Bytes::from_owner(Shared(body));
+        Ok((Answer { body, ..answer }, news))
+    }
+
+    /// Grows with whatever is stored, also by another process.
+    fn log_size(&self) -> u64 {
+        std::fs::metadata(self.store.root().join("objlog")).map_or(0, |m| m.len())
+    }
+
     /// `GET /have`
     pub fn have(&self) -> Result<Answer, Answer> {
-        Ok(Answer::ok(json!(self.store.list_oids(None)?)))
+        let find = || Ok((Answer::text(list(&self.store.list_oids(None)?)), false));
+        Ok(self.shared(Ask::Have, find)?.0)
     }
 
     /// The objects logged after position `since`, and the position now. A position counts lines
@@ -260,23 +328,31 @@ impl Repo {
 
     /// `GET /sync`
     pub fn sync(&self, since: usize) -> Result<Answer, Answer> {
-        let (oids, cursor) = self.since(since)?;
-        Ok(Answer::ok(json!({ "oids": oids, "cursor": cursor })))
+        let find = || {
+            let (oids, cursor) = self.since(since)?;
+            let oids = list(&oids);
+            let text = format!(r#"{{"cursor":{cursor},"oids":{oids}}}"#);
+            Ok((Answer::text(text), false))
+        };
+        Ok(self.shared(Ask::Sync(since), find)?.0)
     }
 
     /// `GET /events`, without the waiting. Also tells whether there is any news.
     pub fn events(&self, since: usize) -> Result<(Answer, bool), Answer> {
-        let (oids, cursor) = self.since(since)?;
-        let news = !oids.is_empty();
-        let refs = self.store.list_refs()?;
-        let body = json!({ "cursor": cursor, "oids": oids, "refs": refs });
-        Ok((Answer::ok(body), news))
+        self.shared(Ask::Events(since), || {
+            let (oids, cursor) = self.since(since)?;
+            let news = !oids.is_empty();
+            let refs = json!(self.store.list_refs()?);
+            let oids = list(&oids);
+            let text = format!(r#"{{"cursor":{cursor},"oids":{oids},"refs":{refs}}}"#);
+            Ok((Answer::text(text), news))
+        })
     }
 
     /// `GET /objects/:oid`
     pub fn object(&self, oid: &str) -> Result<Answer, Answer> {
         Ok(match self.find(oid)? {
-            Some(object) => Answer::ok(Json::from(&object)),
+            Some(object) => Answer::text(text(&object)?),
             None => Answer::not_found(),
         })
     }
@@ -293,29 +369,28 @@ impl Repo {
     }
 
     /// `POST /objects/fetch`
-    pub fn fetch(&self, body: &[u8]) -> Result<Answer, Answer> {
-        let Asked { oids, count } = asked(body)?;
-        if count > FETCH_OIDS {
-            return Err(Answer::too_large("fetchOids", FETCH_OIDS));
-        }
-        let mut objects = Vec::new();
+    pub fn fetch(&self, oids: &[String]) -> Result<Answer, Answer> {
+        // Written one after the other, so that only one is in memory in parts.
+        let mut objects = String::from(r#"{"objects":["#);
         let mut bytes = 0;
-        for oid in &oids {
+        for oid in oids {
             let Some(object) = self.find(oid)? else {
                 continue;
             };
-            let object = Json::from(&object);
-            bytes += object.to_string().len();
-            objects.push(object);
+            let object = text(&object)?;
+            if bytes > 0 {
+                objects.push(',');
+            }
+            bytes += object.len();
+            objects.push_str(&object);
             // Checked after adding one: an answer without any would look like no progress.
             if bytes >= FETCH_BYTES {
                 break;
             }
         }
         let truncated = bytes >= FETCH_BYTES;
-        Ok(Answer::ok(
-            json!({ "objects": objects, "truncated": truncated }),
-        ))
+        objects.push_str(&format!(r#"],"truncated":{truncated}}}"#));
+        Ok(Answer::text(objects))
     }
 
     /// `GET /refs`
@@ -681,7 +756,66 @@ fn authorize(
     }
 }
 
+/// A question about a whole repository.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Ask {
+    Have,
+    Sync(usize),
+    Events(usize),
+}
+
+/// The answer to one, and what the repository was like then.
+#[derive(Debug)]
+struct Recent {
+    ask: Ask,
+    state: (u64, u64),
+    at: Instant,
+    news: bool,
+    /// Only a small answer is kept.
+    kept: Option<Arc<Bytes>>,
+    /// Any other is there for as long as it is being sent to somebody.
+    sent: Weak<Bytes>,
+}
+
+impl Recent {
+    fn body(&self) -> Option<Arc<Bytes>> {
+        self.kept.clone().or_else(|| self.sent.upgrade())
+    }
+}
+
+struct Shared(Arc<Bytes>);
+
+impl AsRef<[u8]> for Shared {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// Oids as JSON. Nothing in one has to be escaped.
+fn list(oids: &[String]) -> String {
+    let mut text = String::with_capacity(2 + oids.iter().map(|o| o.len() + 3).sum::<usize>());
+    text.push('[');
+    for (i, oid) in oids.iter().enumerate() {
+        text.push_str(if i > 0 { ",\"" } else { "\"" });
+        text.push_str(oid);
+        text.push('"');
+    }
+    text.push(']');
+    text
+}
+
+/// An object as JSON.
+fn text(object: &Value) -> Result<String, Answer> {
+    canonicalize(object).map_err(|e| {
+        crate::log("error", format_args!("a stored object is no JSON: {e}"));
+        Answer::error(500, "the repository could not be read or written")
+    })
+}
+
 fn parse(body: &[u8]) -> Result<Value, Answer> {
+    if is_over(body, BODY_MEMORY) {
+        return Err(Answer::too_large("bodyMemory", BODY_MEMORY));
+    }
     std::str::from_utf8(body)
         .ok()
         .and_then(|text| Value::from_json(text).ok())
@@ -778,9 +912,13 @@ impl<'de> Visitor<'de> for ItemVisitor {
     }
 }
 
-fn asked(body: &[u8]) -> Result<Asked, Answer> {
+/// The oids in the body of `POST /objects/fetch`.
+pub fn asked(body: &[u8]) -> Result<Vec<String>, Answer> {
     match serde_json::from_slice::<Fetch>(body) {
-        Ok(fetch) if body.trim_ascii_start().starts_with(b"{") => Ok(fetch.oids),
+        Ok(fetch) if fetch.oids.count > FETCH_OIDS => {
+            Err(Answer::too_large("fetchOids", FETCH_OIDS))
+        }
+        Ok(fetch) if body.trim_ascii_start().starts_with(b"{") => Ok(fetch.oids.oids),
         Err(e) if !e.is_data() => Err(Answer::error(400, "invalid JSON")),
         _ => Err(Answer::error(400, "fetch requires { oids: [...] }")),
     }

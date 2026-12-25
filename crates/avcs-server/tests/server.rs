@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use avcs_core::identity::{Keypair, PublicKey, generate_keypair, sign_message};
 use avcs_core::{Value, compute_oid, sha256_hex};
 use avcs_server::config::ReadAccess;
-use avcs_server::limits::BODIES;
+use avcs_server::limits::{PLACE_TIME, RECEIVING, SENDING, STOP_TIME, WAITING, WRITING};
 use avcs_server::repos::Repos;
 use avcs_store::ObjectStore;
 use serde_json::{Value as Json, json};
@@ -49,6 +49,7 @@ fn start_as(data: &Path, root: Keypair, read: ReadAccess) -> Server {
     let roots = [PublicKey::from_pem(&root.public_key).unwrap()];
     let repos = Arc::new(Repos::open(data, &roots).unwrap());
     let served = repos.clone();
+    let proxies = vec!["127.0.0.1".parse().unwrap()];
     let (stop, stopped) = oneshot::channel::<()>();
     let (tell, told) = std::sync::mpsc::channel();
     let thread = thread::spawn(move || {
@@ -56,7 +57,7 @@ fn start_as(data: &Path, root: Keypair, read: ReadAccess) -> Server {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             tell.send(listener.local_addr().unwrap()).unwrap();
             let stop = async { _ = stopped.await };
-            avcs_server::http::serve(listener, served, read, stop)
+            avcs_server::http::serve(listener, served, read, proxies, stop)
                 .await
                 .unwrap();
         });
@@ -273,13 +274,11 @@ fn writes_need_a_member_who_may_write() {
         assert_eq!(s.post("human:r", &a, path, &body).status, 401);
     }
     assert_eq!(s.post("human:r", &reader, "/objects", &body).status, 403);
-    let r = s.post(
-        "human:r",
-        &reader,
-        "/objects/batch",
-        &json!({ "objects": [body] }),
-    );
-    assert_eq!(r.body["results"][0]["status"], "rejected");
+    let heavy = json!({ "objects": vec![json!({}); 100_000] });
+    for body in [json!({ "objects": [body] }), heavy] {
+        let r = s.post("human:r", &reader, "/objects/batch", &body);
+        assert_eq!(r.status, 403);
+    }
     let r = s.post(
         "human:r",
         &reader,
@@ -338,11 +337,61 @@ fn a_credential_works_once_whatever_name_it_gives() {
     }
 }
 
+impl Server {
+    /// Send only a part of a request, as a client with this address behind the proxy.
+    fn begin(&self, address: &str, request: &str) -> TcpStream {
+        let mut s = TcpStream::connect(self.address).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let (line, rest) = request.split_once("\r\n").unwrap();
+        write!(
+            s,
+            "{line}\r\nhost: x\r\nx-forwarded-for: {address}\r\n{rest}"
+        )
+        .unwrap();
+        s
+    }
+
+    fn status_from(&self, address: &str, request: &str) -> String {
+        let mut s = self.begin(address, request);
+        let mut start = [0; 12];
+        s.read_exact(&mut start).unwrap();
+        String::from_utf8_lossy(&start[9..]).into()
+    }
+}
+
+const FETCH: &str = "POST /acme/web/objects/fetch HTTP/1.1\r\ncontent-length: 11\r\n\r\n";
+
 #[test]
-fn requests_with_a_body_count_until_they_are_done() {
+fn bodies_of_one_address_leave_places_for_the_others() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    s.enlist("human:a", "proposer");
+    let slow: Vec<_> = (0..RECEIVING.address)
+        .map(|_| s.begin("1.1.1.1", FETCH))
+        .collect();
+    thread::sleep(Duration::from_millis(300));
+    let whole = format!("{FETCH}{{\"oids\":[]}}");
+    assert_eq!(s.status_from("2.2.2.2", &whole), "200");
+    assert_eq!(s.status_from("1.1.1.1", &whole), "503");
+    // Reads without a body go on.
+    let have = "GET /acme/web/have HTTP/1.1\r\n\r\n";
+    assert_eq!(s.status_from("1.1.1.1", have), "200");
+    drop(slow);
+    assert_eq!(s.status_from("1.1.1.1", &whole), "200");
+}
+
+#[test]
+fn writes_to_one_repository_leave_places_for_the_others() {
     let data = TempDir::new().unwrap();
     let s = start(&data);
     let a = s.enlist("human:a", "proposer");
+    let m = membership("human:a", &a, "proposer", &s.root).to_string();
+    let other = || {
+        let auth = credential("root", &s.root, "POST", "/acme/other", "/objects", &m);
+        s.send("POST", "/acme/other/objects", Some(&auth), &m)
+            .status
+    };
+    assert_eq!(other(), 200);
     let op = operation("human:a", 1);
     let store = ObjectStore::new(data.path().join("acme/web"));
     store.put(&op.clone().into()).unwrap();
@@ -350,25 +399,94 @@ fn requests_with_a_body_count_until_they_are_done() {
     let lock = store.lock("pack", &Default::default()).unwrap();
     let op = signed(op, "human:a", &a);
     thread::scope(|scope| {
-        let write = || s.post("human:a", &a, "/objects", &op).status;
-        let waiting: Vec<_> = (0..BODIES).map(|_| scope.spawn(write)).collect();
-        let ask = || s.send("POST", "/acme/web/objects/fetch", None, r#"{"oids":[]}"#);
-        let begin = Instant::now();
-        let mut r = ask();
-        while r.status == 200 && begin.elapsed() < Duration::from_secs(5) {
-            thread::sleep(Duration::from_millis(20));
-            r = ask();
-        }
-        // Reads without a body go on.
-        assert_eq!(s.get("/have").status, 200);
+        let write = || s.post("human:a", &a, "/objects", &op);
+        let waiting: Vec<_> = (0..WRITING.repo + 4).map(|_| scope.spawn(write)).collect();
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(other(), 200);
+        let mut busy = 0;
+        thread::sleep(PLACE_TIME);
         drop(lock);
-        assert_eq!(r.status, 503);
-        assert!(r.head.contains("retry-after: 1"));
         for w in waiting {
-            assert!(matches!(w.join().unwrap(), 200 | 503));
+            let r = w.join().unwrap();
+            assert!(matches!(r.status, 200 | 503));
+            if r.status == 503 {
+                busy += 1;
+                assert!(r.head.contains("retry-after: 1"));
+            }
         }
-        assert_eq!(ask().status, 200);
+        assert_eq!(busy, 4);
+        assert_eq!(write().status, 200);
     });
+}
+
+#[test]
+fn waiters_of_one_address_leave_places_for_the_others() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    s.enlist("human:a", "proposer");
+    let wait = "GET /acme/web/events?since=1&timeoutMs=20000 HTTP/1.1\r\n\r\n";
+    let _waiting: Vec<_> = (0..WAITING.address)
+        .map(|_| s.begin("1.1.1.1", wait))
+        .collect();
+    thread::sleep(Duration::from_millis(500));
+    let look = "GET /acme/web/events?since=1&timeoutMs=10 HTTP/1.1\r\n\r\n";
+    assert_eq!(s.status_from("1.1.1.1", look), "503");
+    assert_eq!(s.status_from("2.2.2.2", look), "200");
+}
+
+#[test]
+fn a_large_answer_that_nobody_takes_uses_the_share_of_its_address() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let large = json!({ "type": "blob", "data": "eHh4".repeat(1_900_000), "encoding": "base64" });
+    assert_eq!(s.post("human:a", &a, "/objects", &large).status, 200);
+    let get = format!("GET /acme/web/objects/{} HTTP/1.1\r\n\r\n", oid(&large));
+    let n = SENDING.address * 1024 / 7_600_000;
+    let _held: Vec<_> = (0..n).map(|_| s.begin("1.1.1.1", &get)).collect();
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(s.status_from("1.1.1.1", &get), "503");
+    assert_eq!(s.status_from("2.2.2.2", &get), "200");
+    let small = "GET /acme/web/have HTTP/1.1\r\n\r\n";
+    assert_eq!(s.status_from("1.1.1.1", small), "200");
+    assert_eq!(
+        s.get(&format!("/objects/{}", oid(&large))).body["data"],
+        large["data"]
+    );
+}
+
+#[test]
+fn a_body_that_takes_much_memory_is_refused() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let heavy = json!({ "type": "x", "list": vec![json!({ "": 0 }); 60_000] });
+    for (path, body) in [
+        ("/objects", heavy.clone()),
+        ("/objects/batch", json!({ "objects": [heavy] })),
+    ] {
+        let r = s.post("human:a", &a, path, &body);
+        assert_eq!((r.status, &r.body["limit"]), (413, &json!("bodyMemory")));
+    }
+    // A list of as many oids as fit in a body.
+    let list: Vec<_> = (0..180_000)
+        .map(|n| format!("operation_{n:032x}"))
+        .collect();
+    let long = json!({ "type": "x", "list": list });
+    assert_eq!(s.post("human:a", &a, "/objects", &long).status, 200);
+    let got = s.get(&format!("/objects/{}", oid(&long))).body;
+    assert_eq!(got["list"], long["list"]);
+}
+
+#[test]
+fn the_server_ends_with_a_request_that_is_never_finished() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let _half = s.begin("1.1.1.1", "GET /acme/web/have HTTP/1.1\r\nx-more: ");
+    thread::sleep(Duration::from_millis(200));
+    let begin = Instant::now();
+    drop(s);
+    assert!(begin.elapsed() < STOP_TIME + Duration::from_secs(5));
 }
 
 #[test]

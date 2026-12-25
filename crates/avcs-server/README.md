@@ -19,6 +19,7 @@ AVCS_SERVER_ROOT_KEYS=./root.pem cargo run --release
 | `AVCS_SERVER_DATA` | `./data` | Data root: one store per `<org>/<repo>` |
 | `HOST` | `127.0.0.1` | IP address to listen on |
 | `PORT` | `8420` | Port |
+| `AVCS_SERVER_PROXIES` | unset | Addresses or networks of your reverse proxies, such as `127.0.0.1,10.0.0.0/8` |
 | `AVCS_SERVER_PACK_AFTER` | `1000` | Pack a repository with this many loose objects. `0`: never |
 | `AVCS_SERVER_READ` | `public` | `public`: everybody reads without a login. `members`: reads need the credential of a member, too |
 
@@ -60,9 +61,25 @@ more. Sign them again with the new one, *revocations first*, or list both keys i
 
 Over a limit the answer is 413 with its name in `limit`; the values are in
 [`limits.rs`](./src/limits.rs). `503` and `429` carry `Retry-After`. One key can sign 10,000 requests in
-five minutes, and 64 requests with a body are handled at once; others wait for
-up to five seconds. There is no limit on idle
-connections or on slow request headers, and no TLS: put a reverse proxy in front.
+five minutes.
+
+Receiving bodies, writing, reading, sending large answers and waiting for `/events` each have their own
+places: so many in all, for each address and for each repository. A request waits up to five seconds for
+one and then gets a 503. `bodyMemory` limits the memory that a parsed body takes, by an estimate: a full
+body of file content or of oids is below it. A client that sends or takes data too slowly is cut off. When
+the server is told to stop, requests have ten seconds to finish.
+
+## Reverse proxy
+
+Do not let clients connect to this server directly. Put a reverse proxy in front that
+
+- does TLS,
+- cuts off slow connections and limits how many one address can have,
+- appends the address of the client to `X-Forwarded-For`, or sets it.
+
+Name the proxy in `AVCS_SERVER_PROXIES`. The limits then count for the last address in that header that is
+not one of your proxies. From any other peer the header is ignored. Without the setting, all clients behind
+the proxy share the limits of one address. IPv6 addresses count by their first 64 bits.
 
 ## Operation
 

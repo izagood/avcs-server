@@ -44,7 +44,7 @@ async fn run() -> Result<(), String> {
             _ = interrupt.recv() => {}
         }
     };
-    http::serve(listener, repos, config.read, stop)
+    http::serve(listener, repos, config.read, config.proxies, stop)
         .await
         .map_err(|e| e.to_string())
 }

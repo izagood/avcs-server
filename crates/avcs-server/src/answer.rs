@@ -1,6 +1,7 @@
 //! What the protocol answers, before it becomes HTTP.
 
 use avcs_store::StoreError;
+use axum::body::Bytes;
 use serde_json::{Value as Json, json};
 
 /// A status and a JSON body.
@@ -8,8 +9,8 @@ use serde_json::{Value as Json, json};
 pub struct Answer {
     /// The HTTP status.
     pub status: u16,
-    /// The body.
-    pub body: Json,
+    /// The body, as JSON text. Clones share it.
+    pub body: Bytes,
     /// Seconds for the `Retry-After` header.
     pub retry_after: Option<u64>,
 }
@@ -17,9 +18,14 @@ pub struct Answer {
 impl Answer {
     /// Success.
     pub fn ok(body: Json) -> Self {
+        Self::text(body.to_string())
+    }
+
+    /// Success, with a body that is JSON already.
+    pub fn text(body: String) -> Self {
         Self {
             status: 200,
-            body,
+            body: body.into(),
             retry_after: None,
         }
     }
@@ -28,7 +34,7 @@ impl Answer {
     pub fn error(status: u16, reason: impl Into<String>) -> Self {
         Self {
             status,
-            body: json!({ "error": reason.into() }),
+            body: json!({ "error": reason.into() }).to_string().into(),
             retry_after: None,
         }
     }
@@ -37,7 +43,9 @@ impl Answer {
     pub fn too_large(limit: &str, max: usize) -> Self {
         Self {
             status: 413,
-            body: json!({ "error": format!("{limit} exceeds {max}"), "limit": limit, "max": max }),
+            body: json!({ "error": format!("{limit} exceeds {max}"), "limit": limit, "max": max })
+                .to_string()
+                .into(),
             retry_after: None,
         }
     }
