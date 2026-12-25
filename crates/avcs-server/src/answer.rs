@@ -4,6 +4,8 @@ use avcs_store::StoreError;
 use axum::body::Bytes;
 use serde_json::{Value as Json, json};
 
+use crate::errors::{Failure, Kind};
+
 /// All that a client learns when the repository cannot be used.
 pub(crate) const UNUSABLE: &str = "the repository could not be read or written";
 
@@ -19,7 +21,7 @@ pub struct Answer {
     /// The `ETag` header.
     pub etag: Option<String>,
     /// What went wrong, for the log only.
-    pub(crate) fault: Option<String>,
+    pub(crate) fault: Option<(Kind, String)>,
 }
 
 impl Answer {
@@ -53,7 +55,7 @@ impl Answer {
     /// Something is wrong with the server or what it stores: `why` is for the operator.
     pub(crate) fn fault(status: u16, reason: &str, why: String) -> Self {
         Self {
-            fault: Some(why),
+            fault: Some((Kind::Other, why)),
             ..Self::error(status, reason)
         }
     }
@@ -86,11 +88,20 @@ impl Answer {
 }
 
 impl From<StoreError> for Answer {
-    /// Paths are for the log only.
     fn from(e: StoreError) -> Self {
-        match e {
+        Failure::from(e).into()
+    }
+}
+
+impl From<Failure> for Answer {
+    /// Paths are for the log only.
+    fn from(Failure { kind, error }: Failure) -> Self {
+        match error {
             StoreError::LockTimeout(_) => Self::again(503, "the repository is busy", 5),
-            e => Self::fault(500, UNUSABLE, e.to_string()),
+            e => Self {
+                fault: Some((kind, e.to_string())),
+                ..Self::error(500, UNUSABLE)
+            },
         }
     }
 }

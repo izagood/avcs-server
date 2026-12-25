@@ -18,6 +18,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::answer::Answer;
+use crate::errors::Failure;
 use crate::limits::{
     FOLD_AGAIN, FOLD_SPARE, FOLDS_KEPT_BYTES, FOLDS_WAITING, NOTICES, REDUCED_BYTES, REDUCED_TREE,
 };
@@ -477,7 +478,7 @@ impl Repo {
     }
 
     /// What to tell the operator when there is no state.
-    fn why_not(&self, e: &RepoError) -> Result<Vec<(&'static str, String)>, StoreError> {
+    fn why_not(&self, e: &RepoError) -> Result<Vec<(&'static str, String)>, Failure> {
         let mut notes = why_not(e);
         // Unlike with the limit on memory, the error does not tell whose they are.
         if let RepoError::Reduce(ReduceError::LimitExceeded { limit, .. }) = e

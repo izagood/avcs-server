@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use avcs_store::StoreError;
 
+use crate::errors::{Failure, Kind};
 use crate::limits::PACK_BYTES;
 use crate::members::Members;
 use crate::repo::{Repo, SIGNED, confirmed, lock};
@@ -128,7 +129,7 @@ impl Repo {
 
     /// Put the loose objects in a pack. Others may write meanwhile: a write that has to choose
     /// between copies waits, and is asked to try again after ten seconds.
-    pub fn pack(&self, name: &str) -> Result<usize, StoreError> {
+    pub fn pack(&self, name: &str) -> Result<usize, Failure> {
         // Not while temporary files are removed: some may be of this pack.
         let _alone = lock(&self.packing);
         let note = self.packing_note();
@@ -141,7 +142,7 @@ impl Repo {
             let packed = self.store.pack();
             _ = fs::remove_file(&note);
             self.see_to_packs()?;
-            packed
+            Ok(packed?)
         });
         match &packed {
             Ok(n) => crate::log("info", format_args!("{name}: {n} objects packed")),
@@ -155,12 +156,13 @@ impl Repo {
     }
 
     /// Remember the packs that are there. Fails if one is gone, or a file of it, until it is back.
-    pub(crate) fn see_to_packs(&self) -> Result<(), StoreError> {
+    pub(crate) fn see_to_packs(&self) -> Result<(), Failure> {
         let dir = self.store.root().join("packs");
-        let io = |source| StoreError::Io {
-            path: dir.clone(),
-            source,
+        let failure = |kind, path, source| Failure {
+            kind,
+            error: StoreError::Io { path, source },
         };
+        let io = |source| failure(Kind::Check, dir.clone(), source);
         // Before looking, so that nobody remembers a pack meanwhile that is newer than the look.
         let mut upkeep = lock(&self.upkeep);
         let mut there = BTreeSet::new();
@@ -174,10 +176,8 @@ impl Repo {
             }
         }
         if let Some(gone) = upkeep.packs.difference(&there).next() {
-            return Err(StoreError::Io {
-                path: dir.join(gone),
-                source: io::Error::other("it was there before, and is not any more"),
-            });
+            let why = io::Error::other("it was there before, and is not any more");
+            return Err(failure(Kind::Pack, dir.join(gone), why));
         }
         // Without an index, a pack counts for nothing yet, and is moved away if it never gets one.
         let packs = there.iter().filter_map(|f| f.strip_suffix(".idx"));
@@ -241,7 +241,7 @@ impl Repo {
 
     /// After a revocation, find the objects that rested on the key. Also after a copy may have
     /// been replaced, for as long as there are any.
-    fn look_for_unconfirmed(&self, name: &str) -> Result<(), StoreError> {
+    fn look_for_unconfirmed(&self, name: &str) -> Result<(), Failure> {
         let members = self.members()?;
         let (before, old) = {
             let upkeep = lock(&self.upkeep);

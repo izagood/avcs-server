@@ -23,6 +23,7 @@ use tokio::sync::watch;
 
 use crate::answer::{Answer, UNUSABLE};
 use crate::auth::{Credential, Nonces, Signed, Spent};
+use crate::errors::Failure;
 use crate::limits::{
     BATCH_OBJECTS, BODY_MEMORY, FETCH_BYTES, FETCH_OIDS, LANDED_NAME_BYTES, LANDED_NAMES,
     LANDED_TOTAL, MEMBERSHIPS, OPERATION_DEPS, OTHER_COPIES, OTHER_COPIES_PER_MINUTE, REDACTIONS,
@@ -197,7 +198,7 @@ impl Repo {
         store: ObjectStore,
         roots: Vec<PublicKey>,
         decided: Decided,
-    ) -> Result<Self, StoreError> {
+    ) -> Result<Self, Failure> {
         let repo = Self {
             store,
             roots,
@@ -222,7 +223,7 @@ impl Repo {
         if let Some(first) = done.damaged.first.into_iter().next() {
             // What it says to evict may still be there.
             let (oid, reason) = (first.oid, first.reason);
-            return Err(StoreError::Corrupt { oid, reason });
+            return Err(StoreError::Corrupt { oid, reason }.into());
         }
         // Otherwise it is counted later, as it may take a while.
         if repo.countable()?.is_empty() {
@@ -239,7 +240,7 @@ impl Repo {
     /// Apply the stored redactions. Those that no admin signed are left out, and told of. Only
     /// for whoever holds the turn to write, and after everything of a request is stored: who is an
     /// admin may depend on it. If a revocation is not there any more, this fails and evicts nothing.
-    fn redact(&self) -> Result<Redactions, StoreError> {
+    fn redact(&self) -> Result<Redactions, Failure> {
         lock(&self.members).read_again(&self.store, &self.roots, &self.decided)?;
         let done = apply_redactions(&self.store)?;
         if done.applied > 0 {
@@ -275,7 +276,7 @@ impl Repo {
     /// Compare all copies of each object that needs a signature, if memberships came in, and see to
     /// it that the best one is read. This can take long and does not keep others from writing.
     /// Tells whether an object may have lost its signature.
-    pub(crate) fn compare_copies(&self) -> Result<bool, StoreError> {
+    pub(crate) fn compare_copies(&self) -> Result<bool, Failure> {
         if !self.compare.swap(false, Ordering::Relaxed) {
             return Ok(false);
         }
@@ -286,7 +287,8 @@ impl Repo {
         }
         // Until all of it succeeds, it is still to be done. A request that applies a redaction may
         // take a temporary file away from this.
-        let result = self.store.compare_copies().and_then(|done| {
+        let result = self.store.compare_copies().map_err(Failure::from);
+        let result = result.and_then(|done| {
             if done.replaced > 0 {
                 // One of them may be a redaction that counts now.
                 let _alone = lock(&self.writing);
@@ -346,7 +348,7 @@ impl Repo {
 
     /// Count what was there at the start, if that is not done yet. Writes go on meanwhile, and are
     /// added to it. What cannot be used counts nothing.
-    pub(crate) fn count_usage(&self) -> Result<(), StoreError> {
+    pub(crate) fn count_usage(&self) -> Result<(), Failure> {
         let (is_first, there, members) = {
             let _alone = lock(&self.writing);
             if lock(&self.usage).is_complete() {
@@ -382,7 +384,7 @@ impl Repo {
         crate::log_first("warning", &self.name(), damaged.into_iter());
         lock(&self.usage).end(unread);
         // Said once, however often it is tried.
-        error.filter(|_| is_first).map_or(Ok(()), Err)
+        error.filter(|_| is_first).map_or(Ok(()), |e| Err(e.into()))
     }
 
     /// Add something new to what its member has, if there is room for it.
@@ -409,7 +411,7 @@ impl Repo {
     }
 
     /// Who signed the most operations, for the log.
-    pub(crate) fn most_operations(&self) -> Result<Vec<String>, StoreError> {
+    pub(crate) fn most_operations(&self) -> Result<Vec<String>, Failure> {
         let members = self.members()?;
         let usage = lock(&self.usage);
         if !usage.is_counted() {
@@ -423,7 +425,7 @@ impl Repo {
     }
 
     /// How the repository is, for `/version`: what an operator or a member may have to look after.
-    pub(crate) fn state(&self) -> Result<Json, StoreError> {
+    pub(crate) fn state(&self) -> Result<Json, Failure> {
         Ok(json!({
             "packFailed": self.pack_failed(),
             "tooLargeToPack": self.too_large_to_pack(),
@@ -440,13 +442,13 @@ impl Repo {
     }
 
     /// The members as of now.
-    pub fn members(&self) -> Result<Arc<Members>, StoreError> {
+    pub fn members(&self) -> Result<Arc<Members>, Failure> {
         lock(&self.members).get(&self.store, &self.roots, &self.decided)
     }
 
     /// Fail if a revocation that was there is not there any more, or not as a root signed it. This
     /// keeps nobody else from asking who is a member.
-    pub(crate) fn see_to_revocations(&self) -> Result<(), StoreError> {
+    pub(crate) fn see_to_revocations(&self) -> Result<(), Failure> {
         see_to_revocations(&self.store, &self.roots, &self.members()?.revoked)
     }
 

@@ -223,6 +223,8 @@ a proxy that is not named sends no header at all.
 - **Errors**: when a request fails for a reason that the answer does not tell, the log does, with the name
   of the repository. The same error is told at most once a minute for each repository, with how often it
   came up since the last line. Of many different ones the log tells the first, and counts the others.
+  Memberships and packs that are not there any more are told apart from all other errors: each time the
+  log names the first that is missing, so look again after you put it back.
 - **Left out**: records and files that are not damaged but no objects to this server, such as ones that
   nest too deeply, do not keep a repository from being served. The log says at each start how many there
   are and names the first. They are listed in `/have`, but nobody gets them.

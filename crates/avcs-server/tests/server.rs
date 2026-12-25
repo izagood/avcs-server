@@ -3330,6 +3330,93 @@ fn the_log_tells_of_an_error_once_and_not_for_each_request() {
     }
 }
 
+/// Whether the owner of `dir` may write in it and below.
+fn set_writable(dir: &Path, writable: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if writable { 0o755 } else { 0o555 };
+    fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            set_writable(&path, writable);
+        }
+    }
+}
+
+#[test]
+fn the_log_names_what_is_gone_whatever_else_it_tells() {
+    let cases = [
+        ("reads", 1, "/reduced"),
+        ("reads", 0, "/reduced"),
+        ("reads", 1, "/objects"),
+        ("writes", 1, "/reduced"),
+        ("writes", 0, "/reduced"),
+    ];
+    for (others, pack, path) in cases {
+        let case = format!("{others}, pack-{pack}, {path}");
+        let data = TempDir::new().unwrap();
+        let (s, [a, _], end) = two_packs(&data);
+        let blobs = (0..25).map(|n| blob(&format!("content {n}")));
+        let blobs: Vec<_> = blobs.collect();
+        for blob in blobs.iter().filter(|_| others == "reads") {
+            assert_eq!(s.post("human:a", &a, "/objects", blob).status, 200);
+        }
+        let root = s.root.clone();
+        drop(s);
+        let (s, mut child, log) = start_apart(data.path(), &root);
+        let repo = data.path().join("acme/web");
+        let objects = repo.join(".avcs/objects");
+        if others == "writes" {
+            set_writable(&objects, false);
+        }
+        for blob in &blobs {
+            let r = match others {
+                "reads" => {
+                    fs::write(file_of(&repo, &oid(blob)), "{").unwrap();
+                    s.get(&format!("/objects/{}", oid(blob)))
+                }
+                _ => s.post("human:a", &a, "/objects", blob),
+            };
+            assert_eq!(r.status, 500, "{case}: {}", r.body);
+        }
+        let read = || fs::read_to_string(&log).unwrap();
+        assert!(
+            read().contains("other errors, such as"),
+            "{case}: {}",
+            read()
+        );
+
+        for kind in ["idx", "pack"] {
+            fs::remove_file(repo.join(format!(".avcs/packs/pack-{pack}.{kind}"))).unwrap();
+        }
+        let r = match path {
+            "/reduced" => s.get(path),
+            _ => {
+                let key = generate_keypair().unwrap();
+                let member = membership("human:n", &key, "proposer", &root);
+                s.post("root", &root, path, &member)
+            }
+        };
+        let says = json!({ "error": "the repository could not be read or written" });
+        assert_eq!((r.status, r.body), (500, says), "{case}");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        set_writable(&objects, true);
+
+        let name = match pack {
+            1 => oid(&end),
+            _ => "pack-0.".to_owned(),
+        };
+        let is_it = |l: &&str| l.starts_with("avcs-server error: acme/web: ") && l.contains(&name);
+        assert_eq!(
+            read().lines().filter(is_it).count(),
+            1,
+            "{case}: {}",
+            read()
+        );
+    }
+}
+
 #[test]
 fn a_view_is_reduced_only_with_all_packs() {
     for last in ["decision", "reviewer", "proposer", "operation"] {

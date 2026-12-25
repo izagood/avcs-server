@@ -153,6 +153,8 @@ pub const OPERATION_DEP_BYTES: u64 = 140;
 pub const ERROR_AGAIN: Duration = Duration::from_secs(60);
 /// Errors of one repository that are told apart in that time. The others are counted together.
 pub const ERRORS_TOLD: usize = 20;
+/// The same for each kind of error that has room of its own.
+pub const CHECKS_TOLD: usize = 10;
 /// Repositories whose errors are kept apart. Any others share the room of one.
 pub const ERROR_REPOS: usize = 256;
 /// Characters of an error that the log has.
