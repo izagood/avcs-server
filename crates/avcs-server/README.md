@@ -146,8 +146,9 @@ What one member signed in a repository has limits of its own, below those of `/r
 
 All keys of the member that count are added up. Over a limit, what is new and would count is refused with
 413, and the log names the member once. What is stored stays and is read as before, and memberships,
-revocations and redactions are always taken. An intent is refused if a member whose operations name it has no
-room for it. To make room, revoke the key and enlist a new one: what the old key signed counts for the
+revocations and redactions are always taken. An intent that operations name is refused only if none of the
+members who signed them has room for it. If one has, it is taken and counts for all of them, even if that puts
+another over the limit. To make room, revoke the key and enlist a new one: what the old key signed counts for the
 limits no more. **Nor does it count in a view**, but for operations that were finalized or promoted, until it
 is signed again. So a `pass` may have to be given again before what needs one can be finalized.
 

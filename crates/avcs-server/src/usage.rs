@@ -3,7 +3,7 @@
 //! Everything here is a sum over what is stored, and does not depend on the order in which that
 //! came or is read. So a server that starts again finds the same.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use avcs_core::identity::PublicKey;
 use avcs_core::{Value, canonicalize, sha256_hex};
@@ -379,28 +379,34 @@ impl Usage {
                 if self.intents.contains_key(digest) {
                     return Ok(());
                 }
-                let names = |s: &Share| s.intents.contains_key(digest);
-                let naming = self.by.iter().filter(|(_, s)| names(s));
-                let naming: Vec<_> = naming.map(|(k, s)| (s.actor.clone(), *k)).collect();
-                for (actor, key) in &naming {
+                let naming = self.by.iter();
+                let naming = naming.filter(|(_, s)| s.intents.contains_key(digest));
+                let naming: Vec<_> = naming.map(|(key, s)| (s.actor.as_str(), *key)).collect();
+                // One whose key was revoked does not count.
+                let counting = naming.iter().copied();
+                let counting = counting.filter(|(actor, key)| members.keys(actor).contains(key));
+                // Each member once, whichever of their keys they used.
+                let counting: BTreeMap<_, _> = counting.collect();
+                let mut full = Vec::new();
+                for (actor, key) in counting {
                     let keys = members.keys(actor);
-                    if !keys.contains(key) {
-                        // Revoked: it counts no more.
-                        continue;
-                    }
                     let times = naming.iter().filter(|(_, k)| keys.contains(k)).count();
                     let more = bytes * times as u64;
-                    let who = (actor.as_str(), *key);
-                    self.fits(members, who, ("memberBytes", MEMBER_BYTES, more), |s| {
-                        s.bytes
-                    })?;
+                    match self.over(members, actor, (MEMBER_BYTES, more), |s| s.bytes) {
+                        Some(sum) => full.push((actor.to_owned(), key, sum)),
+                        // Room with one of them is enough.
+                        None => return Ok(()),
+                    }
                 }
-                Ok(())
+                if full.is_empty() {
+                    return Ok(());
+                }
+                Err(self.full(("memberBytes", MEMBER_BYTES), full))
             }
         }
     }
 
-    /// Whether a member may have so much `more`. One with several keys has no more than others.
+    /// Whether a member may have so much `more`.
     fn fits(
         &mut self,
         members: &Members,
@@ -408,14 +414,36 @@ impl Usage {
         (limit, max, more): (&'static str, u64, u64),
         of: impl Fn(&Share) -> u64,
     ) -> Result<(), Full> {
-        let keys: HashSet<_> = members.keys(actor).into_iter().collect();
-        let sum: u64 = keys.iter().filter_map(|k| self.by.get(k)).map(of).sum();
-        if more == 0 || sum + more <= max {
-            return Ok(());
+        match self.over(members, actor, (max, more), of) {
+            Some(sum) => Err(self.full((limit, max), vec![(actor.to_owned(), key, sum)])),
+            None => Ok(()),
         }
-        let is_news = self.told.insert((key, limit));
-        let news = is_news.then(|| (actor.to_owned(), sum));
-        Err(Full { limit, max, news })
+    }
+
+    /// How much a member has, if so much `more` is over the limit. One with several keys has no
+    /// more room than others.
+    fn over(
+        &self,
+        members: &Members,
+        actor: &str,
+        (max, more): (u64, u64),
+        of: impl Fn(&Share) -> u64,
+    ) -> Option<u64> {
+        let keys: HashSet<_> = members.keys(actor).into_iter().collect();
+        let sum = keys.iter().filter_map(|k| self.by.get(k)).map(of).sum();
+        (more > 0 && sum + more > max).then_some(sum)
+    }
+
+    /// Something is refused, as none of `who` has room for it.
+    fn full(
+        &mut self,
+        (limit, max): (&'static str, u64),
+        who: Vec<(String, PublicKey, u64)>,
+    ) -> Full {
+        let mut who = who.into_iter();
+        let news = who.find(|(_, key, _)| self.told.insert((*key, limit)));
+        let news = news.map(|(actor, _, sum)| (actor, sum));
+        Full { limit, max, news }
     }
 
     #[cfg(test)]
@@ -437,6 +465,11 @@ impl Usage {
         share.bytes += bytes;
         share.operations += operations;
         share.deps += deps;
+    }
+
+    #[cfg(test)]
+    pub fn give_room(&mut self, key: &PublicKey, bytes: u64) {
+        self.by.get_mut(key).unwrap().bytes -= bytes;
     }
 
     /// How many operations each member signed with each key that counts, the most first.
