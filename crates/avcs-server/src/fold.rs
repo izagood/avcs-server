@@ -427,6 +427,8 @@ impl Repo {
             // The members are read again for this. So whatever it says goes only with all
             // revocations, and so does what was made before.
             self.see_to_revocations()?;
+            // The same goes for all else that counts.
+            self.see_to_packs()?;
             let stopped = fold.as_ref().is_err_and(RepoError::is_stopped);
             if stopped && let Some((settled, outcome)) = last {
                 return Ok(self.finish(view, self.if_settled(settled, outcome)));
