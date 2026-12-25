@@ -129,16 +129,18 @@ impl Repo {
         lock(&self.members).forget();
         // Whatever rests on them is looked at again, too.
         self.wake();
-        self.members()?;
-        crate::log(
-            "info",
-            format_args!("{name}: the memberships were read again"),
-        );
+        if self.members().is_ok() {
+            crate::log(
+                "info",
+                format_args!("{name}: the memberships were read again"),
+            );
+        }
         Ok(())
     }
 
     /// Whether the memberships that were read last are those that are there. Nobody has to wait
-    /// while this looks. After an error whoever asks for them reads them in any case.
+    /// while this looks. If they cannot be read, whoever asks for them tries again, and the log
+    /// tells of it then, so this does not.
     fn has_all_members(&self) -> Result<bool, Failure> {
         if !lock(&self.members).is_read() {
             return Ok(true);
@@ -147,7 +149,7 @@ impl Repo {
         let mut there = there.map_err(Failure::of_memberships)?;
         there.sort();
         there.dedup();
-        Ok(self.members()?.oids == there)
+        Ok(self.members().map_or(true, |m| m.oids == there))
     }
 
     fn look_after(&self, name: &str, after: Option<usize>) {
