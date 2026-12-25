@@ -1,0 +1,221 @@
+//! What the server does to its repositories on its own: packing, and looking for objects that
+//! nobody vouches for any more.
+
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use avcs_store::StoreError;
+
+use crate::limits::PACK_BYTES;
+use crate::members::Members;
+use crate::repo::{Repo, SIGNED, confirmed, lock};
+use crate::repos::Repos;
+
+/// How often the server looks whether there is something to do.
+pub const EVERY: Duration = Duration::from_secs(60);
+/// How long it waits after a pack that failed.
+const AGAIN: Duration = Duration::from_secs(600);
+/// Lies next to `.avcs` during a pack, so that the next start can tell of one that was cut off.
+const PACKING: &str = ".avcs-server.packing";
+
+/// What is known about a repository since the last look.
+#[derive(Debug, Default)]
+pub(crate) struct Upkeep {
+    /// The write that the last look saw.
+    seen: Option<u64>,
+    /// When the last pack failed, if it did.
+    failed: Option<Instant>,
+    /// The revocations at the last look for unconfirmed objects.
+    revoked: Vec<String>,
+    /// Objects whose stored copy is not signed by a member of now.
+    unconfirmed: Arc<Vec<String>>,
+}
+
+impl Repos {
+    /// Look after every repository once. Repositories with `after` loose objects are packed.
+    pub fn look_after(&self, after: Option<usize>) {
+        for (name, repo) in self.all_open() {
+            repo.look_after(&name, after);
+        }
+    }
+}
+
+impl Repo {
+    /// Whether the last pack failed.
+    pub fn pack_failed(&self) -> bool {
+        lock(&self.upkeep).failed.is_some()
+    }
+
+    /// The objects whose stored copy was signed with a key that is revoked by now. They stay, as
+    /// what a member did before stays; a copy that another key signed takes their place.
+    pub fn unconfirmed(&self) -> Arc<Vec<String>> {
+        lock(&self.upkeep).unconfirmed.clone()
+    }
+
+    fn look_after(&self, name: &str, after: Option<usize>) {
+        let now = *self.changes().borrow();
+        let (due, news) = {
+            let mut upkeep = lock(&self.upkeep);
+            let news = upkeep.seen != Some(now);
+            upkeep.seen = Some(now);
+            (upkeep.failed.map_or(news, |at| at.elapsed() >= AGAIN), news)
+        };
+        if let Some(after) = after.filter(|_| due) {
+            match self.loose() {
+                Ok((count, _)) if count < after => {}
+                Ok((count, bytes)) if bytes > PACK_BYTES => crate::log(
+                    "warning",
+                    format_args!("{name}: {count} loose objects are too large to pack at once"),
+                ),
+                Ok(_) => _ = self.pack(name),
+                Err(e) => crate::log("error", format_args!("{name}: {e}")),
+            }
+        }
+        if let Err(e) = news.then(|| self.look_for_unconfirmed(name)).transpose() {
+            crate::log("error", format_args!("{name}: {e}"));
+        }
+    }
+
+    /// Put the loose objects in a pack. Others may write meanwhile: a write that has to choose
+    /// between copies waits, and is asked to try again after ten seconds.
+    pub fn pack(&self, name: &str) -> Result<usize, StoreError> {
+        // Not while temporary files are removed: some may be of this pack.
+        let _alone = lock(&self.packing);
+        let note = self.packing_note();
+        let packed = fs::write(&note, "")
+            .map_err(|source| StoreError::Io {
+                path: note.clone(),
+                source,
+            })
+            .and_then(|()| self.store.pack());
+        _ = fs::remove_file(&note);
+        match &packed {
+            Ok(n) => crate::log("info", format_args!("{name}: {n} objects packed")),
+            Err(e) => crate::log(
+                "error",
+                format_args!("{name}: packing failed, and is tried again later: {e}"),
+            ),
+        }
+        lock(&self.upkeep).failed = packed.is_err().then(Instant::now);
+        packed
+    }
+
+    /// Tell of a pack that was cut off when the server was killed. What it left was put right
+    /// when the repository was opened.
+    pub(crate) fn tell_of_cut_off_pack(&self) -> io::Result<()> {
+        match fs::remove_file(self.packing_note()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+            Ok(()) => {
+                crate::log(
+                    "warning",
+                    format_args!(
+                        "{}: the server was killed while packing. Everything was checked",
+                        self.name()
+                    ),
+                );
+                Ok(())
+            }
+        }
+    }
+
+    fn packing_note(&self) -> PathBuf {
+        self.store.root().with_file_name(PACKING)
+    }
+
+    /// How many objects a pack would take in, and their size.
+    fn loose(&self) -> Result<(usize, u64), StoreError> {
+        let dir = self.store.root().join("objects");
+        let count = || -> io::Result<(usize, u64)> {
+            let (mut count, mut bytes) = (0, 0);
+            for shard in fs::read_dir(&dir)? {
+                let shard = shard?;
+                if !shard.file_type()?.is_dir() {
+                    continue;
+                }
+                for file in fs::read_dir(shard.path())? {
+                    let file = file?;
+                    let name = file.file_name();
+                    let name = name.to_string_lossy();
+                    if name.ends_with(".json") && !name.starts_with("blob_") {
+                        count += 1;
+                        // One that is gone by now takes no room.
+                        bytes += file.metadata().map_or(0, |m| m.len());
+                    }
+                }
+            }
+            Ok((count, bytes))
+        };
+        count().map_err(|source| StoreError::Io {
+            path: dir.clone(),
+            source,
+        })
+    }
+
+    /// After a revocation, find the objects that rested on the key. Also after a copy may have
+    /// been replaced, for as long as there are any.
+    fn look_for_unconfirmed(&self, name: &str) -> Result<(), StoreError> {
+        let members = self.members()?;
+        let (before, old) = {
+            let upkeep = lock(&self.upkeep);
+            (upkeep.revoked.clone(), upkeep.unconfirmed.clone())
+        };
+        let candidates = match (members.revoked == before, old.is_empty()) {
+            (true, true) => return Ok(()),
+            (true, false) => old.to_vec(),
+            (false, _) => self.store.list_oids(None)?,
+        };
+        let mut found = Vec::new();
+        for oid in candidates {
+            if !self.is_confirmed(&members, &oid)? {
+                found.push(oid);
+            }
+        }
+        found.sort();
+        if *old != found && !found.is_empty() {
+            let n = found.len();
+            crate::log(
+                "warning",
+                format_args!(
+                    "{name}: {n} objects are signed only with keys that are revoked, see /unconfirmed"
+                ),
+            );
+        }
+        let mut upkeep = lock(&self.upkeep);
+        upkeep.revoked = members.revoked;
+        upkeep.unconfirmed = Arc::new(found);
+        Ok(())
+    }
+
+    fn is_confirmed(&self, members: &Members, oid: &str) -> Result<bool, StoreError> {
+        let Some((kind, _)) = oid.rsplit_once('_') else {
+            return Ok(true);
+        };
+        if !SIGNED.contains(&kind) {
+            return Ok(true);
+        }
+        match self.store.get(oid) {
+            Ok(object) => Ok(confirmed(members, kind, &object)),
+            Err(StoreError::NotFound(_)) => Ok(true),
+            Err(StoreError::Corrupt { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Start looking after the repositories, now and then [`EVERY`] so often, until the server ends.
+pub async fn run(repos: Arc<Repos>, after: Option<usize>) {
+    let mut every = tokio::time::interval(EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        let repos = repos.clone();
+        // Waited for at the end, so that a pack is not cut off.
+        if let Err(e) = tokio::task::spawn_blocking(move || repos.look_after(after)).await {
+            crate::log("error", format_args!("upkeep failed: {e}"));
+        }
+    }
+}

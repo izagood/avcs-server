@@ -25,6 +25,7 @@ use crate::limits::{
     OTHER_COPIES, OTHER_COPIES_PER_MINUTE, REDACTIONS, SIGNED_BY,
 };
 use crate::members::{Members, Role, Watched, is_endorsed, is_usable, signature};
+use crate::upkeep::Upkeep;
 
 /// The ref to the set of landed workspaces.
 const LANDED: &str = "workspaces.landed";
@@ -117,13 +118,16 @@ type Verdicts = Vec<Option<Result<String, Refusal>>>;
 /// An open repository.
 #[derive(Debug)]
 pub struct Repo {
-    store: ObjectStore,
+    pub(crate) store: ObjectStore,
     roots: Vec<PublicKey>,
     members: Mutex<Watched>,
     /// When each account last sent objects that are stored with another signature.
     copies: Mutex<HashMap<String, VecDeque<Instant>>>,
     /// The stored redactions that have no effect, as no admin signed them.
     unapplied: Mutex<Vec<String>>,
+    pub(crate) upkeep: Mutex<Upkeep>,
+    /// Held while packing, and while temporary files are removed.
+    pub(crate) packing: Mutex<()>,
     /// Changes with every write.
     changed: watch::Sender<u64>,
     /// Held during a write.
@@ -139,6 +143,8 @@ impl Repo {
             members: Mutex::default(),
             copies: Mutex::default(),
             unapplied: Mutex::default(),
+            upkeep: Mutex::default(),
+            packing: Mutex::default(),
             changed: watch::Sender::new(0),
             writing: Arc::default(),
         };
@@ -155,8 +161,9 @@ impl Repo {
     fn redact(&self) -> Result<(), StoreError> {
         let done = apply_redactions(&self.store)?;
         if done.applied > 0 {
-            // Nobody else writes, so whatever is temporary is of a writer that is gone, and may
-            // hold what was just redacted.
+            // Nobody else writes or packs, so whatever is temporary is of a writer that is gone,
+            // and may hold what was just redacted.
+            let _alone = lock(&self.packing);
             _ = self.store.remove_leftovers(Duration::ZERO)?;
             crate::log(
                 "info",
@@ -183,7 +190,7 @@ impl Repo {
     }
 
     /// For the log.
-    fn name(&self) -> std::path::Display<'_> {
+    pub(crate) fn name(&self) -> std::path::Display<'_> {
         let avcs = self.store.root();
         avcs.parent().unwrap_or(avcs).display()
     }
@@ -314,6 +321,11 @@ impl Repo {
     /// `GET /refs`
     pub fn refs(&self) -> Result<Answer, Answer> {
         Ok(Answer::ok(json!({ "refs": self.store.list_refs()? })))
+    }
+
+    /// `GET /unconfirmed`: what to send again, signed with another key.
+    pub fn unconfirmed_oids(&self) -> Result<Answer, Answer> {
+        Ok(Answer::ok(json!({ "oids": *self.unconfirmed() })))
     }
 
     /// `GET /landed`
@@ -573,6 +585,23 @@ fn address(kind: &str, map: &Map) -> Result<String, String> {
     let object = Value::Obj(map.clone());
     assert_interop_safe(&object, kind).map_err(|e| e.to_string())?;
     compute_oid(kind, map).map_err(|e| e.to_string())
+}
+
+/// The types of object that count because a member they name signed them.
+pub(crate) const SIGNED: [&str; 8] = [
+    "operation",
+    "evidence",
+    "decision",
+    "approval",
+    "promotion",
+    "override",
+    "release",
+    "redaction",
+];
+
+/// Whether `object`, of one of the [`SIGNED`] types, would be accepted from its signer today.
+pub(crate) fn confirmed(members: &Members, kind: &str, object: &Value) -> bool {
+    authorize(members, &[], Role::Proposer, kind, object).is_ok()
 }
 
 /// Whether an object may be stored: some count only with the signature of a member who may make

@@ -1,9 +1,10 @@
 //! `avcs-server`: settings come from the environment, see the README.
 
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use avcs_server::config::Config;
-use avcs_server::{http, repos::Repos};
+use avcs_server::{http, repos::Repos, upkeep};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -27,6 +28,7 @@ async fn run() -> Result<(), String> {
     let repos = tokio::task::spawn_blocking(move || Repos::open(&data, &roots))
         .await
         .map_err(|e| e.to_string())??;
+    let repos = Arc::new(repos);
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(|e| format!("{}: {e}", config.listen))?;
@@ -35,6 +37,7 @@ async fn run() -> Result<(), String> {
         "avcs-server listening at http://{address}  (data: {})",
         config.data.display()
     );
+    tokio::spawn(upkeep::run(repos.clone(), config.pack_after));
     let stop = async move {
         tokio::select! {
             _ = terminate.recv() => {}
