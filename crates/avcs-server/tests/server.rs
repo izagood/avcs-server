@@ -3249,9 +3249,14 @@ fn a_view_is_reduced_only_with_all_revocations() {
 #[test]
 fn a_revocation_counts_for_a_view_only_as_the_root_signed_it() {
     let data = TempDir::new().unwrap();
-    let (s, [_, gone], end) = two_packs(&data);
+    let (s, [a, gone], end) = two_packs(&data);
     let repo = data.path().join("acme/web");
     written_too_late(&s, &repo, &gone);
+    // Then the end of the log does not have the memberships read again.
+    for title in ["1", "2", "3", "4"] {
+        let r = s.post("human:a", &a, "/objects", &intent(title));
+        assert_eq!(r.status, 200);
+    }
     replace_copy(&repo, &unsigned(end.clone()));
     assert_eq!(s.get("/reduced").status, 500);
     fs::remove_file(file_of(&repo, &oid(&end))).unwrap();
