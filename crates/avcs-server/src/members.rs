@@ -386,7 +386,8 @@ pub(crate) fn see_to_revocations(
     Ok(())
 }
 
-fn gone(oid: &str) -> StoreError {
+/// That a membership is not there any more.
+pub(crate) fn gone(oid: &str) -> StoreError {
     StoreError::Corrupt {
         oid: oid.to_owned(),
         reason: "it was there before, and is not any more".into(),
@@ -405,15 +406,14 @@ pub struct Watched {
 }
 
 impl Watched {
-    /// Like [`get`](Self::get), but from the store in any case.
-    pub fn read_again(
-        &mut self,
-        store: &ObjectStore,
-        roots: &[PublicKey],
-        decided: &Decided,
-    ) -> Result<Arc<Members>, StoreError> {
+    /// Read them from the store the next time in any case.
+    pub fn forget(&mut self) {
         self.members = None;
-        self.get(store, roots, decided)
+    }
+
+    /// The revocations that were there when the members were read last, in order.
+    pub fn revoked(&self) -> &[String] {
+        &self.revoked
     }
 
     /// The members as of now. After an error there are none until reading them succeeds. It is one,

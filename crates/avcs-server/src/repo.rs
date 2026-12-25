@@ -13,7 +13,8 @@ use avcs_core::identity::PublicKey;
 use avcs_core::value::Map;
 use avcs_core::{Value, assert_interop_safe, base64, canonicalize, compute_oid};
 use avcs_objects::{self as objects, Blob, Decision, Operation, OperationKind, Promotion};
-use avcs_store::redaction::{Redactions, apply_redactions};
+use avcs_store::membership::Roster;
+use avcs_store::redaction::Redactions;
 use avcs_store::{ObjectStore, Put, StoreError};
 use axum::body::Bytes;
 use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -26,11 +27,12 @@ use crate::auth::{Credential, Nonces, Signed, Spent};
 use crate::limits::{
     BATCH_OBJECTS, BODY_MEMORY, FETCH_BYTES, FETCH_OIDS, LANDED_NAME_BYTES, LANDED_NAMES,
     LANDED_TOTAL, MEMBERSHIPS, OPERATION_DEPS, OTHER_COPIES, OTHER_COPIES_PER_MINUTE, REDACTIONS,
-    SIG_ALG_BYTES, SIG_BYTES, SIG_KEY_ID_BYTES, SIGNED_BY, SMALL_ANSWER, UNAPPLIED_NAMED,
+    ROSTER_ATTEMPTS, SIG_ALG_BYTES, SIG_BYTES, SIG_KEY_ID_BYTES, SIGNED_BY, SMALL_ANSWER,
+    UNAPPLIED_NAMED,
 };
 use crate::members::{
-    Decided, Members, Role, Watched, is_endorsed, is_revocation, is_usable, see_to_revocations,
-    signature,
+    Decided, Members, Role, Watched, gone, is_endorsed, is_revocation, is_usable,
+    see_to_revocations, signature,
 };
 use crate::upkeep::Upkeep;
 use crate::usage::{COUNTED, Entry, Usage, is_overlong, signer};
@@ -181,7 +183,9 @@ pub struct Repo {
     recent: Mutex<Vec<Recent>>,
     /// Held while packing, and while temporary files are removed.
     pub(crate) packing: Mutex<()>,
-    /// Held while a request writes, or redactions are applied.
+    /// Set when the server ends, so that no further pack is begun.
+    pub(crate) ending: AtomicBool,
+    /// Held while a request writes, or redactions are applied. No membership is stored without it.
     writing: Mutex<()>,
     /// Whether memberships came in since the copies of objects were compared: another copy of an
     /// object may be the better one now.
@@ -211,6 +215,7 @@ impl Repo {
             upkeep: Mutex::default(),
             recent: Mutex::default(),
             packing: Mutex::default(),
+            ending: AtomicBool::new(false),
             writing: Mutex::default(),
             compare: AtomicBool::new(false),
             changed: watch::Sender::new(0),
@@ -237,11 +242,39 @@ impl Repo {
     }
 
     /// Apply the stored redactions. Those that no admin signed are left out, and told of. Only
-    /// for whoever holds the turn to write, and after everything of a request is stored: who is an
-    /// admin may depend on it. If a revocation is not there any more, this fails and evicts nothing.
+    /// after everything of a request is stored, as who is an admin may depend on it, and for
+    /// whoever does not hold `writing`. If a revocation is not there any more, this fails and
+    /// evicts nothing.
     fn redact(&self) -> Result<Redactions, StoreError> {
-        lock(&self.members).read_again(&self.store, &self.roots, &self.decided)?;
-        let done = apply_redactions(&self.store)?;
+        self.redact_after(|| ())
+    }
+
+    /// [`redact`](Self::redact), calling `loaded` whenever the memberships were read.
+    fn redact_after(&self, mut loaded: impl FnMut()) -> Result<Redactions, StoreError> {
+        let mut load = || {
+            let roster = Roster::load(&self.store);
+            loaded();
+            roster
+        };
+        let mut attempts = || {
+            // Reading them takes long if there are many, and nobody has to wait for it.
+            for _ in 0..ROSTER_ATTEMPTS {
+                let roster = load()?;
+                let alone = lock(&self.writing);
+                if let Some(done) = self.redact_by(&roster)? {
+                    return Ok((alone, done));
+                }
+            }
+            let alone = lock(&self.writing);
+            for _ in 0..ROSTER_ATTEMPTS {
+                if let Some(done) = self.redact_by(&load()?)? {
+                    return Ok((alone, done));
+                }
+            }
+            // Another program stores one after the other.
+            Err(StoreError::LockTimeout("memberships".into()))
+        };
+        let (_alone, done) = attempts().inspect_err(|_| lock(&self.members).forget())?;
         if done.applied > 0 {
             // Nobody else writes or packs, so whatever is temporary is of a writer that is gone,
             // and may hold what was just redacted.
@@ -272,6 +305,25 @@ impl Repo {
         Ok(done)
     }
 
+    /// Apply the redactions by `roster`, for whoever holds `writing`. `None` if it lacks a
+    /// membership that is there by now; nothing was changed then.
+    fn redact_by(&self, roster: &Roster) -> Result<Option<Redactions>, StoreError> {
+        // Before asking whether the list is current: then one that it lacks was there before.
+        let known = lock(&self.members).revoked().to_vec();
+        if !roster.is_current()? {
+            return Ok(None);
+        }
+        let there = roster.revocations();
+        if let Some(oid) = known.iter().find(|oid| there.binary_search(oid).is_err()) {
+            return Err(gone(oid));
+        }
+        if known != there {
+            // Whoever asks who is a member goes by the same revocations from now on.
+            lock(&self.members).forget();
+        }
+        roster.apply_redactions()
+    }
+
     /// Compare all copies of each object that needs a signature, if memberships came in, and see to
     /// it that the best one is read. This can take long and does not keep others from writing.
     /// Tells whether an object may have lost its signature.
@@ -289,7 +341,6 @@ impl Repo {
         let result = self.store.compare_copies().and_then(|done| {
             if done.replaced > 0 {
                 // One of them may be a redaction that counts now.
-                let _alone = lock(&self.writing);
                 self.redact()?;
                 self.wake();
                 let n = done.replaced;
@@ -426,7 +477,6 @@ impl Repo {
     pub(crate) fn state(&self) -> Result<Json, StoreError> {
         Ok(json!({
             "packFailed": self.pack_failed(),
-            "tooLargeToPack": self.too_large_to_pack(),
             "unappliedRedactions": lock(&self.unapplied).count,
             "unconfirmedObjects": self.unconfirmed().len(),
             "unverifiedMemberships": self.members()?.unverified.len(),
@@ -754,7 +804,7 @@ impl Repo {
     /// Check objects one by one, and store those that pass. Memberships come first, as they
     /// decide who may send the rest.
     fn store_all(&self, sender: &Sender, objects: Vec<Value>) -> Result<Verdicts, Answer> {
-        let _alone = lock(&self.writing);
+        let alone = lock(&self.writing);
         let mut verdicts: Verdicts = objects.iter().map(|_| None).collect();
         let mut seen = HashSet::new();
         let mut copies = 0;
@@ -856,6 +906,7 @@ impl Repo {
             stored?;
         }
         // Also when it was there already: applying it may have failed the last time.
+        drop(alone);
         if redacts {
             self.redact()?;
         }
@@ -882,6 +933,9 @@ impl Repo {
             self.compare.store(true, Ordering::Relaxed);
         }
         // Also after an error, as some may be stored.
+        if has_members && stored.is_err() {
+            lock(&self.members).forget();
+        }
         self.wake();
         for (at, put) in at.into_iter().zip(stored?) {
             if put.existed && !put.replaced {
@@ -2015,5 +2069,103 @@ mod tests {
         assert!(matches!(verdicts[0], Some(Ok(_))), "{verdicts:?}");
         let unsettled = lock(&repo.unsettled);
         assert_eq!((unsettled.count, unsettled.writing), (1, false));
+    }
+
+    /// A repository where `a` is an admin and redacted a blob, which is not applied yet, with a
+    /// revocation of `a` that is not stored. Returns the oid of the blob, too.
+    fn with_redaction(dir: &std::path::Path) -> (Repo, Value, String, Keypair) {
+        let [root, a] = [(); 2].map(|()| generate_keypair().unwrap());
+        let roots = vec![public(&root)];
+        let store = ObjectStore::new(dir).with_roots(roots.clone());
+        store.init().unwrap();
+        store.put(&member("a", &a, &root, None)).unwrap();
+        let repo = Repo::new(store, roots, Decided::default()).unwrap();
+        let blob = json!({ "type": "blob", "encoding": "utf8", "data": "secret" });
+        let blob = Value::from_json(&blob.to_string()).unwrap();
+        let blob = repo.store.put(&blob).unwrap();
+        let redaction = json!({ "type": "redaction", "blobOid": blob, "reason": "r", "by": "a",
+            "createdAt": "t" });
+        repo.store.put(&signed(redaction, &a)).unwrap();
+        (repo, member("a", &a, &root, Some("t")), blob, root)
+    }
+
+    fn member(who: &str, key: &Keypair, root: &Keypair, revoked: Option<&str>) -> Value {
+        let mut m = json!({ "type": "membership", "actorId": who, "publicKey": key.public_key,
+            "role": "admin", "issuedBy": "root", "createdAt": "t" });
+        if let Some(at) = revoked {
+            m["revokedAt"] = at.into();
+        }
+        signed(m, root)
+    }
+
+    fn is_evicted(repo: &Repo, blob: &str) -> bool {
+        let blob = repo.store.get(blob).unwrap();
+        blob.get("redacted").is_some()
+    }
+
+    #[test]
+    fn redactions_go_by_the_members_of_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, revocation, blob, _) = with_redaction(dir.path());
+        let mut loads = 0;
+        let done = repo.redact_after(|| {
+            loads += 1;
+            if loads == 1 {
+                repo.store.put(&revocation).unwrap();
+                assert_eq!(repo.members().unwrap().revoked.len(), 1);
+            }
+        });
+        let done = done.unwrap();
+        assert_eq!((loads, done.applied, done.refused.len()), (2, 0, 1));
+        assert!(!is_evicted(&repo, &blob));
+        assert_eq!(repo.members().unwrap().revoked.len(), 1);
+    }
+
+    #[test]
+    fn redactions_need_the_whole_list_of_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, revocation, blob, _) = with_redaction(dir.path());
+        let oid = repo.store.put(&revocation).unwrap();
+        repo.members().unwrap();
+        let shard = std::fs::read_dir(repo.store.root().join("objects")).unwrap();
+        let mut files = shard.map(|s| s.unwrap().path().join(format!("{oid}.json")));
+        let file = files.find(|f| f.exists()).unwrap();
+        let bytes = std::fs::read(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert!(matches!(repo.redact(), Err(StoreError::Corrupt { .. })));
+        assert!(!is_evicted(&repo, &blob));
+        repo.members().unwrap_err();
+        std::fs::write(&file, &bytes).unwrap();
+        assert_eq!(repo.redact().unwrap().refused.len(), 1);
+        assert_eq!(repo.members().unwrap().revoked.len(), 1);
+    }
+
+    #[test]
+    fn nobody_waits_while_the_members_are_read_unless_they_keep_changing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, _, blob, root) = with_redaction(dir.path());
+        let mut loads = 0;
+        let done = repo.redact_after(|| {
+            loads += 1;
+            // Who sent a request can be told in any case.
+            assert!(repo.members.try_lock().is_ok());
+            let is_last = loads > ROSTER_ATTEMPTS;
+            assert_eq!(repo.writing.try_lock().is_err(), is_last);
+            if !is_last {
+                let key = generate_keypair().unwrap();
+                let more = member(&format!("m{loads}"), &key, &root, None);
+                repo.store.put(&more).unwrap();
+            }
+        });
+        assert_eq!((done.unwrap().applied, loads), (1, ROSTER_ATTEMPTS + 1));
+        assert!(is_evicted(&repo, &blob));
+        // Another program goes on with it.
+        let failed = repo.redact_after(|| {
+            let key = generate_keypair().unwrap();
+            repo.store.put(&member("n", &key, &root, None)).unwrap();
+        });
+        assert!(matches!(failed, Err(StoreError::LockTimeout(_))));
+        assert!(repo.writing.try_lock().is_ok());
+        repo.members().unwrap();
     }
 }

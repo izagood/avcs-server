@@ -595,12 +595,28 @@ fn check(
     let repo = Repo::new(store, roots.to_vec(), decided.clone()).map_err(|e| e.to_string())?;
     repo.tell_of_cut_off_pack().map_err(|e| e.to_string())?;
     let members = repo.members().map_err(|e| e.to_string())?;
-    let unverified = members.unverified.iter();
-    let unverified = unverified.map(|oid| {
-        format!(
-            "{oid} has no effect, as no root key signed it. Get it again from who may have a signed \
-             copy, or sign it again if it is a revocation"
-        )
+    // Told, and no reason to close it: the keys that this leaves in doubt were asked about above.
+    let found = &report.unverified.first;
+    let named: HashSet<_> = found.iter().map(|m| &m.oid).collect();
+    let others = members.unverified.iter().filter(|oid| !named.contains(oid));
+    let others = others.map(|oid| (oid, false, false));
+    let found = found.iter().map(|m| (&m.oid, m.endorsed, m.revocation));
+    let unverified = found.chain(others).map(|(oid, endorsed, revocation)| {
+        let why = match endorsed {
+            true => {
+                "though a root key signed it: it names no member or role, or a key that cannot be \
+                 used. Let the root make another one"
+            }
+            false => {
+                "as no root key signed it. Get it again from who may have a signed copy, or sign it \
+                 again if it is a revocation"
+            }
+        };
+        let more = match revocation {
+            true => ". It says that a key is revoked, which may still count",
+            false => "",
+        };
+        format!("{oid} has no effect, {why}{more}")
     });
     crate::log_first("warning", &name, unverified);
     Ok(repo)
