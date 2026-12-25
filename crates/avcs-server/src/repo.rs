@@ -4,6 +4,7 @@
 //! only one write per repository at a time, so what a write checks still holds when it stores.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,8 @@ use avcs_core::identity::PublicKey;
 use avcs_core::value::Map;
 use avcs_core::{Value, assert_interop_safe, base64, compute_oid};
 use avcs_store::{ObjectStore, StoreError};
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value as Json, json};
 use tokio::sync::watch;
 
@@ -54,36 +57,36 @@ pub fn authenticate(
     now: i64,
 ) -> Result<Sender, Answer> {
     let by = |key: &PublicKey| credential.is_signed_by(key, request);
-    let actor = credential.key_id.clone();
-    let key = std::cell::Cell::new(None);
-    let sender = if roots.iter().any(by) {
-        Sender {
-            actor: "root".into(),
-            key: None,
-        }
+    let (sender, key) = if let Some(root) = roots.iter().find(|key| by(key)) {
+        let actor = "root".into();
+        (Sender { actor, key: None }, *root)
     } else {
-        let signed = |k: &PublicKey| {
-            by(k) && {
-                key.set(Some(*k));
-                true
+        let actor = credential.key_id.clone();
+        let found = std::cell::Cell::new(None);
+        let signed = |key: &PublicKey| {
+            let signed = by(key);
+            if signed {
+                found.set(Some(*key));
             }
+            signed
         };
-        match members.role(&actor, signed) {
-            Some(_) => Sender {
-                actor,
-                key: key.get(),
-            },
-            None => {
-                return Err(Answer::error(
-                    401,
-                    "the request is not signed by a member of this repository",
-                ));
-            }
-        }
+        let role = members.role(&actor, signed);
+        let Some(key) = role.and(found.get()) else {
+            return Err(Answer::error(
+                401,
+                "the request is not signed by a member of this repository",
+            ));
+        };
+        let sender = Sender {
+            actor,
+            key: Some(key),
+        };
+        (sender, key)
     };
-    match lock(nonces).spend(credential, now) {
+    match lock(nonces).spend(credential, &key, now) {
         Ok(()) => Ok(sender),
         Err(Spent::Used) => Err(Answer::error(401, "nonce already used (replay)")),
+        Err(Spent::TooMany) => Err(Answer::again(429, "too many requests with this key", 60)),
         Err(Spent::Full) => Err(Answer::again(503, "too many requests", 60)),
     }
 }
@@ -239,16 +242,13 @@ impl Repo {
 
     /// `POST /objects/fetch`
     pub fn fetch(&self, body: &[u8]) -> Result<Answer, Answer> {
-        let body = parse(body)?;
-        let Some(Value::Arr(asked)) = body.get("oids") else {
-            return Err(Answer::error(400, "fetch requires { oids: [...] }"));
-        };
-        if asked.len() > FETCH_OIDS {
+        let Asked { oids, count } = asked(body)?;
+        if count > FETCH_OIDS {
             return Err(Answer::too_large("fetchOids", FETCH_OIDS));
         }
         let mut objects = Vec::new();
         let mut bytes = 0;
-        for oid in asked.iter().filter_map(Value::as_str) {
+        for oid in &oids {
             let Some(object) = self.find(oid)? else {
                 continue;
             };
@@ -575,6 +575,104 @@ fn parse(body: &[u8]) -> Result<Value, Answer> {
         .ok()
         .and_then(|text| Value::from_json(text).ok())
         .ok_or_else(|| Answer::error(400, "invalid JSON"))
+}
+
+/// The body of `POST /objects/fetch`.
+#[derive(Deserialize)]
+struct Fetch {
+    oids: Asked,
+}
+
+/// The oids that a fetch asks for: only what can be an oid, and no more than are allowed.
+#[derive(Default)]
+struct Asked {
+    oids: Vec<String>,
+    /// How long the list was.
+    count: usize,
+}
+
+impl<'de> Deserialize<'de> for Asked {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        from.deserialize_seq(AskedVisitor)
+    }
+}
+
+struct AskedVisitor;
+
+impl<'de> Visitor<'de> for AskedVisitor {
+    type Value = Asked;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a list of oids")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Asked, A::Error> {
+        let mut asked = Asked::default();
+        while let Some(Item(oid)) = list.next_element()? {
+            asked.count += 1;
+            asked.oids.extend(oid.filter(|_| asked.count <= FETCH_OIDS));
+        }
+        Ok(asked)
+    }
+}
+
+/// An oid, or nothing for all else that may be in a list.
+struct Item(Option<String>);
+
+impl<'de> Deserialize<'de> for Item {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        from.deserialize_any(ItemVisitor)
+    }
+}
+
+struct ItemVisitor;
+
+impl<'de> Visitor<'de> for ItemVisitor {
+    type Value = Item;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("anything")
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<Item, E> {
+        Ok(Item(is_oid(text).then(|| text.to_owned())))
+    }
+
+    fn visit_unit<E>(self) -> Result<Item, E> {
+        Ok(Item(None))
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Item, E> {
+        Ok(Item(None))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Item, E> {
+        Ok(Item(None))
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Item, E> {
+        Ok(Item(None))
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Item, E> {
+        Ok(Item(None))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, list: A) -> Result<Item, A::Error> {
+        IgnoredAny.visit_seq(list).map(|_| Item(None))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Item, A::Error> {
+        IgnoredAny.visit_map(map).map(|_| Item(None))
+    }
+}
+
+fn asked(body: &[u8]) -> Result<Asked, Answer> {
+    match serde_json::from_slice::<Fetch>(body) {
+        Ok(fetch) if body.trim_ascii_start().starts_with(b"{") => Ok(fetch.oids),
+        Err(e) if !e.is_data() => Err(Answer::error(400, "invalid JSON")),
+        _ => Err(Answer::error(400, "fetch requires { oids: [...] }")),
+    }
 }
 
 fn is_type(kind: &str) -> bool {

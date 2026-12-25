@@ -19,7 +19,7 @@ AVCS_SERVER_ROOT_KEYS=./root.pem cargo run --release
 | `AVCS_SERVER_DATA` | `./data` | Data root: one store per `<org>/<repo>` |
 | `HOST` | `127.0.0.1` | IP address to listen on |
 | `PORT` | `8420` | Port |
-| `AVCS_SERVER_READ` | `public` | `members`: reads need the credential of a member, too |
+| `AVCS_SERVER_READ` | `public` | `public`: everybody reads without a login. `members`: reads need the credential of a member, too |
 
 ## Who may do what
 
@@ -32,6 +32,10 @@ open mode.
   but only the signature of a root makes one count.
 - **Readers** may not write.
 - A signed revocation ends its key for good. To bring somebody back, give them a new key.
+- A revocation counts in the repository it was sent to. Send it to **every repository** where the key
+  is a member.
+- A member has the highest role of all their memberships, so a new one with a lower role takes nothing
+  away. To lower a role, revoke the key and enlist a new key with the lower role.
 
 An operation, evidence, decision, approval, promotion, override or release is stored only with the
 signature of a member it names, whose role allows it. Another member may pass it on.
@@ -43,7 +47,9 @@ more. Sign them again with the new one, *revocations first*, or list both keys i
 ## Limits
 
 Over a limit the answer is 413 with its name in `limit`; the values are in
-[`limits.rs`](./src/limits.rs). `503` and `429` carry `Retry-After`. There is no limit on idle
+[`limits.rs`](./src/limits.rs). `503` and `429` carry `Retry-After`. One key can sign 10,000 requests in
+five minutes, and 64 requests with a body are handled at once; others wait for
+up to five seconds. There is no limit on idle
 connections or on slow request headers, and no TLS: put a reverse proxy in front.
 
 ## Operation

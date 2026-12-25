@@ -24,8 +24,10 @@ pub const LANDED_NAMES: usize = 4096;
 pub const LANDED_TOTAL: usize = 65_536;
 /// Bytes in one landed name.
 pub const LANDED_NAME_BYTES: usize = 256;
-/// Bodies being received at once. The rest is asked to try again.
+/// Requests with a body at once, from receiving it until they are done.
 pub const BODIES: usize = 64;
+/// How long another one waits for a place before it is asked to try again.
+pub const PLACE_TIME: Duration = Duration::from_secs(5);
 /// `GET /events` requests waiting at once.
 pub const WAITERS: usize = 1024;
 /// How long a body may take to arrive.

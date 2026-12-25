@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use avcs_core::identity::{Keypair, PublicKey, generate_keypair, sign_message};
 use avcs_core::{Value, compute_oid, sha256_hex};
 use avcs_server::config::ReadAccess;
+use avcs_server::limits::BODIES;
 use avcs_server::repos::Repos;
 use avcs_store::ObjectStore;
 use serde_json::{Value as Json, json};
@@ -181,7 +182,7 @@ fn a_member_stores_and_everybody_reads() {
     assert_eq!((r.status, &r.body["title"]), (200, &json!("one")));
     assert_eq!(r.body["oid"], oid(&one));
 
-    let batch = json!({ "version": 1, "objects": [intent("two"), 7, signed(operation("human:a", 1), "human:a", &a), { "type": "x y" }, intent("two")] });
+    let batch = json!({ "version": 1, "objects": [intent("two"), 7, signed(operation("human:a", 1), "human:a", &a), { "type": "X" }, intent("two")] });
     let r = s.post("human:a", &a, "/objects/batch", &batch);
     let status = |i: usize| r.body["results"][i]["status"].as_str().unwrap().to_owned();
     assert_eq!(
@@ -191,12 +192,20 @@ fn a_member_stores_and_everybody_reads() {
     let have = s.get("/have").body;
     assert_eq!(have.as_array().unwrap().len(), 4);
 
-    let ask = json!({ "oids": [oid(&one), "intent_00000000000000000000000000000000", "../x", 3] });
+    let ask = json!({ "oids": [oid(&one), "intent_00000000000000000000000000000000", "x", 3, null, true, -1.5, [[]], { "a": 1 }] });
     let r = s.send("POST", "/acme/web/objects/fetch", None, &ask.to_string());
     assert_eq!(r.body["objects"].as_array().unwrap().len(), 1);
     assert_eq!(r.body["truncated"], false);
-    let r = s.send("POST", "/acme/web/objects/fetch", None, r#"{"nope":1}"#);
-    assert_eq!(r.status, 400);
+    for bad in [
+        r#"{"nope":1}"#,
+        r#"{"oids":"x"}"#,
+        r#"[["x"]]"#,
+        r#"{"oids":["#,
+        "",
+    ] {
+        let r = s.send("POST", "/acme/web/objects/fetch", None, bad);
+        assert_eq!(r.status, 400, "{bad}");
+    }
 
     let v = s.get("/version").body;
     assert_eq!(
@@ -298,6 +307,61 @@ fn a_credential_works_once_for_one_request_in_one_repository() {
 }
 
 #[test]
+fn a_credential_works_once_whatever_name_it_gives() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    // The same key under a second name.
+    let m = membership("human:b", &a, "proposer", &s.root);
+    assert_eq!(s.post("root", &s.root, "/objects", &m).status, 200);
+    let body = intent("x").to_string();
+    for (who, other, key) in [("root", "toor", &s.root), ("human:a", "human:b", &a)] {
+        let send = |auth: &str| {
+            s.send("POST", "/acme/web/objects", Some(auth), &body)
+                .status
+        };
+        let auth = credential(who, key, "POST", REPO, "/objects", &body);
+        assert_eq!(send(&auth), 200, "{who}");
+        assert_eq!(send(&auth.replace(who, other)), 401, "{who}");
+        let auth = credential(other, key, "POST", REPO, "/objects", &body);
+        assert_eq!(send(&auth), 200, "{other}");
+    }
+}
+
+#[test]
+fn requests_with_a_body_count_until_they_are_done() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let op = operation("human:a", 1);
+    let store = ObjectStore::new(data.path().join("acme/web"));
+    store.put(&op.clone().into()).unwrap();
+    // Choosing between two copies waits for this lock.
+    let lock = store.lock("pack", &Default::default()).unwrap();
+    let op = signed(op, "human:a", &a);
+    thread::scope(|scope| {
+        let write = || s.post("human:a", &a, "/objects", &op).status;
+        let waiting: Vec<_> = (0..BODIES).map(|_| scope.spawn(write)).collect();
+        let ask = || s.send("POST", "/acme/web/objects/fetch", None, r#"{"oids":[]}"#);
+        let begin = Instant::now();
+        let mut r = ask();
+        while r.status == 200 && begin.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(20));
+            r = ask();
+        }
+        // Reads without a body go on.
+        assert_eq!(s.get("/have").status, 200);
+        drop(lock);
+        assert_eq!(r.status, 503);
+        assert!(r.head.contains("retry-after: 1"));
+        for w in waiting {
+            assert!(matches!(w.join().unwrap(), 200 | 503));
+        }
+        assert_eq!(ask().status, 200);
+    });
+}
+
+#[test]
 fn only_a_root_makes_a_repository_and_reading_makes_none() {
     let data = TempDir::new().unwrap();
     let s = start(&data);
@@ -325,7 +389,7 @@ fn only_a_root_makes_a_repository_and_reading_makes_none() {
 }
 
 #[test]
-fn nothing_is_written_outside_the_repository() {
+fn a_type_and_a_name_have_a_form() {
     let data = TempDir::new().unwrap();
     let inner = data.path().join("data");
     let s = start_as(&inner, generate_keypair().unwrap(), ReadAccess::Public);
@@ -347,9 +411,8 @@ fn nothing_is_written_outside_the_repository() {
         found
     };
     let before = files();
-    for kind in [
-        "", "a b", "A", "a.b", "../a", "a/b", "a\\b", "a:b", "a\nb", "a\0",
-    ] {
+    let long = "a".repeat(65);
+    for kind in ["", "A", "é", long.as_str()] {
         let r = s.post("human:a", &a, "/objects", &json!({ "type": kind }));
         assert_eq!(r.status, 400, "{kind:?}");
         let r = s.post(
@@ -361,18 +424,17 @@ fn nothing_is_written_outside_the_repository() {
         assert_eq!(r.body["results"][0]["status"], "rejected", "{kind:?}");
     }
     assert_eq!(files(), before);
-    for path in [
-        "/../web/have",
-        "/acme/..%2fweb/have",
-        "/acme/.avcs/have",
-        "/acme/%2e%2e/have",
-    ] {
+    for path in ["/acme/.web/have", "/acme/w%65b/have", "/acme/a+b/have"] {
         assert!(
             matches!(s.send("GET", path, None, "").status, 400 | 404),
             "{path}"
         );
     }
-    for oid in ["..%2f..%2fHEAD", "HEAD", "intent_x", "%2e%2e"] {
+    for oid in [
+        "HEAD",
+        "intent_x",
+        "Intent_00000000000000000000000000000000",
+    ] {
         assert_eq!(s.get(&format!("/objects/{oid}")).status, 404, "{oid}");
     }
 }

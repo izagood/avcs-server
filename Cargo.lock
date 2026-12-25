@@ -41,6 +41,7 @@ dependencies = [
  "avcs-store",
  "axum",
  "rustix",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",

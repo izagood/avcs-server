@@ -10,13 +10,13 @@ use axum::extract::{Request, State};
 use axum::http::{Method, Response, header};
 use serde_json::json;
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::timeout;
 
 use crate::answer::Answer;
 use crate::auth::{Credential, Nonces, Signed, now};
 use crate::config::ReadAccess;
-use crate::limits::{BODIES, BODY_BYTES, BODY_TIME, FETCH_BODY_BYTES, WAITERS};
+use crate::limits::{BODIES, BODY_BYTES, BODY_TIME, FETCH_BODY_BYTES, PLACE_TIME, WAITERS};
 use crate::members::Members;
 use crate::repo::{Repo, Sender, authenticate};
 use crate::repos::{Found, Repos, is_name};
@@ -30,9 +30,17 @@ struct Server {
     repos: Repos,
     read: ReadAccess,
     nonces: Mutex<Nonces>,
-    bodies: Semaphore,
+    bodies: Arc<Semaphore>,
     waiters: Semaphore,
     stopping: watch::Receiver<bool>,
+}
+
+/// A body, with its place among those that are handled at once. Whatever works on the body owns
+/// this, so that the place is taken until the work is done, also when the client leaves.
+#[derive(Default)]
+struct Received {
+    bytes: Vec<u8>,
+    _place: Option<OwnedSemaphorePermit>,
 }
 
 /// Serve until `stop` resolves. Waiting `/events` are answered then.
@@ -47,7 +55,7 @@ pub async fn serve(
         repos,
         read,
         nonces: Mutex::default(),
-        bodies: Semaphore::new(BODIES),
+        bodies: Arc::new(Semaphore::new(BODIES)),
         waiters: Semaphore::new(WAITERS),
         stopping,
     });
@@ -146,25 +154,29 @@ impl Server {
         };
         let body = match fetches {
             true => self.body(&parts.headers, body, FETCH_BODY_BYTES).await?,
-            false => Vec::new(),
+            false => Received::default(),
         };
         let repo = match found {
             Found::Open(repo) => Some(repo),
             _ => None,
         };
-        if let Some(credential) = credential {
-            let (server, repo) = (self.clone(), repo.clone());
-            let (method, path, body) = (parts.method, path.clone(), body.clone());
-            blocking(move || {
-                let request = Signed {
-                    method: method.as_str(),
-                    path: &path,
-                    body: &body,
-                };
-                server.sender(repo.as_deref(), &credential, request)
-            })
-            .await?;
-        }
+        let body = match credential {
+            None => body,
+            Some(credential) => {
+                let (server, repo) = (self.clone(), repo.clone());
+                let (method, path) = (parts.method, path.clone());
+                blocking(move || {
+                    let request = Signed {
+                        method: method.as_str(),
+                        path: &path,
+                        body: &body.bytes,
+                    };
+                    server.sender(repo.as_deref(), &credential, request)?;
+                    Ok(body)
+                })
+                .await?
+            }
+        };
         let since = position(query(parts.uri.query(), "since"));
         if path == "/events" {
             let wait = query(parts.uri.query(), "timeoutMs");
@@ -190,7 +202,7 @@ impl Server {
             ("/sync", _) => repo.sync(since),
             ("/refs", _) => repo.refs(),
             ("/landed", _) => repo.landed(),
-            ("/objects/fetch", _) if fetches => repo.fetch(&body),
+            ("/objects/fetch", _) if fetches => repo.fetch(&body.bytes),
             (_, Some(oid)) => repo.object(&oid),
             _ => Err(Answer::not_found()),
         })
@@ -255,7 +267,7 @@ impl Server {
             let request = Signed {
                 method: "POST",
                 path: &path,
-                body: &body,
+                body: &body.bytes,
             };
             let sender = server.sender(repo.as_deref(), &credential, request)?;
             // Without members, only a root gets here.
@@ -271,9 +283,9 @@ impl Server {
             // Moved in here: the write goes on when the client leaves and this future is dropped.
             let _turn = turn;
             match path.as_str() {
-                "/objects" => repo.put(&sender, &body),
-                "/objects/batch" => repo.batch(&sender, &body),
-                _ => repo.land(&sender, &body),
+                "/objects" => repo.put(&sender, &body.bytes),
+                "/objects/batch" => repo.batch(&sender, &body.bytes),
+                _ => repo.land(&sender, &body.bytes),
             }
         })
         .await
@@ -295,19 +307,23 @@ impl Server {
         headers: &axum::http::HeaderMap,
         body: Body,
         max: usize,
-    ) -> Result<Vec<u8>, Answer> {
+    ) -> Result<Received, Answer> {
         let length = headers.get(header::CONTENT_LENGTH);
         let length = length.and_then(|l| l.to_str().ok()?.parse::<usize>().ok());
         if length.is_some_and(|l| l > max) {
             return Err(Answer::too_large("bodyBytes", max));
         }
-        let _room = self
-            .bodies
-            .try_acquire()
-            .map_err(|_| Answer::again(503, "too many requests at once", 1))?;
+        // Nothing of the body is read before there is a place, so waiting costs little.
+        let place = timeout(PLACE_TIME, self.bodies.clone().acquire_owned()).await;
+        let Ok(Ok(place)) = place else {
+            return Err(Answer::again(503, "too many requests at once", 1));
+        };
         match timeout(BODY_TIME, to_bytes(body, max)).await {
             Err(_) => Err(Answer::error(408, "the body took too long")),
-            Ok(Ok(bytes)) => Ok(bytes.to_vec()),
+            Ok(Ok(bytes)) => Ok(Received {
+                bytes: bytes.into(),
+                _place: Some(place),
+            }),
             // Either too long or cut off; whoever cut it off does not read this.
             Ok(Err(_)) => Err(Answer::too_large("bodyBytes", max)),
         }
