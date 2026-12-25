@@ -22,8 +22,8 @@ use crate::auth::{Credential, Nonces, Signed, now};
 use crate::config::ReadAccess;
 use crate::connection::{self, Network, client};
 use crate::limits::{
-    BODY_BYTES, BODY_RATE, BODY_TIME, FETCH_BODY_BYTES, PLACE_TIME, READING, RECEIVING, SENDING,
-    SMALL_ANSWER, STORING, WAITING, WAKE_TIME, WRITING,
+    BODY_BYTES, BODY_PLACE_TIME, BODY_RATE, BODY_TIME, FETCH_BODY_BYTES, PLACE_TIME, READING,
+    RECEIVING, SENDING, SMALL_ANSWER, STORING, WAITING, WAKE_TIME, WRITING,
 };
 use crate::members::Members;
 use crate::places::{Key, Place, Places};
@@ -481,7 +481,7 @@ impl Server {
             return Err(Answer::too_large("bodyBytes", max));
         }
         // Nothing of the body is read before there is a place, so waiting costs little.
-        let place = self.receiving.take(&way.keys(), 1, PLACE_TIME).await;
+        let place = self.receiving.take(&way.keys(), 1, BODY_PLACE_TIME).await;
         let place = place.ok_or_else(busy)?;
         let size = length.unwrap_or(max);
         let time = BODY_TIME + Duration::from_secs((size / BODY_RATE) as u64);

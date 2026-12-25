@@ -68,9 +68,9 @@ five minutes.
 
 Receiving bodies, writing, reading, sending large answers and waiting for `/events` each have their own
 places: so many in all, for each address and for each repository. A request waits up to five seconds for
-one and then gets a 503. `bodyMemory` limits the memory that a parsed body takes, by an estimate: a full
-body of file content or of oids is below it. A client that sends or takes data too slowly is cut off. When
-the server is told to stop, requests have ten seconds to finish.
+one, or eight before its body is read, and then gets a 503. `bodyMemory` limits the memory that a parsed
+body takes, by an estimate: a full body of file content or of oids is below it. A client that sends or
+takes data too slowly is cut off. When the server is told to stop, requests have ten seconds to finish.
 
 ## Reverse proxy
 

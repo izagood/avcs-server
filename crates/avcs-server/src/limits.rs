@@ -72,6 +72,9 @@ pub const WAITING: Share = Share {
 };
 /// How long a request waits for a place before it is asked to try again.
 pub const PLACE_TIME: Duration = Duration::from_secs(5);
+/// The same for a request whose body is not read yet: it takes nothing but its connection, and
+/// many may come from one address at once.
+pub const BODY_PLACE_TIME: Duration = Duration::from_secs(8);
 /// The same for those who waited for news and have to look what it is.
 pub const WAKE_TIME: Duration = Duration::from_secs(30);
 

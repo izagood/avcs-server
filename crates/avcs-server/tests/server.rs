@@ -400,6 +400,26 @@ fn bodies_of_one_address_leave_places_for_the_others() {
 }
 
 #[test]
+fn a_request_waits_longer_while_its_body_is_not_read() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    s.enlist("human:a", "proposer");
+    let slow: Vec<_> = (0..RECEIVING.address)
+        .map(|_| s.begin("1.1.1.1", FETCH))
+        .collect();
+    thread::sleep(Duration::from_millis(300));
+    thread::scope(|scope| {
+        let whole = format!("{FETCH}{{\"oids\":[]}}");
+        let s = &s;
+        let waits = scope.spawn(move || s.status_from("1.1.1.1", &whole));
+        thread::sleep(PLACE_TIME + Duration::from_secs(1));
+        assert!(!waits.is_finished());
+        drop(slow);
+        assert_eq!(waits.join().unwrap(), "200");
+    });
+}
+
+#[test]
 fn writes_to_one_repository_leave_places_for_the_others() {
     let data = TempDir::new().unwrap();
     let s = start(&data);
