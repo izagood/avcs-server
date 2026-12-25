@@ -25,6 +25,22 @@ pub mod repos;
 pub mod upkeep;
 pub mod weight;
 
+/// Write the first few of `lines` to the log, and how many more there are: others may have sent
+/// what they are about, and as much of it as they like.
+pub(crate) fn log_first(
+    level: &str,
+    name: &dyn std::fmt::Display,
+    mut lines: impl Iterator<Item = String>,
+) {
+    for line in lines.by_ref().take(20) {
+        log(level, format_args!("{name}: {line}"));
+    }
+    match lines.count() {
+        0 => {}
+        more => log(level, format_args!("{name}: and {more} more like this")),
+    }
+}
+
 /// Write a line to the log, which is standard error.
 pub(crate) fn log(level: &str, message: std::fmt::Arguments<'_>) {
     // One event is one line, whatever a name in it contains.

@@ -61,12 +61,13 @@ hash is refused with 400. Without the header, a write works as before.
 **Redactions** need the signature of an admin. The server applies them when everything in the request
 is stored, and again at each start. One request may hold 128. A stored redaction has no effect while
 no admin of now signed it, as after the key of that admin was revoked: the log names it, answers to
-writes list it in `unappliedRedactions`, and `/version` tells members how many there are. What it redacted
+writes list it in `unappliedRedactions` (up to 128, those in the request first), and `/version` tells members how many there are. What it redacted
 before stays redacted.
 
 **Changing the root key**: memberships and revocations signed with the old one have no effect any
 more. Sign them again with the new one, *revocations first*, or list both keys in the file.
-`/version` tells members how many are left (`unverifiedMemberships`), and the log names them at the start.
+`/version` tells members how many are left (`unverifiedMemberships`), and the log names the first at the start.
+One that somebody else has a copy of with the signature of the new root can be sent again as it is.
 
 **`/version`** tells everybody what the server can do. With the credential of a member or a root it also
 tells how the repository is: `packFailed`, `tooLargeToPack`, `unappliedRedactions`, `unconfirmedObjects`
@@ -76,7 +77,8 @@ and `unverifiedMemberships`, always all of them. If they are missing, the creden
 
 Over a limit the answer is 413 with its name in `limit`; the values are in
 [`limits.rs`](./src/limits.rs). `503` and `429` carry `Retry-After`. One key can sign 10,000 requests in
-five minutes.
+five minutes. A repository takes 10,000 memberships that give a role (`memberships`), and any number of
+revocations.
 
 Receiving the bodies of writes with and without `AVCS-Content-SHA256`, receiving those of `/objects/fetch`, writing, reading, sending large
 answers and waiting for `/events` each have their own places: so many in all, for each address and for
@@ -135,11 +137,53 @@ a proxy that is not named sends no header at all.
   minutes. If the server is killed on the way, the next start puts things right and says so. More than
   256 MiB of loose objects are not packed, as they would have to fit into memory: the log and `/version`
   (`tooLargeToPack`) say so. The repository is served as before, but each object stays a file of its own.
-- **Damage**: a repository with damaged or foreign files answers 503 and the log says what was found.
-  The others are served. Make a copy of it before you repair anything.
-- **Repositories of other programs**: only repositories that this server made are opened, which
-  `.avcs-server.json` next to `.avcs` tells. Do not write that file yourself, and do not let the
-  Node server write to these directories.
+- **Damage**: a repository in which something is damaged, or whose check fails, answers 503 and the log
+  says why. The others are served. `/version` tells everybody whether there is such a repository
+  (`unservedRepositories`), but not which. Make a copy of it before you repair anything.
+- **Left out**: records and files that are not damaged but no objects to this server, such as ones that
+  nest too deeply, do not keep a repository from being served. The log says at each start how many there
+  are and names the first. They are listed in `/have`, but nobody gets them.
+- **New members**: within about a minute after a membership is stored, the server looks whether another
+  stored copy of an object is the better one now. Requests go on meanwhile, but if there are many such
+  copies, a write that has to choose between copies can get a 503. If this finds that an object may have
+  lost its signature, the repository is not served any more.
+- **Repositories of other programs** are not opened before you have them [taken over](#take-over-a-repository).
+  `avcs-server.json` in `.avcs` tells which are. Do not write that file yourself, and do not let another
+  program write to these directories.
+
+## Take over a repository
+
+`avcs-server adopt` takes over repositories that the Node server made, in place:
+
+1. Before you begin: if an admin made redactions that nest deeply, let them make flat ones. Stop the
+   Node server, and see to it that nothing else writes to its data directory.
+2. Make a backup of the data directory, and keep it until everything below is confirmed. The next step
+   changes the repositories.
+3. Run this with the settings that the server will have:
+
+   ```sh
+   AVCS_SERVER_ROOT_KEYS=./root.pem AVCS_SERVER_DATA=./data avcs-server adopt acme/web acme/api
+   ```
+
+   It cleans up, sees to it that the best copy of each object is read, checks everything, completes the
+   logs, and applies the redactions. Only if all of that succeeds does it mark the repository as one to be
+   served. This can take long if there are many copies to replace. If it fails or is killed, run it
+   again: it goes on with what is left. One repository that fails does not keep the others from it.
+4. Read what it says. Of what is *left out* or *has no effect*, an admin checks the redactions, as what they were to
+   evict is still there: go by the **number**, as only the first are named.
+5. If it says that **revocations are not signed by a root**, their keys would still count here. Find out
+   whether they are genuine. Then run it again with `adopt --ignore-unsigned-revocations acme/web`, start the
+   server with `HOST=127.0.0.1` where nobody else can reach it, and let the root send a signed revocation for each
+   key that was revoked. Only then let others in.
+6. Start the server. Memberships that no root key of this server signed have no effect; `/version` tells
+   members how many there are (`unverifiedMemberships`). Get signed copies from who has them, or sign them again.
+
+Operations that nobody signed come along with the directory, and everybody can read them. They cannot be
+sent to this server: it rejects them, and stores what else is in the request. Clients do not
+send what the server has.
+
+**Not possible yet**: to accept such operations into a view, and to finalize. Until then, use a repository that
+has any only to try this out, and keep the Node server and the backup for work.
 
 ## Repair a damaged pack
 
@@ -202,4 +246,5 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-CI also runs the avcs conformance suite; [`tests/conformance.ts`](./tests/conformance.ts) prepares it.
+CI also runs the avcs conformance suite; [`tests/conformance.ts`](./tests/conformance.ts) prepares it. And
+it takes over repositories that the reference implementation made: [`tests/adopt.ts`](./tests/adopt.ts).

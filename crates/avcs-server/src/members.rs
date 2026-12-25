@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::sync::Arc;
 
 use avcs_core::identity::PublicKey;
 use avcs_core::{Value, compute_oid};
@@ -57,6 +58,11 @@ pub struct Members {
     /// Memberships and revocations that no root key signed, or that name no usable key. They have
     /// no effect; after a change of root keys, the revocations have to be signed again.
     pub unverified: Vec<String>,
+    /// Those of the [unverified](Self::unverified) that say that a key is revoked which still
+    /// counts, as no root key signed them.
+    pub doubts: Vec<String>,
+    /// How many memberships that a root key signed give a role, also with a key revoked since.
+    pub granted: usize,
 }
 
 /// The oid of `obj`, an object of type `kind`, by its content, and its signature.
@@ -83,7 +89,7 @@ pub fn is_usable(membership: &Value) -> bool {
         }
 }
 
-fn is_revocation(membership: &Value) -> bool {
+pub(crate) fn is_revocation(membership: &Value) -> bool {
     membership
         .get("revokedAt")
         .is_some_and(|t| *t != Value::Null)
@@ -91,16 +97,28 @@ fn is_revocation(membership: &Value) -> bool {
 
 impl Members {
     /// Read the memberships in `store`. One that cannot be read is an error: it might be a
-    /// revocation.
+    /// revocation. This does not go for one that the store does not read though it is undamaged:
+    /// only if a root signed it could it count, and then the check at the start fails.
     pub fn load(store: &ObjectStore, roots: &[PublicKey]) -> Result<Self, StoreError> {
         let mut members = Self::default();
         let mut revoked = HashSet::new();
+        let mut said = Vec::new();
         let mut oids = store.list_oids(Some("membership"))?;
         oids.sort();
         for oid in oids {
-            let m = store.get(&oid)?;
+            let m = match store.get(&oid) {
+                Err(StoreError::Corrupt { .. }) if store.unread(&oid)?.is_some() => {
+                    members.unverified.push(oid);
+                    continue;
+                }
+                m => m?,
+            };
             let signed = signature("membership", &m).is_some_and(|(content, _)| content == oid);
             if !(signed && is_endorsed(roots, &m) && is_usable(&m)) {
+                if is_revocation(&m) {
+                    let pem = m.str_field("publicKey").unwrap_or_default();
+                    said.extend(PublicKey::from_peer_pem(pem).map(|key| (key, oid.clone())));
+                }
                 members.unverified.push(oid);
                 continue;
             }
@@ -112,6 +130,7 @@ impl Members {
                 members.revocations.insert(actor, oid);
             } else if let Ok(key) = PublicKey::from_pem(pem) {
                 let role = m.str_field("role").unwrap_or_default().into();
+                members.granted += 1;
                 let grants = members.grants.entry(actor).or_default();
                 grants.push(Grant { role, oid, key });
             }
@@ -119,6 +138,9 @@ impl Members {
         for grants in members.grants.values_mut() {
             grants.retain(|g| !revoked.contains(&g.key));
         }
+        let counting: HashSet<_> = members.grants.values().flatten().map(|g| g.key).collect();
+        said.retain(|(key, _)| counting.contains(key));
+        members.doubts = said.into_iter().map(|(_, oid)| oid).collect();
         Ok(members)
     }
 
@@ -147,7 +169,7 @@ impl Members {
 /// another process stored it.
 #[derive(Debug, Default)]
 pub struct Watched {
-    members: Option<Members>,
+    members: Option<Arc<Members>>,
     /// How much of the object log was seen.
     seen: u64,
 }
@@ -158,7 +180,7 @@ impl Watched {
         &mut self,
         store: &ObjectStore,
         roots: &[PublicKey],
-    ) -> Result<&Members, StoreError> {
+    ) -> Result<Arc<Members>, StoreError> {
         let path = store.root().join("objlog");
         let io = |source| StoreError::Io {
             path: path.clone(),
@@ -185,10 +207,12 @@ impl Watched {
         if news {
             self.members = None;
         }
-        if self.members.is_none() {
-            self.members = Some(Members::load(store, roots)?);
-        }
+        let members = match self.members.take() {
+            Some(members) => members,
+            None => Arc::new(Members::load(store, roots)?),
+        };
         self.seen = len;
-        Ok(self.members.get_or_insert_default())
+        self.members = Some(members.clone());
+        Ok(members)
     }
 }

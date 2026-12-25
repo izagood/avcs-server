@@ -23,6 +23,11 @@ pub const OTHER_COPIES: usize = 128;
 pub const OTHER_COPIES_PER_MINUTE: usize = 60;
 /// Redactions in one request. Each one rewrites a blob and waits for the disk.
 pub const REDACTIONS: usize = 128;
+/// Memberships of one repository that give a role, also those that were revoked since. All of them are
+/// read again whenever one is added. A revocation is taken in any case.
+pub const MEMBERSHIPS: usize = 10_000;
+/// Redactions without effect that the answer to a write names.
+pub const UNAPPLIED_NAMED: usize = 128;
 /// Bytes of loose objects that are packed at once. A pack holds them in memory.
 pub const PACK_BYTES: u64 = 256 * 1024 * 1024;
 /// Names in one `POST /landed`.

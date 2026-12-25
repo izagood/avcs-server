@@ -1,7 +1,7 @@
 //! The repositories under the data directory: `<data>/<org>/<repo>/.avcs`.
 //!
-//! Next to each `.avcs` that this server made lies [`MARK`]. One without it was made by another
-//! program and is not opened.
+//! In each `.avcs` that this server made lies [`MARK`]. One without it was made by another program
+//! and is not opened, until somebody has it taken over by [`adopt`].
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, TryLockError};
@@ -15,8 +15,11 @@ use avcs_store::ObjectStore;
 
 use crate::repo::{Repo, lock};
 
-/// The file that says that this server made a repository.
-pub const MARK: &str = ".avcs-server.json";
+/// The file in `.avcs` that says that this server made a repository, or took it over. As it is in
+/// there, it cannot be left behind for an `.avcs` that somebody makes later.
+pub const MARK: &str = "avcs-server.json";
+/// Where a new `.avcs` is made, before it is moved to its place with the mark in it.
+const NEW: &str = ".avcs-server.new";
 const MARK_TEXT: &str = "{\"format\":1}\n";
 
 /// Whether `name` can be an org or a repository: one path segment, and not a hidden file.
@@ -52,15 +55,8 @@ impl Repos {
     /// than a minute after a crash, as locks of the dead have to expire. No request may be taken
     /// before it returns.
     pub fn open(data: &Path, roots: &[PublicKey]) -> Result<Self, String> {
-        let at = |path: &Path, e: io::Error| format!("{}: {e}", path.display());
         fs::create_dir_all(data).map_err(|e| at(data, e))?;
-        let path = data.join(".avcs-server.lock");
-        let lock = File::create(&path).map_err(|e| at(&path, e))?;
-        lock.try_lock().map_err(|e| match e {
-            TryLockError::WouldBlock => format!("{}: another server uses it", data.display()),
-            TryLockError::Error(e) => at(&path, e),
-        })?;
-        check_file_system(data)?;
+        let lock = take(data)?;
         let mut known = BTreeMap::new();
         for org in names(data).map_err(|e| at(data, e))? {
             let org_dir = data.join(&org);
@@ -103,6 +99,17 @@ impl Repos {
         open.collect()
     }
 
+    /// Whether any repository is not served.
+    pub fn has_closed(&self) -> bool {
+        let known = lock(&self.known);
+        known.values().any(|found| matches!(found, Found::Closed))
+    }
+
+    /// Do not serve a repository any more, until the next start.
+    pub(crate) fn close(&self, name: &str) {
+        lock(&self.known).insert(name.to_owned(), Found::Closed);
+    }
+
     /// Look up `<org>/<repo>`.
     pub fn find(&self, name: &str) -> Found {
         lock(&self.known)
@@ -141,57 +148,182 @@ fn names(dir: &Path) -> io::Result<Vec<String>> {
     Ok(out)
 }
 
-/// Leave the mark before there is a store, so that a store without it is never ours.
+fn at(path: &Path, e: io::Error) -> String {
+    format!("{}: {e}", path.display())
+}
+
+/// Take the data directory, for as long as the file is held.
+fn take(data: &Path) -> Result<File, String> {
+    let path = data.join(".avcs-server.lock");
+    let lock = File::create(&path).map_err(|e| at(&path, e))?;
+    lock.try_lock().map_err(|e| match e {
+        TryLockError::WouldBlock => format!("{}: another server uses it", data.display()),
+        TryLockError::Error(e) => at(&path, e),
+    })?;
+    check_file_system(data)?;
+    Ok(lock)
+}
+
+/// Make an `.avcs` that has the mark from the beginning.
 fn create(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    let mut mark = File::create(dir.join(MARK))?;
+    let new = dir.join(NEW);
+    match fs::remove_dir_all(&new) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    fs::create_dir(&new)?;
+    mark(&new)?;
+    fs::rename(&new, dir.join(".avcs"))?;
+    File::open(dir)?.sync_all()
+}
+
+/// Leave the mark in `avcs`. One that is cut off does not count.
+fn mark(avcs: &Path) -> io::Result<()> {
+    let mut mark = File::create(avcs.join(MARK))?;
     mark.write_all(MARK_TEXT.as_bytes())?;
     mark.sync_all()?;
-    File::open(dir)?.sync_all()?;
-    fs::create_dir(dir.join(".avcs"))
+    File::open(avcs)?.sync_all()
+}
+
+fn is_marked(dir: &Path) -> bool {
+    fs::read(dir.join(".avcs").join(MARK)).is_ok_and(|mark| mark == MARK_TEXT.as_bytes())
+}
+
+/// Whether there is a directory, and not a link to one.
+fn is_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
 
 fn open(dir: &Path, roots: &[PublicKey]) -> Result<Repo, String> {
-    let mark = fs::read_to_string(dir.join(MARK)).unwrap_or_default();
-    let avcs = fs::symlink_metadata(dir.join(".avcs")).map_err(|e| e.to_string())?;
-    if mark != MARK_TEXT || !avcs.is_dir() {
-        return Err("another program made it, and taking it over is not supported yet".into());
+    if !is_dir(&dir.join(".avcs")) || !is_marked(dir) {
+        return Err("another program made it. `avcs-server adopt` takes it over".into());
     }
+    check(dir, roots)
+}
+
+/// Take over the repository `name`, `<org>/<repo>`, that another program made: check it like at
+/// every start, and leave the mark if it passes. If this fails or is killed, the repository is not
+/// served, and this can be called again. No other program may use the data directory meanwhile, nor
+/// write to the repository ever after.
+///
+/// A revocation counts only if a root signed it. If there is another one for a key that would still
+/// count, this fails, unless `ignore_unsigned`: somebody has to decide whether it is genuine.
+pub fn adopt(
+    data: &Path,
+    roots: &[PublicKey],
+    name: &str,
+    ignore_unsigned: bool,
+) -> Result<(), String> {
+    let parts = name.split_once('/');
+    let (org, repo) = parts
+        .filter(|(org, repo)| is_name(org) && is_name(repo))
+        .ok_or("the name of a repository is <org>/<repo>")?;
+    let org = data.join(org);
+    let dir = org.join(repo);
+    if ![&org, &dir, &dir.join(".avcs")]
+        .into_iter()
+        .all(|d| is_dir(d))
+    {
+        return Err(format!(
+            "there is no directory {}",
+            dir.join(".avcs").display()
+        ));
+    }
+    let _lock = take(data)?;
+    if is_marked(&dir) {
+        return Ok(());
+    }
+    let repo = check(&dir, roots)?;
+    let members = repo.members().map_err(|e| e.to_string())?;
+    if !members.doubts.is_empty() && !ignore_unsigned {
+        let (n, few) = (members.doubts.len(), members.doubts.iter().take(20));
+        let few: Vec<_> = few.map(String::as_str).collect();
+        return Err(format!(
+            "{n} revocations are not signed by a root, and their keys would still count: {}. \
+             See \"Take over a repository\" in the README",
+            few.join(", ")
+        ));
+    }
+    mark(&dir.join(".avcs")).map_err(|e| at(&dir, e))
+}
+
+/// Repair and check the repository in `dir`, and open it if nothing in it is damaged. Nobody else
+/// may write to it meanwhile.
+fn check(dir: &Path, roots: &[PublicKey]) -> Result<Repo, String> {
     let store = ObjectStore::new(dir).with_roots(roots.iter().copied());
     store.init().map_err(|e| e.to_string())?;
     // Nobody else writes: this server holds the data directory and takes no requests yet.
     let left = store
         .remove_leftovers(Duration::ZERO)
         .map_err(|e| format!("cleaning up failed: {e}"))?;
+    let compared = store
+        .compare_copies()
+        .map_err(|e| format!("comparing copies failed: {e}"))?;
+    if let Some(first) = compared.lost.first.first() {
+        let n = compared.lost.count;
+        return Err(format!("{n} may have lost their signature, first {first}"));
+    }
     let report = store.fsck(true).map_err(|e| format!("fsck failed: {e}"))?;
-    if let Some(first) = report.corrupt.first() {
-        let n = report.corrupt.len();
+    if report.is_damaged() {
+        let corrupt = report.corrupt.iter();
+        let first = corrupt.map(|c| format!("{}: {}", c.oid, c.reason));
+        let lost = report.lost.first.iter();
+        let first = first.chain(lost.map(|oid| format!("{oid}: it may have lost its signature")));
         return Err(format!(
-            "fsck found {n} damaged, first {}: {}",
-            first.oid, first.reason
+            "fsck found {} damaged, first {}",
+            report.corrupt.len() + report.lost.count,
+            first.take(1).collect::<String>()
         ));
+    }
+    // It was just seen to that the best copy is read, and who is a member rests on that.
+    if let Some(oid) = report
+        .outranked
+        .iter()
+        .find(|o| o.starts_with("membership_"))
+    {
+        return Err(format!("{oid} has a better copy that is not read"));
     }
     let name = dir.display();
     let repaired = report.ops_missing_from_log.len() + report.objects_missing_from_log.len();
-    if left.removed + repaired > 0 {
-        let removed = left.removed;
+    if left.removed + repaired + compared.replaced > 0 {
+        let (removed, replaced) = (left.removed, compared.replaced);
         crate::log(
             "info",
             format_args!(
-                "{name}: {removed} files of a killed server removed, {repaired} log entries added"
+                "{name}: {removed} files of a killed server removed, {repaired} log entries added, \
+                 {replaced} objects have a better copy now"
             ),
         );
     }
-    let repo = Repo::new(store, roots.to_vec()).map_err(|e| e.to_string())?;
-    repo.tell_of_cut_off_pack().map_err(|e| e.to_string())?;
-    for oid in repo.members().map_err(|e| e.to_string())?.unverified {
+    if !report.foreign.is_empty() {
+        let n = report.foreign.count;
         crate::log(
             "warning",
             format_args!(
-                "{name}: {oid} has no effect, as no root key signed it. If it is a revocation, sign it again"
+                "{name}: {n} files or records are no objects to this server and are left out"
             ),
         );
+        let first = report.foreign.first.iter();
+        let first = first.map(|c| format!("{} is left out: {}", c.oid, c.reason));
+        crate::log_first("warning", &name, first);
     }
+    let repo = Repo::new(store, roots.to_vec()).map_err(|e| e.to_string())?;
+    repo.tell_of_cut_off_pack().map_err(|e| e.to_string())?;
+    let members = repo.members().map_err(|e| e.to_string())?;
+    let doubts = members.doubts.iter();
+    let doubts = doubts.map(|oid| {
+        format!("{oid} revokes a key that still counts, as no root key signed it. Sign it again")
+    });
+    crate::log_first("warning", &name, doubts);
+    let unverified = members.unverified.iter();
+    let unverified = unverified.map(|oid| {
+        format!(
+            "{oid} has no effect, as no root key signed it. Get it again from who may have a signed \
+             copy, or sign it again if it is a revocation"
+        )
+    });
+    crate::log_first("warning", &name, unverified);
     Ok(repo)
 }
 
