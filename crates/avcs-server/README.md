@@ -153,6 +153,7 @@ answers are those of the Node server (avcs docs/26). What differs:
 | Approvals | of every reviewer | not those of who wrote what is new |
 | The tree and the history of the checkpoint | only operations may not be missing | the tree has to be the one that the operations give, and intents and contents have to be here, too |
 | A checkpoint that lacks something of the head | taken | 422 `rollback`, unless the protection allows to force |
+| A checkpoint with edits that are set aside, or with files that are not merged, because there would be too much to merge | merged all the same | 422 `unmerged` |
 | A view that is not there | taken | 422 `no_such_view` |
 | `code`, and `objects` (`{ count, first }`, up to 100) | none | with every refusal, and with those that are about objects |
 | A checkpoint that is not there or is none | 500 | 422 |
@@ -163,6 +164,7 @@ answers are those of the Node server (avcs docs/26). What differs:
 | 409 | `head_moved` | The head is not `parentHead`. Make a new checkpoint. If the head is `newCheckpoint`, an earlier request was carried out |
 | 422 | `too_much` | The view is over a limit of `/reduced` |
 | 422 | `missing_object`, `malformed` | The checkpoint, or something that it needs, is not here or cannot be used |
+| 422 | `unmerged` | There would be too much to merge. `objects` are the edits that are set aside, and `files` (`{ count, first }`) the paths that are not merged. Choose or reject them with a decision |
 | 422 | any other | The rules of the repository do not allow it. `reason` says why |
 | 503 | `busy` | Others are first, or the repository changes all the time. Send it again |
 | 503 | `stopped` | It took too long. The same key cannot finalize in this repository for five minutes. `/reduced` and other keys go on |

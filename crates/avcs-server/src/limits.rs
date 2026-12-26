@@ -160,6 +160,8 @@ pub const FOLD_WAIT: Duration = Duration::from_secs(45);
 const _: () = assert!(FOLD_WAIT.as_secs() > FOLD_TIME.as_secs() + FOLD_GRACE.as_secs());
 /// Bytes in the body of `POST /finalize`: names, oids and a signature.
 pub const FINALIZE_BODY_BYTES: usize = 64 * 1024;
+/// Bytes in a path that is named in the answer to `POST /finalize`.
+pub const FINALIZE_PATH: usize = 4096;
 /// Requests to finalize that wait for their turn among the reductions, or have it. Fewer than may
 /// wait there, so that they do not keep others from reading.
 pub const FINALIZING: Share = Share {

@@ -4820,3 +4820,76 @@ fn only_what_is_there_is_finalized() {
     assert_eq!(s.get("/refs").body["refs"].get("head:main"), None);
     assert_eq!(post(&good).status, 200);
 }
+
+#[test]
+fn a_checkpoint_without_all_of_its_edits_is_refused_until_somebody_decides() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let m = s.enlist("human:m", "maintainer");
+    let a = s.enlist("human:a", "proposer");
+    let post = |object: &Json| {
+        let r = s.post("human:m", &m, "/objects", object);
+        assert_eq!(r.status, 200, "{}", r.body);
+        oid(object)
+    };
+    let text = |changed: Option<usize>| {
+        let lines = (0..60).map(|n| match Some(n) == changed {
+            true => format!("new {n}\n"),
+            false => format!("line {n}\n"),
+        });
+        let data = avcs_core::base64::encode(lines.collect::<String>().as_bytes());
+        json!({ "type": "blob", "data": data, "encoding": "base64" })
+    };
+    let intent = json!({ "type": "intent", "title": "x", "owner": "human:a", "kind": "feature",
+        "priority": "p", "constraints": [], "successCriteria": [], "allowedScopes": [],
+        "createdAt": "t" });
+    post(&intent);
+    let base = text(None);
+    post(&base);
+    let first = file("human:a", &a, "a.txt", &base, &intent);
+    let first = post(&first);
+    let edits: Vec<String> = (0..9)
+        .map(|n| {
+            let blob = post(&text(Some(n * 6)));
+            let op = json!({ "type": "operation", "sessionOid": "s", "intentOid": oid(&intent),
+                "actor": { "id": "human:a", "kind": "human" },
+                "target": { "entityKind": "file", "entityId": "a.txt" },
+                "body": { "kind": "edit_file", "path": "a.txt", "blobOid": blob,
+                    "baseBlobOid": oid(&base) },
+                "causalDeps": [first], "declaredPurpose": "p", "lamport": 2 + n,
+                "createdAt": "t" });
+            post(&signed(op, "human:a", &a))
+        })
+        .collect();
+    let state = s.get("/reduced").body;
+    assert_eq!(state["setAside"]["count"], 1, "{state}");
+    let aside = &state["setAside"]["first"][0]["operation"];
+    let cp = post(
+        &json!({ "type": "checkpoint", "viewOid": "v", "headOps": edits,
+        "treeHash": state["treeHash"], "policyOid": "p", "materializerVersion": "m",
+        "evidence": {}, "status": "verified", "summary": "", "createdAt": "t" }),
+    );
+    let finalize = || {
+        let body = finalizing("human:m", &m, "main", &cp, None);
+        s.post("human:m", &m, "/finalize", &body)
+    };
+    let head = || s.get("/refs").body["refs"]["head:main"].clone();
+    let r = finalize();
+    assert_eq!(
+        (r.status, &r.body["finalized"], &r.body["code"]),
+        (422, &json!(false), &json!("unmerged")),
+        "{}",
+        r.body
+    );
+    assert!(r.body["reason"].is_string());
+    assert_eq!(r.body["objects"], json!({ "count": 1, "first": [aside] }));
+    assert_eq!(r.body["files"], json!({ "count": 0, "first": [] }));
+    assert_eq!(head(), Json::Null);
+
+    let decision = json!({ "type": "decision", "conflictId": "c", "chosenOps": [],
+        "rejectedOps": [aside], "decidedBy": { "kind": "human", "id": "human:m" }, "reason": "r",
+        "createdAt": "t" });
+    post(&signed(decision, "human:m", &m));
+    let r = finalize();
+    assert_eq!((r.status, head()), (200, json!(cp)), "{}", r.body);
+}
