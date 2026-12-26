@@ -36,7 +36,7 @@ use crate::members::{
     see_to_revocations, signature,
 };
 use crate::upkeep::Upkeep;
-use crate::usage::{COUNTED, Entry, Usage, is_overlong, signer};
+use crate::usage::{COUNTED, Entry, Lists, Usage, is_overlong, parts, signer};
 use crate::weight::is_over;
 
 /// The ref to the set of landed workspaces.
@@ -390,10 +390,13 @@ impl Repo {
     /// What is stored that counts for a member.
     fn countable(&self) -> Result<Vec<String>, StoreError> {
         let mut oids = self.store.list_oids(None)?;
+        let kind = |oid: &str| oid.rsplit_once('_').map_or(0, |(kind, _)| kind.len());
         oids.retain(|oid| {
-            let kind = oid.rsplit_once('_').map_or("", |(kind, _)| kind);
-            kind == "intent" || COUNTED.contains(&kind)
+            let kind = &oid[..kind(oid)];
+            matches!(kind, "intent" | "blob") || COUNTED.contains(&kind)
         });
+        // Operations name them, and it takes less if they are known by then.
+        oids.sort_by_key(|oid| !oid.starts_with("blob_"));
         Ok(oids)
     }
 
@@ -422,7 +425,7 @@ impl Repo {
                 Ok(object) => {
                     let entry = object.and_then(|o| Entry::of(&members, &oid, &o));
                     if let Some(entry) = entry {
-                        lock(&self.usage).found(&oid, &entry);
+                        self.with_lists(&entry, |usage, lists| usage.found(&oid, &entry, lists));
                     }
                 }
                 Err(e @ (StoreError::Io { .. } | StoreError::LockTimeout(_))) => {
@@ -438,9 +441,29 @@ impl Repo {
         error.filter(|_| is_first).map_or(Ok(()), |e| Err(e.into()))
     }
 
+    /// Count `entry`, with the parts of the contents that it takes to know how large it is.
+    fn with_lists<T>(&self, entry: &Entry, count: impl FnOnce(&mut Usage, &Lists) -> T) -> T {
+        let mut lists = Lists::new();
+        loop {
+            let mut usage = lock(&self.usage);
+            let lacks = usage.lacks(entry, &lists);
+            if lacks.is_empty() {
+                return count(&mut usage, &lists);
+            }
+            // Others may go on meanwhile.
+            drop(usage);
+            for digest in lacks {
+                let blob = self.find(&format!("blob_{digest:032x}")).ok().flatten();
+                lists.insert(digest, blob.as_ref().map(parts));
+            }
+        }
+    }
+
     /// Add something new to what its member has, if there is room for it.
     fn take(&self, members: &Members, taken: &Taken) -> Result<(), Refusal> {
-        let full = match lock(&self.usage).take(members, &taken.oid, &taken.entry) {
+        let (oid, entry) = (&taken.oid, &taken.entry);
+        let took = self.with_lists(entry, |usage, lists| usage.take(members, oid, entry, lists));
+        let full = match took {
             Ok(()) => return Ok(()),
             Err(full) => full,
         };
@@ -737,7 +760,13 @@ impl Repo {
                 "data": base64::encode(json!(landed).to_string().as_bytes()),
                 "encoding": "base64",
             });
-            let oid = self.store.put(&blob.into())?;
+            let blob = blob.into();
+            let oid = self.store.put(&blob)?;
+            if let Some(entry) = Entry::of(&*self.members()?, &oid, &blob) {
+                let mut usage = lock(&self.usage);
+                usage.add_new(&oid, &entry, &Lists::new());
+                usage.settle();
+            }
             self.store.set_ref(LANDED, &oid)?;
             self.wake();
         }
@@ -844,7 +873,8 @@ impl Repo {
                         // One whose key was revoked counts for nobody, until it is signed again.
                         let kind = object.str_field("type").unwrap_or_default();
                         let counts = old.is_some_and(|o| {
-                            kind == "intent" || signer(&members, kind, &o).is_some()
+                            matches!(kind, "intent" | "blob")
+                                || signer(&members, kind, &o).is_some()
                         });
                         let entry = match counts {
                             true => None,
@@ -897,6 +927,7 @@ impl Repo {
             for (_, taken) in taken {
                 usage.give_back(&taken.oid, &taken.entry);
             }
+            usage.settle();
             drop(usage);
             stored?;
         }
@@ -1388,7 +1419,10 @@ pub(crate) fn is_oid(oid: &str) -> bool {
 mod tests {
     use super::*;
     use crate::errors::Kind;
-    use crate::limits::{MEMBER_BYTES, MEMBER_DEPS, MEMBER_OPERATIONS, OPERATION_DEP_BYTES};
+    use crate::limits::{
+        CONTENT_BYTES, CONTENT_PART, CONTENT_PART_LEAST, MEMBER_BYTES, MEMBER_DEPS,
+        MEMBER_OPERATIONS, OPERATION_DEP_BYTES,
+    };
     use crate::usage::memory;
     use std::cell::Cell;
 
@@ -1709,9 +1743,14 @@ mod tests {
         };
         // Who has no more room was named in the log.
         let told = |repo: &Repo, who: &str, key: &Keypair| {
-            let entry = Entry::of(&repo.members().unwrap(), "", &evidence(who, 99, key)).unwrap();
+            let entry = {
+                let large = operation(who, 99, "i", &deps(200), key);
+                Entry::of(&repo.members().unwrap(), "", &large).unwrap()
+            };
             let members = repo.members().unwrap();
-            let full = lock(&repo.usage).take(&members, "", &entry).unwrap_err();
+            let full = lock(&repo.usage)
+                .take(&members, "", &entry, &Lists::new())
+                .unwrap_err();
             full.news.is_none()
         };
 
@@ -1782,7 +1821,9 @@ mod tests {
         let entry = Entry::of(&repo.members().unwrap(), &oid, &intent).unwrap();
         let news = [(); 3].map(|()| {
             let members = repo.members().unwrap();
-            let full = lock(&repo.usage).take(&members, &oid, &entry).unwrap_err();
+            let full = lock(&repo.usage)
+                .take(&members, &oid, &entry, &Lists::new())
+                .unwrap_err();
             full.news.map(|(actor, _)| actor)
         });
         assert_eq!(news, [Some("a".into()), Some("b".into()), None]);
@@ -1881,6 +1922,11 @@ mod tests {
             statuses(&repo, vec![operation("a", 0, &oid, &deps(9), &a)]),
             [200]
         );
+        // Named before, and with a part that is known by then.
+        let part = blob(&"YWJj".repeat(20_000));
+        let whole = in_parts(&[(&part.1, 3)]);
+        let early = edit("a", 5, &whole.1, "", &a);
+        assert_eq!(statuses(&repo, vec![early]), [200]);
         let before = lock(&repo.usage).of(&public(&a));
         let objects = repo.store.root().join("objects");
         let shards = || {
@@ -1903,12 +1949,15 @@ mod tests {
             operation("a", 2, "i", &deps(8), &a),
             evidence("a", 3, &a),
             intent,
+            edit("a", 4, &whole.1, &part.1, &a),
+            whole.0,
+            part.0,
         ];
         let failed = repo.store_all(&root(), more.clone());
         allow(0o700);
         assert_eq!(failed.unwrap_err().status, 500);
         assert_eq!(lock(&repo.usage).of(&public(&a)), before);
-        assert_eq!(statuses(&repo, more), [200; 4]);
+        assert_eq!(statuses(&repo, more), [200; 7]);
         let after = lock(&repo.usage).of(&public(&a));
         assert_eq!(lock(&again(repo).usage).of(&public(&a)), after);
     }
@@ -1969,20 +2018,20 @@ mod tests {
             let entry = Entry::of(&members, &oid, o).unwrap();
             (oid, entry)
         });
-        let mut usage = Usage::default();
+        let (mut usage, lists) = (Usage::default(), Lists::new());
         assert_eq!(usage.begin(), None);
         // Nothing is refused until all is counted.
         usage.add("a", public(&a), [MEMBER_BYTES, 0, 0]);
-        usage.take(&members, &first.0, &first.1).unwrap();
-        usage.found(&first.0, &first.1);
-        usage.found(&second.0, &second.1);
+        usage.take(&members, &first.0, &first.1, &lists).unwrap();
+        usage.found(&first.0, &first.1, &lists);
+        usage.found(&second.0, &second.1, &lists);
         let sum = MEMBER_BYTES + 2 * memory(&made[0]) + 5 * OPERATION_DEP_BYTES;
         assert_eq!(usage.of(&public(&a)), [sum, 2, 10]);
         // The list is still there for the other one.
         usage.give_back(&first.0, &first.1);
         assert_eq!(usage.of(&public(&a)), [sum - memory(&made[0]), 1, 5]);
         usage.end(Vec::new());
-        assert!(usage.take(&members, &first.0, &first.1).is_err());
+        assert!(usage.take(&members, &first.0, &first.1, &lists).is_err());
     }
 
     #[test]
@@ -2028,10 +2077,212 @@ mod tests {
         }
     }
 
+    fn blob(data: &str) -> (Value, String) {
+        let blob = json!({ "type": "blob", "data": data, "encoding": "base64" }).into();
+        named(blob)
+    }
+
+    fn named(object: Value) -> (Value, String) {
+        let kind = object.str_field("type").unwrap().to_owned();
+        let oid = compute_oid(&kind, object.as_obj().unwrap()).unwrap();
+        (object, oid)
+    }
+
+    /// A content of so many times each of these.
+    fn in_parts(parts: &[(&str, usize)]) -> (Value, String) {
+        let chunks = parts.iter().flat_map(|(oid, n)| vec![*oid; *n]);
+        let chunks: Vec<_> = chunks.collect();
+        named(
+            json!({ "type": "blob", "data": "", "encoding": "base64", "chunked": true,
+            "chunks": chunks })
+            .into(),
+        )
+    }
+
+    fn edit(who: &str, n: u32, content: &str, base: &str, key: &Keypair) -> Value {
+        change("edit_file", who, n, [content, base], key)
+    }
+
+    fn change(kind: &str, who: &str, n: u32, [content, base]: [&str; 2], key: &Keypair) -> Value {
+        let operation = json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+            "actor": { "kind": "human", "id": who },
+            "target": { "entityKind": "file", "entityId": "a" },
+            "body": { "kind": kind, "path": format!("{who}{n}"), "blobOid": content,
+                "baseBlobOid": base },
+            "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": n.to_string() });
+        signed(operation, key)
+    }
+
+    /// Every order of so many things.
+    fn orders(n: usize) -> Vec<Vec<usize>> {
+        if n == 0 {
+            return vec![vec![]];
+        }
+        let mut all = Vec::new();
+        for order in orders(n - 1) {
+            for at in 0..n {
+                let mut order = order.clone();
+                order.insert(at, n - 1);
+                all.push(order);
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn a_content_counts_for_everybody_whose_operations_name_it() {
+        let [a, b] = [(); 2].map(|()| generate_keypair().unwrap());
+        let (small, small_oid) = blob("YWJj");
+        let (part, part_oid) = blob(&"YWJj".repeat(20_000));
+        let (whole, whole_oid) = in_parts(&[(&part_oid, 3), (&small_oid, 2)]);
+        let made = [
+            small,
+            part,
+            whole,
+            edit("a", 0, &whole_oid, &small_oid, &a),
+            edit("a", 1, &whole_oid, &whole_oid, &a),
+            edit("b", 2, &small_oid, "", &b),
+        ];
+        let is_whole = 3 * 60_003 + 2 * CONTENT_PART_LEAST + CONTENT_BYTES;
+        let is_small = CONTENT_BYTES + 6;
+        for (n, order) in orders(made.len()).into_iter().step_by(11).enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = with_members(dir.path(), &[("a", &a), ("b", &b)]);
+            let objects: Vec<_> = order.iter().map(|&i| made[i].clone()).collect();
+            // With one request, or with one for each.
+            if n % 2 == 0 {
+                assert_eq!(statuses(&repo, objects), [200; 6]);
+            } else {
+                for object in objects {
+                    assert_eq!(statuses(&repo, vec![object]), [200]);
+                }
+            }
+            let check = |repo: &Repo| {
+                let of = |key| lock(&repo.usage).of(&public(key))[0];
+                let of_a = memory(&made[3]) + memory(&made[4]) + is_small;
+                // Besides its parts, a list of them takes no more than any blob may.
+                assert_eq!(of(&a), of_a + is_whole + 3, "{order:?}");
+                assert_eq!(of(&b), memory(&made[5]) + is_small, "{order:?}");
+            };
+            check(&repo);
+            if n % 8 == 0 {
+                check(&again(repo));
+            }
+        }
+    }
+
+    #[test]
+    fn a_member_has_room_for_contents_as_they_are_when_put_together() {
+        let [a, b] = [(); 2].map(|()| generate_keypair().unwrap());
+        let (part, part_oid) = blob(&"YWJj".repeat(21_845));
+        let (tiny, tiny_oid) = blob("YWJj");
+        let (large, large_oid) = blob(&"YWJj".repeat(1 << 18));
+        let long = in_parts(&[(&part_oid, 8_300)]);
+        let fine = in_parts(&[(&tiny_oid, 32_768)]);
+        let finer = in_parts(&[(&tiny_oid, 40_000)]);
+        let few = in_parts(&[(&large_oid, 800)]);
+        let full = (413, "memberBytes exceeds 536870912".to_owned());
+        for ((whole, oid), part) in [
+            (&long, &part),
+            (&fine, &tiny),
+            (&finer, &tiny),
+            (&few, &large),
+        ] {
+            let count = |(blob, base): (&str, &str)| {
+                let op = edit("a", 0, blob, base, &a);
+                for order in orders(3) {
+                    let dir = tempfile::tempdir().unwrap();
+                    let repo = with_members(dir.path(), &[("a", &a), ("b", &b)]);
+                    let made = [part, whole, &op];
+                    let mut said = Vec::new();
+                    for &i in &order {
+                        said.extend(send(&repo, vec![made[i].clone()]));
+                    }
+                    // Whatever comes last.
+                    let refused = said.iter().filter(|s| **s == full).count();
+                    let taken = said.iter().filter(|s| s.0 == 200).count();
+                    assert_eq!((refused, taken), (1, 2), "{order:?}");
+                    assert!(lock(&repo.usage).of(&public(&a))[0] <= MEMBER_BYTES);
+                    // Others go on, also with a content that is refused to somebody else.
+                    let (other, other_oid) = blob_of_b();
+                    let by_b = edit("b", 1, &other_oid, "", &b);
+                    assert_eq!(statuses(&repo, vec![other, by_b]), [200; 2]);
+                    let fold = repo.reduce("main", &|| false).unwrap();
+                    assert_eq!(fold.result.unwrap().answer(None).status, 200);
+                }
+            };
+            // As what the file is like then, or was before.
+            match oid == &long.1 {
+                true => count((&tiny_oid, oid)),
+                false => count((oid, "")),
+            }
+        }
+    }
+
+    fn blob_of_b() -> (Value, String) {
+        blob("Yg==")
+    }
+
+    #[test]
+    fn a_blob_needs_room_with_one_of_those_who_name_each_content_of_it() {
+        let [a, b] = [(); 2].map(|()| generate_keypair().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let repo = with_members(dir.path(), &[("a", &a), ("b", &b)]);
+        let (large, large_oid) = blob(&"YWJj".repeat(1 << 18));
+        let wholes = [1, 2].map(|n| in_parts(&[(&large_oid, n)]));
+        let ops = vec![
+            wholes[0].0.clone(),
+            wholes[1].0.clone(),
+            edit("a", 0, &wholes[0].1, "", &a),
+            edit("a", 1, &wholes[1].1, "", &a),
+        ];
+        assert_eq!(statuses(&repo, ops), [200; 4]);
+        let used = lock(&repo.usage).of(&public(&a))[0];
+        let more = 3 * (3 * (1 << 18) + 3 - CONTENT_PART);
+        // There would be room for either.
+        let left = MEMBER_BYTES - used - more + 1;
+        lock(&repo.usage).add("a", public(&a), [left, 0, 0]);
+        assert_eq!(statuses(&repo, vec![large.clone()]), [413]);
+        // Who names one of them does not answer for the other.
+        let by_b = edit("b", 2, &wholes[0].1, "", &b);
+        assert_eq!(statuses(&repo, vec![by_b, large.clone()]), [200, 413]);
+        let by_b = edit("b", 3, &wholes[1].1, "", &b);
+        assert_eq!(statuses(&repo, vec![by_b, large]), [200; 2]);
+        assert_eq!(lock(&repo.usage).of(&public(&a))[0], used + left + more);
+    }
+
+    #[test]
+    fn who_has_too_much_from_before_keeps_nobody_else_from_writing() {
+        let [a, b] = [(); 2].map(|()| generate_keypair().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let made = with_members(dir.path(), &[("a", &a), ("b", &b)]);
+        let (part, part_oid) = blob(&"YWJj".repeat(21_845));
+        made.store.put(&part).unwrap();
+        for n in 0..5 {
+            let (whole, oid) = in_parts(&[(&part_oid, 1700 + n)]);
+            made.store.put(&whole).unwrap();
+            made.store
+                .put(&change("put_file", "a", n as u32, [&oid, ""], &a))
+                .unwrap();
+        }
+        let repo = again(made);
+        assert!(lock(&repo.usage).of(&public(&a))[0] > MEMBER_BYTES);
+        let (other, other_oid) = blob("Yg==");
+        let more = vec![
+            other,
+            edit("a", 9, &other_oid, "", &a),
+            edit("b", 2, &other_oid, "", &b),
+        ];
+        assert_eq!(statuses(&repo, more), [200, 413, 200]);
+        let fold = repo.reduce("main", &|| false).unwrap();
+        assert_eq!(fold.result.unwrap().answer(None).status, 200);
+    }
+
     #[test]
     fn nobody_can_fill_a_reduction_alone() {
         use avcs_reducer::Limit;
         const { assert!(MEMBER_BYTES < Limit::ObjectBytes.max()) };
+        const { assert!(MEMBER_BYTES < Limit::ReadBytes.max()) };
         const { assert!(MEMBER_OPERATIONS < Limit::Operations.max()) };
     }
 

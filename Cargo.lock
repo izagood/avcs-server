@@ -11,7 +11,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 [[package]]
 name = "avcs-core"
 version = "0.1.0"
-source = "git+https://github.com/izagood/avcs?rev=4370101608d7998056667f4fcdafa421ab9cf7be#4370101608d7998056667f4fcdafa421ab9cf7be"
+source = "git+https://github.com/izagood/avcs?rev=5b564c33ae703606f637d69cfdbc2c66b4e2f32b#5b564c33ae703606f637d69cfdbc2c66b4e2f32b"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -26,7 +26,7 @@ dependencies = [
 [[package]]
 name = "avcs-objects"
 version = "0.1.0"
-source = "git+https://github.com/izagood/avcs?rev=4370101608d7998056667f4fcdafa421ab9cf7be#4370101608d7998056667f4fcdafa421ab9cf7be"
+source = "git+https://github.com/izagood/avcs?rev=5b564c33ae703606f637d69cfdbc2c66b4e2f32b#5b564c33ae703606f637d69cfdbc2c66b4e2f32b"
 dependencies = [
  "avcs-core",
  "serde",
@@ -36,7 +36,7 @@ dependencies = [
 [[package]]
 name = "avcs-reducer"
 version = "0.1.0"
-source = "git+https://github.com/izagood/avcs?rev=4370101608d7998056667f4fcdafa421ab9cf7be#4370101608d7998056667f4fcdafa421ab9cf7be"
+source = "git+https://github.com/izagood/avcs?rev=5b564c33ae703606f637d69cfdbc2c66b4e2f32b#5b564c33ae703606f637d69cfdbc2c66b4e2f32b"
 dependencies = [
  "avcs-core",
  "avcs-objects",
@@ -47,7 +47,7 @@ dependencies = [
 [[package]]
 name = "avcs-repo"
 version = "0.1.0"
-source = "git+https://github.com/izagood/avcs?rev=4370101608d7998056667f4fcdafa421ab9cf7be#4370101608d7998056667f4fcdafa421ab9cf7be"
+source = "git+https://github.com/izagood/avcs?rev=5b564c33ae703606f637d69cfdbc2c66b4e2f32b#5b564c33ae703606f637d69cfdbc2c66b4e2f32b"
 dependencies = [
  "avcs-core",
  "avcs-objects",
@@ -82,7 +82,7 @@ dependencies = [
 [[package]]
 name = "avcs-store"
 version = "0.1.0"
-source = "git+https://github.com/izagood/avcs?rev=4370101608d7998056667f4fcdafa421ab9cf7be#4370101608d7998056667f4fcdafa421ab9cf7be"
+source = "git+https://github.com/izagood/avcs?rev=5b564c33ae703606f637d69cfdbc2c66b4e2f32b#5b564c33ae703606f637d69cfdbc2c66b4e2f32b"
 dependencies = [
  "avcs-core",
  "avcs-objects",
