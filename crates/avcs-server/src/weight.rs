@@ -5,6 +5,9 @@
 use std::cell::Cell;
 use std::fmt;
 
+use avcs_core::Value;
+use avcs_core::weight::MIN_ITEMS;
+
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 
 /// One value, wherever it is.
@@ -114,6 +117,40 @@ impl<'de> Visitor<'de> for Weight<'_> {
         }
         Ok(())
     }
+}
+
+/// What a reduction counts for a text besides the place of it.
+fn text(len: usize) -> u64 {
+    match len {
+        0 => 0,
+        len => (len as u64 + 8).next_multiple_of(16).max(32),
+    }
+}
+
+/// What a reduction counts for a map with these entries.
+pub(crate) fn footprint_of<'a>(entries: impl Iterator<Item = (&'a String, &'a Value)>) -> u64 {
+    let (mut count, mut sum) = (0, 0);
+    for (name, value) in entries {
+        count += 1;
+        sum += text(name.len()) + footprint(value);
+    }
+    let nodes = if count > 0 { (count * 128).max(640) } else { 0 };
+    VALUE as u64 + nodes + sum
+}
+
+/// What a reduction counts for a value that it keeps. To be changed with the crates that reduce.
+pub(crate) fn footprint(value: &Value) -> u64 {
+    let more = match value {
+        Value::Null | Value::Bool(_) | Value::Num(_) => 0,
+        Value::Str(s) => text(s.len()),
+        Value::Arr(items) if items.is_empty() => 0,
+        Value::Arr(items) => {
+            let spare = (MIN_ITEMS.saturating_sub(items.len()) * VALUE) as u64;
+            spare + items.iter().map(footprint).sum::<u64>()
+        }
+        Value::Obj(map) => return footprint_of(map.iter()),
+    };
+    VALUE as u64 + more
 }
 
 #[cfg(test)]

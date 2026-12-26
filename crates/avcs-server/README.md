@@ -140,15 +140,15 @@ What one member signed in a repository has limits of its own, below those of `/r
 
 | `limit` | At most | What counts |
 |---|---|---|
-| `memberBytes` | 512 MiB of memory, by an estimate | Operations, evidence, decisions, approvals, promotions and overrides, and the intents that the operations name. Operations with the same `causalDeps` share them: the list counts once, with 96 bytes for each name |
+| `memberBytes` | 512 MiB of memory, by an estimate | Operations, evidence, decisions, approvals, promotions and overrides, and the intents and contents that the operations name, also as `baseBlobOid`. Operations with the same `causalDeps` share them: the list counts once, with 96 bytes for each name. A content counts once, too, at the size it has when it is put together: each of its `chunks` every time, with 16 KiB or more. One that is not here yet counts as 64 KiB |
 | `memberOperations` | 50,000 | Operations |
 | `memberOperationDeps` | 30,000,000 | Names in the `causalDeps` of all operations, each time |
 | `operationDeps` | 16,384 | Names in the `causalDeps` of one operation |
 
 All keys of the member that count are added up. Over a limit, what is new and would count is refused with
 413, and the log names the member once. What is stored stays and is read as before, and memberships,
-revocations and redactions are always taken. An intent that operations name is refused only if none of the
-members who signed them has room for it. If one has, it is taken and counts for all of them, even if that puts
+revocations and redactions are always taken. An intent that operations name, or a blob of a content that
+they name, is refused only if none of the members who signed them has room for it. If one has, it is taken and counts for all of them, even if that puts
 another over the limit. To make room, revoke the key and enlist a new one: what the old key signed counts for the
 limits no more. **Nor does it count in a view**, but for operations that were finalized or promoted, until it
 is signed again. So a `pass` may have to be given again before what needs one can be finalized.

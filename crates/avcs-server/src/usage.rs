@@ -6,15 +6,19 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use avcs_core::identity::PublicKey;
-use avcs_core::{Value, canonicalize, sha256_hex};
+use avcs_core::{Value, sha256_hex};
 
 use crate::limits::{
-    MEMBER_BYTES, MEMBER_DEPS, MEMBER_OPERATIONS, OPERATION_DEP_BYTES, OPERATION_DEPS,
+    CONTENT_BYTES, CONTENT_PART, CONTENT_PART_LEAST, MEMBER_BYTES, MEMBER_DEPS, MEMBER_OPERATIONS,
+    OPERATION_DEP_BYTES, OPERATION_DEPS,
 };
 use crate::members::{Members, signature};
+use crate::repo::is_oid;
+use crate::weight::{footprint, footprint_of};
 
 /// The types of object that count for whoever signed them. An intent counts for everybody who
-/// signed an operation that names it: it says itself who made it, but nobody vouches for that.
+/// signed an operation that names it: it says itself who made it, but nobody vouches for that. So
+/// does a content.
 pub(crate) const COUNTED: [&str; 6] = [
     "operation",
     "evidence",
@@ -33,6 +37,38 @@ type Digest = u128;
 fn digest(text: &str) -> Digest {
     let hex = sha256_hex(text);
     u128::from_str_radix(&hex[..32], 16).expect("a digest is hex")
+}
+
+/// The digest in the oid of a blob. `None` for what is no such oid.
+fn blob_digest(oid: &str) -> Option<Digest> {
+    let hex = oid.strip_prefix("blob_").filter(|_| is_oid(oid))?;
+    u128::from_str_radix(hex, 16).ok()
+}
+
+/// The parts of a content: each once, and how often it is in there.
+pub(crate) type Parts = Vec<(Digest, u32)>;
+
+/// The parts of contents, as far as they could be read.
+pub(crate) type Lists = HashMap<Digest, Option<Parts>>;
+
+/// The parts that a blob says its content has. Empty if it holds the content itself.
+pub(crate) fn parts(blob: &Value) -> Parts {
+    let Some(Value::Arr(chunks)) = blob.get("chunks") else {
+        return Parts::new();
+    };
+    if !matches!(blob.get("chunked"), Some(Value::Bool(true))) {
+        return Parts::new();
+    }
+    let digests = chunks.iter().filter_map(Value::as_str);
+    let mut digests: Vec<_> = digests.filter_map(blob_digest).collect();
+    digests.sort_unstable();
+    let same = digests.chunk_by(|a, b| a == b);
+    same.map(|d| (d[0], d.len() as u32)).collect()
+}
+
+/// What `times` parts take that are stored in a blob of so many `bytes`.
+fn of_parts(times: u32, bytes: u64) -> u64 {
+    u64::from(times) * bytes.max(CONTENT_PART_LEAST)
 }
 
 /// The operations that one was built on.
@@ -65,7 +101,15 @@ impl Deps {
 /// What an object adds.
 pub(crate) enum Entry {
     Signed(Box<Signed>),
-    Intent { digest: Digest, bytes: u64 },
+    Intent {
+        digest: Digest,
+        bytes: u64,
+    },
+    Blob {
+        digest: Digest,
+        bytes: u64,
+        parts: Parts,
+    },
 }
 
 /// What a member signed.
@@ -77,6 +121,8 @@ pub(crate) struct Signed {
     is_operation: bool,
     deps: Option<Deps>,
     intent: Option<Digest>,
+    /// The contents it names, each once.
+    contents: Vec<Digest>,
 }
 
 impl Entry {
@@ -89,10 +135,24 @@ impl Entry {
                 bytes: memory(object),
             });
         }
+        if kind == "blob" {
+            // What a reduction counts for reading it, and no less than what it keeps of it.
+            let data = object.str_field("data").map_or(0, str::len) as u64;
+            let rest = (footprint(object) - data).saturating_sub(BLOB_FIELDS);
+            return Some(Self::Blob {
+                digest: blob_digest(oid)?,
+                bytes: (data / 4 * 3 + 3).max(rest),
+                parts: parts(object),
+            });
+        }
         let (actor, key) = signer(members, kind, object)?;
         let is_operation = kind == "operation";
         let of_operation = is_operation.then_some(object);
         let intent = of_operation.and_then(|o| o.str_field("intentOid"));
+        let body = of_operation.and_then(|o| o.get("body"));
+        let named = ["blobOid", "baseBlobOid"].map(|f| body?.str_field(f).and_then(blob_digest));
+        let mut contents: Vec<_> = named.into_iter().flatten().collect();
+        contents.dedup();
         Some(Self::Signed(Box::new(Signed {
             actor: actor.to_owned(),
             key,
@@ -100,6 +160,7 @@ impl Entry {
             is_operation,
             deps: of_operation.and_then(Deps::of),
             intent: intent.map(digest),
+            contents,
         })))
     }
 }
@@ -130,18 +191,23 @@ pub(crate) fn signer<'a>(
     Some((actor, keys.find(|key| key.verify(&oid, sig))?))
 }
 
-/// About how many bytes an object takes in memory, and those of its text. What an operation was
-/// built on is counted apart, and the claimed oid is not stored.
+/// What a blob may hold besides its data before that counts.
+const BLOB_FIELDS: u64 = 4 << 10;
+/// What an operation takes besides what it says, and as much for the list of those that it was
+/// built on, without the names.
+const OPERATION: u64 = 2 * 128;
+
+/// About how many bytes an object takes in memory: no less than a reduction counts for it. What
+/// an operation was built on is counted apart, and the claimed oid is not stored.
 pub(crate) fn memory(object: &Value) -> u64 {
-    let is_operation = object.str_field("type") == Some("operation");
-    let is_apart = |name: &str| name == "oid" || (is_operation && name == "causalDeps");
-    let rest = object.as_obj().map(|fields| {
-        let fields = fields.iter().filter(|(name, _)| !is_apart(name));
-        Value::Obj(fields.map(|(k, v)| (k.clone(), v.clone())).collect())
-    });
-    let object = rest.as_ref().unwrap_or(object);
-    let text = canonicalize(object).map_or(0, |text| text.len());
-    (object.weight() + text) as u64
+    let Value::Obj(fields) = object else {
+        return footprint(object);
+    };
+    let all = footprint_of(fields.iter().filter(|(name, _)| *name != "oid"));
+    match object.str_field("type") {
+        Some("operation") => all + OPERATION - fields.get("causalDeps").map_or(0, footprint),
+        _ => all,
+    }
 }
 
 /// What was signed with one key.
@@ -156,6 +222,8 @@ struct Share {
     lists: HashMap<Digest, u32>,
     /// How many of its operations name an intent, for each intent.
     intents: HashMap<Digest, u32>,
+    /// How many of its operations name a content, for each content.
+    contents: HashMap<Digest, u32>,
 }
 
 /// Count one more. Tells whether it is the first.
@@ -176,6 +244,12 @@ fn leave(counts: &mut HashMap<Digest, u32>, digest: Digest) -> bool {
         counts.remove(&digest);
     }
     is_last
+}
+
+/// How much more contents take, as a part of theirs has so many `bytes` that was not here.
+fn of_part(waiting: &Parts, bytes: u64) -> Vec<(Digest, i64)> {
+    let more = |times| of_parts(times, bytes) as i64 - of_parts(times, CONTENT_PART) as i64;
+    waiting.iter().map(|&(c, times)| (c, more(times))).collect()
 }
 
 /// How far what is stored is counted.
@@ -200,12 +274,53 @@ pub(crate) struct Full {
     pub news: Option<(String, u64)>,
 }
 
+/// A blob that is stored.
+#[derive(Debug, Clone, Copy)]
+struct Stored {
+    /// What it takes to read it.
+    bytes: u32,
+    /// How many parts its content has, counting each time.
+    parts: u32,
+}
+
+/// A content that an operation names.
+#[derive(Debug, Clone, Copy)]
+struct Content {
+    /// About how many bytes it takes: with all its parts, also those that are not here yet.
+    bytes: u64,
+    /// Whether the blob is stored that it is named by.
+    is_here: bool,
+}
+
+/// What a content takes, and what that depends on.
+struct Sized {
+    content: Content,
+    /// The parts that are not here.
+    missing: Parts,
+    /// The parts that came with this request.
+    arrived: Parts,
+    /// Whether it stays like that.
+    is_final: bool,
+}
+
 /// What the members of a repository take up.
 #[derive(Debug, Default)]
 pub(crate) struct Usage {
     by: HashMap<PublicKey, Share>,
     /// The size of each intent that is stored.
     intents: HashMap<Digest, u64>,
+    /// Each blob that is stored.
+    blobs: HashMap<Digest, Stored>,
+    /// Each content that an operation of a member names.
+    contents: HashMap<Digest, Content>,
+    /// What contents in parts take of which everything is here.
+    whole: HashMap<Digest, u64>,
+    /// The contents that lack a part, and how often it is in there, by the part.
+    waiting: HashMap<Digest, Parts>,
+    /// The same for the blobs that came with the request that is being stored: what waited for them.
+    arrived: HashMap<Digest, Parts>,
+    /// The parts of the contents among these.
+    lists: Lists,
     progress: Progress,
     /// What came in since the count began, until it is complete.
     fresh: HashSet<String>,
@@ -251,25 +366,70 @@ impl Usage {
     }
 
     /// Count something that was there, unless it came in meanwhile.
-    pub fn found(&mut self, oid: &str, entry: &Entry) {
+    pub fn found(&mut self, oid: &str, entry: &Entry, lists: &Lists) {
         if !self.fresh.contains(oid) {
-            self.enter(entry);
+            self.enter(entry, lists);
         }
     }
 
-    /// Count something that is about to be stored, if there is room for it.
-    pub fn take(&mut self, members: &Members, oid: &str, entry: &Entry) -> Result<(), Full> {
-        if self.progress == Progress::None {
-            return Ok(());
-        }
+    /// The contents whose parts have to be known to count `entry`, but for those in `lists`.
+    pub fn lacks(&self, entry: &Entry, lists: &Lists) -> Vec<Digest> {
+        let Entry::Signed(signed) = entry else {
+            return Vec::new();
+        };
+        let lacks = |digest: &Digest| {
+            // With more parts than that there is no room for it in any case.
+            let max = MEMBER_BYTES / CONTENT_PART_LEAST;
+            let stored = self.blobs.get(digest);
+            stored.is_some_and(|b| (1..=max).contains(&b.parts.into()))
+                && !self.contents.contains_key(digest)
+                && !self.whole.contains_key(digest)
+                && !self.lists.contains_key(digest)
+                && !lists.contains_key(digest)
+        };
+        let named = signed.contents.iter().copied();
+        named.filter(lacks).collect()
+    }
+
+    /// Count something that is about to be stored, if there is room for it. [`settle`](Self::settle)
+    /// has to follow once it is stored or not.
+    pub fn take(
+        &mut self,
+        members: &Members,
+        oid: &str,
+        entry: &Entry,
+        lists: &Lists,
+    ) -> Result<(), Full> {
         if self.progress == Progress::Done {
-            self.has_room(members, entry)?;
+            self.has_room(members, entry, lists)?;
+        }
+        self.add_new(oid, entry, lists);
+        Ok(())
+    }
+
+    /// Count something that comes in, whether or not there is room for it.
+    pub fn add_new(&mut self, oid: &str, entry: &Entry, lists: &Lists) {
+        if self.progress == Progress::None {
+            return;
         }
         if !self.is_complete() {
             self.fresh.insert(oid.to_owned());
         }
-        self.enter(entry);
-        Ok(())
+        if let Entry::Blob { digest, parts, .. } = entry
+            && !self.blobs.contains_key(digest)
+        {
+            self.arrived.insert(*digest, Parts::new());
+            if !parts.is_empty() {
+                self.lists.insert(*digest, Some(parts.clone()));
+            }
+        }
+        self.enter(entry, lists);
+    }
+
+    /// What was taken is stored by now, but for what was given back.
+    pub fn settle(&mut self) {
+        self.arrived = HashMap::new();
+        self.lists = HashMap::new();
     }
 
     /// Undo [`take`](Self::take), as it was not stored.
@@ -296,7 +456,13 @@ impl Usage {
                 {
                     share.bytes -= self.intents.get(&intent).copied().unwrap_or(0);
                 }
+                for content in &signed.contents {
+                    if leave(&mut share.contents, *content) {
+                        share.bytes -= self.contents.get(content).map_or(0, |c| c.bytes);
+                    }
+                }
             }
+            Entry::Blob { digest, .. } => self.give_back_blob(*digest),
             Entry::Intent { digest, .. } => {
                 if let Some(bytes) = self.intents.remove(digest) {
                     for share in self.by.values_mut() {
@@ -309,9 +475,154 @@ impl Usage {
         }
     }
 
-    fn enter(&mut self, entry: &Entry) {
+    fn give_back_blob(&mut self, digest: Digest) {
+        let Some(stored) = self.blobs.remove(&digest) else {
+            return;
+        };
+        self.whole.remove(&digest);
+        self.lists.remove(&digest);
+        let waited = self.arrived.remove(&digest).unwrap_or_default();
+        let mut changes = of_part(&waited, stored.bytes.into());
+        changes.iter_mut().for_each(|(_, more)| *more = -*more);
+        if !waited.is_empty() {
+            self.waiting.insert(digest, waited);
+        }
+        if let Some(content) = self.contents.get(&digest).filter(|c| c.is_here) {
+            changes.push((digest, CONTENT_BYTES as i64 - content.bytes as i64));
+            for others in [&mut self.waiting, &mut self.arrived] {
+                others
+                    .values_mut()
+                    .for_each(|w| w.retain(|(c, _)| *c != digest));
+            }
+            self.waiting.retain(|_, w| !w.is_empty());
+        }
+        self.change(&changes);
+        if let Some(content) = self.contents.get_mut(&digest) {
+            content.is_here = false;
+        }
+    }
+
+    /// What a content takes, if its parts are in `lists` or came with this request.
+    fn size_of(&self, digest: Digest, lists: &Lists) -> Sized {
+        let mut sized = Sized {
+            content: Content {
+                bytes: CONTENT_BYTES,
+                is_here: false,
+            },
+            missing: Parts::new(),
+            arrived: Parts::new(),
+            is_final: false,
+        };
+        let Some(stored) = self.blobs.get(&digest) else {
+            return sized;
+        };
+        let bytes = &mut sized.content.bytes;
+        sized.content.is_here = true;
+        if let Some(whole) = self.whole.get(&digest) {
+            *bytes = *whole;
+            return sized;
+        }
+        *bytes += u64::from(stored.bytes);
+        if stored.parts == 0 {
+            return sized;
+        }
+        let list = self.lists.get(&digest).or_else(|| lists.get(&digest));
+        let Some(list) = list.and_then(Option::as_ref) else {
+            *bytes += of_parts(stored.parts, CONTENT_PART);
+            return sized;
+        };
+        for &(part, times) in list {
+            let there = self.blobs.get(&part);
+            *bytes += of_parts(times, there.map_or(CONTENT_PART, |b| b.bytes.into()));
+            if there.is_none() {
+                sized.missing.push((part, times));
+            } else if self.arrived.contains_key(&part) {
+                sized.arrived.push((part, times));
+            }
+        }
+        sized.is_final = sized.missing.is_empty() && sized.arrived.is_empty();
+        sized
+    }
+
+    /// Go by what a content takes from now on, but for those who name it already.
+    fn keep(&mut self, digest: Digest, sized: Sized) {
+        if sized.is_final {
+            self.whole.insert(digest, sized.content.bytes);
+        }
+        self.contents.insert(digest, sized.content);
+        for (part, times) in sized.missing {
+            self.waiting.entry(part).or_default().push((digest, times));
+        }
+        for (part, times) in sized.arrived {
+            self.arrived.entry(part).or_default().push((digest, times));
+        }
+    }
+
+    /// How much more each content takes once this blob is here.
+    fn changes(&self, digest: Digest, bytes: u64, parts: &Parts) -> Vec<(Digest, i64)> {
+        let waiting = self.waiting.get(&digest);
+        let mut changes = waiting.map_or(Vec::new(), |w| of_part(w, bytes));
+        if self.contents.get(&digest).is_some_and(|c| !c.is_here) {
+            let part = |&(part, times): &(Digest, u32)| {
+                let there = self.blobs.get(&part);
+                of_parts(times, there.map_or(CONTENT_PART, |b| b.bytes.into()))
+            };
+            let all = bytes + parts.iter().map(part).sum::<u64>();
+            changes.push((digest, all as i64));
+        }
+        changes
+    }
+
+    /// Contents take more or less than before.
+    fn change(&mut self, changes: &[(Digest, i64)]) {
+        for (digest, more) in changes {
+            if let Some(content) = self.contents.get_mut(digest) {
+                content.bytes = content.bytes.saturating_add_signed(*more);
+            }
+            for share in self.by.values_mut() {
+                if share.contents.contains_key(digest) {
+                    share.bytes = share.bytes.saturating_add_signed(*more);
+                }
+            }
+        }
+    }
+
+    fn enter_blob(&mut self, digest: Digest, bytes: u64, parts: &Parts) {
+        if self.blobs.contains_key(&digest) {
+            return;
+        }
+        let changes = self.changes(digest, bytes, parts);
+        let count = parts.iter().map(|(_, times)| *times).sum();
+        let stored = Stored {
+            bytes: u32::try_from(bytes).unwrap_or(u32::MAX),
+            parts: count,
+        };
+        self.blobs.insert(digest, stored);
+        self.change(&changes);
+        let waited = self.waiting.remove(&digest);
+        if let (Some(arrived), Some(waited)) = (self.arrived.get_mut(&digest), waited) {
+            *arrived = waited;
+        }
+        if self.contents.get(&digest).is_some_and(|c| !c.is_here) {
+            let lists = Lists::from([(digest, Some(parts.clone()))]);
+            let sized = self.size_of(digest, &lists);
+            self.keep(digest, sized);
+        }
+    }
+
+    fn enter(&mut self, entry: &Entry, lists: &Lists) {
         match entry {
+            Entry::Blob {
+                digest,
+                bytes,
+                parts,
+            } => self.enter_blob(*digest, *bytes, parts),
             Entry::Signed(signed) => {
+                for content in &signed.contents {
+                    if !self.contents.contains_key(content) {
+                        self.keep(*content, self.size_of(*content, lists));
+                    }
+                }
                 let share = self.by.entry(signed.key).or_default();
                 if share.actor.is_empty() {
                     share.actor.clone_from(&signed.actor);
@@ -329,6 +640,11 @@ impl Usage {
                 {
                     share.bytes += self.intents.get(&intent).copied().unwrap_or(0);
                 }
+                for content in &signed.contents {
+                    if enter(&mut share.contents, *content) {
+                        share.bytes += self.contents.get(content).map_or(0, |c| c.bytes);
+                    }
+                }
             }
             Entry::Intent { digest, bytes } => {
                 if self.intents.insert(*digest, *bytes).is_none() {
@@ -342,7 +658,7 @@ impl Usage {
         }
     }
 
-    fn has_room(&mut self, members: &Members, entry: &Entry) -> Result<(), Full> {
+    fn has_room(&mut self, members: &Members, entry: &Entry, lists: &Lists) -> Result<(), Full> {
         match entry {
             Entry::Signed(signed) => {
                 let operations = u64::from(signed.is_operation);
@@ -359,6 +675,13 @@ impl Usage {
                 {
                     bytes += self.intents.get(intent).copied().unwrap_or(0);
                 }
+                for content in &signed.contents {
+                    if share.is_none_or(|s| !s.contents.contains_key(content)) {
+                        let known = self.contents.get(content).copied();
+                        let known = known.unwrap_or_else(|| self.size_of(*content, lists).content);
+                        bytes += known.bytes;
+                    }
+                }
                 let who = (signed.actor.as_str(), signed.key);
                 let room = [
                     ("memberBytes", MEMBER_BYTES, bytes),
@@ -374,31 +697,67 @@ impl Usage {
                 if self.intents.contains_key(digest) {
                     return Ok(());
                 }
-                let naming = self.by.iter();
-                let naming = naming.filter(|(_, s)| s.intents.contains_key(digest));
-                let naming: Vec<_> = naming.map(|(key, s)| (s.actor.as_str(), *key)).collect();
-                // One whose key was revoked does not count.
-                let counting = naming.iter().copied();
-                let counting = counting.filter(|(actor, key)| members.keys(actor).contains(key));
-                // Each member once, whichever of their keys they used.
-                let counting: BTreeMap<_, _> = counting.collect();
-                let mut full = Vec::new();
-                for (actor, key) in counting {
-                    let keys = members.keys(actor);
-                    let times = naming.iter().filter(|(_, k)| keys.contains(k)).count();
-                    let more = bytes * times as u64;
-                    match self.over(members, actor, (MEMBER_BYTES, more), |s| s.bytes) {
-                        Some(sum) => full.push((actor.to_owned(), key, sum)),
-                        // Room with one of them is enough.
-                        None => return Ok(()),
-                    }
-                }
-                if full.is_empty() {
+                let more = [(*digest, *bytes as i64)];
+                self.has_room_for(members, &more, |s| &s.intents)
+            }
+            Entry::Blob {
+                digest,
+                bytes,
+                parts,
+            } => {
+                if self.blobs.contains_key(digest) {
                     return Ok(());
                 }
-                Err(self.full(("memberBytes", MEMBER_BYTES), full))
+                let more = self.changes(*digest, *bytes, parts);
+                self.has_room_for(members, &more, |s| &s.contents)
             }
         }
+    }
+
+    /// Whether what operations name may take so much `more`, each of them: somebody who names it
+    /// has to have room for all that they name of it.
+    fn has_room_for(
+        &mut self,
+        members: &Members,
+        more: &[(Digest, i64)],
+        named: impl Fn(&Share) -> &HashMap<Digest, u32>,
+    ) -> Result<(), Full> {
+        // How much more it is for each member, with all their keys. One whose key was revoked does
+        // not count.
+        let mut sums: BTreeMap<&str, (PublicKey, i64)> = BTreeMap::new();
+        for (key, share) in &self.by {
+            let names = |(digest, _): &&(Digest, i64)| named(share).contains_key(digest);
+            let mut mine = more.iter().filter(names).peekable();
+            if mine.peek().is_some() && members.keys(&share.actor).contains(key) {
+                let sum = &mut sums.entry(&share.actor).or_insert((*key, 0)).1;
+                *sum += mine.map(|(_, more)| more).sum::<i64>();
+            }
+        }
+        let over = |(actor, (key, sum)): (&&str, &(PublicKey, i64))| {
+            let more = u64::try_from(*sum).unwrap_or(0);
+            let has = self.over(members, actor, (MEMBER_BYTES, more), |s| s.bytes)?;
+            Some(((*actor).to_owned(), *key, has))
+        };
+        let full: Vec<_> = sums.iter().filter_map(over).collect();
+        if full.is_empty() {
+            return Ok(());
+        }
+        for (digest, _) in more.iter().filter(|(_, more)| *more > 0) {
+            let mut naming = HashSet::new();
+            for (key, share) in &self.by {
+                if named(share).contains_key(digest) && members.keys(&share.actor).contains(key) {
+                    naming.insert(share.actor.as_str());
+                }
+            }
+            // Room with one of them is enough.
+            let is_full = |actor: &&str| full.iter().any(|(f, ..)| f == actor);
+            if !naming.is_empty() && naming.iter().all(is_full) {
+                let who = full.iter().filter(|(f, ..)| naming.contains(f.as_str()));
+                let who = who.cloned().collect();
+                return Err(self.full(("memberBytes", MEMBER_BYTES), who));
+            }
+        }
+        Ok(())
     }
 
     /// Whether a member may have so much `more`.

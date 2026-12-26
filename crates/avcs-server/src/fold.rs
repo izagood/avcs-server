@@ -26,7 +26,7 @@ use crate::repo::{Repo, lock};
 
 /// Goes into every tag. To be changed when the same objects give another answer than before, as
 /// after an update of the crates that reduce them.
-const RULES: u32 = 4;
+const RULES: u32 = 5;
 /// How often a view is reduced again because the repository changed meanwhile.
 const ATTEMPTS: usize = 3;
 
@@ -1347,6 +1347,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn what_a_member_takes_is_no_less_than_a_reduction_counts() {
+        let [root, a, b] = [(); 3].map(|()| generate_keypair().unwrap());
+        let signed = |mut object: Json, key: &Keypair| -> Value {
+            let kind = object["type"].as_str().unwrap().to_owned();
+            let fields: Value = object.clone().into();
+            let oid = avcs_core::compute_oid(&kind, fields.as_obj().unwrap()).unwrap();
+            let sig = sign_message(&key.private_key, &oid).unwrap();
+            object["sig"] = json!({ "keyId": "k", "alg": "ed25519", "sig": sig });
+            object.into()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let repo = with_roots(
+            dir.path(),
+            vec![PublicKey::from_pem(&root.public_key).unwrap()],
+        );
+        for (who, key) in [("a", &a), ("b", &b)] {
+            let m = json!({ "type": "membership", "actorId": who, "publicKey": key.public_key,
+                "role": "proposer", "issuedBy": "root", "createdAt": "t" });
+            repo.store.put(&signed(m, &root)).unwrap();
+        }
+        let blob = |data: String| {
+            let blob = json!({ "type": "blob", "data": data, "encoding": "base64" });
+            repo.store.put(&blob.into()).unwrap()
+        };
+        let whole = |part: &str, n: usize| {
+            let whole = json!({ "type": "blob", "data": "", "encoding": "base64", "chunked": true,
+                "chunks": vec![part; n] });
+            repo.store.put(&whole.into()).unwrap()
+        };
+        // Nothing of this is kept, but it counts all the same.
+        let large = blob("!".repeat(4 << 20));
+        let contents = [395, 25].map(|n| whole(&large, n));
+        let texts = |n: usize| vec!["xxxxxxxxxxxxxxxxxxxxxxxxx"; n];
+        for (n, (who, key)) in [("b", &b)].into_iter().chain([("a", &a); 7]).enumerate() {
+            let op = json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+                "actor": { "kind": "human", "id": who }, "declaredPurpose": "p", "lamport": n,
+                "target": { "entityKind": "file", "entityId": "f" }, "createdAt": "t",
+                "body": { "kind": "put_file", "path": format!("{n}"), "x": texts(500_000),
+                    "blobOid": contents[usize::from(who == "b")] },
+                "causalDeps": [] });
+            repo.store.put(&signed(op, key)).unwrap();
+        }
+        lock(&repo.usage).recount();
+        repo.count_usage().unwrap();
+        let fold = fold_view_until(&repo.store, "main", &FoldOptions::default(), &|| false);
+        let error = fold.unwrap_err();
+        assert_eq!(error.limit(), Some(Limit::ObjectBytes));
+        assert_eq!(refused("main", &error).status, 422);
+        let RepoError::TooMuch { shares, .. } = &error else {
+            panic!("{error}")
+        };
+        let notes = why_not(&error);
+        assert_eq!((shares.len(), notes.len()), (2, 3));
+        for (i, (who, key)) in [("a", &a), ("b", &b)].into_iter().enumerate() {
+            assert!(notes[i + 1].1.contains(&format!("by {who} with the key")));
+            assert!(notes[i + 1].1.contains(key.public_key.trim()));
+            let key = PublicKey::from_pem(&key.public_key).unwrap();
+            let [bytes, ..] = lock(&repo.usage).of(&key);
+            assert!(shares[i].bytes <= bytes, "{} {bytes}", shares[i].bytes);
+        }
+    }
+
     /// If this fails, look whether the same objects may give another answer now.
     #[test]
     fn the_rules_go_with_the_crates_that_reduce() {
@@ -1354,8 +1417,8 @@ mod tests {
         let pins: HashSet<_> = toml.lines().filter(|l| l.starts_with("avcs-")).collect();
         let revs = pins.iter().map(|l| l.split("rev = ").nth(1).unwrap());
         let revs: HashSet<_> = revs.collect();
-        let rev = "\"4370101608d7998056667f4fcdafa421ab9cf7be\" }";
-        assert_eq!((pins.len(), revs, RULES), (5, [rev].into(), 4));
+        let rev = "\"5b564c33ae703606f637d69cfdbc2c66b4e2f32b\" }";
+        assert_eq!((pins.len(), revs, RULES), (5, [rev].into(), 5));
         // What `avcs-repo` counts for a name.
         assert_eq!(crate::limits::OPERATION_DEP_BYTES, 96);
     }

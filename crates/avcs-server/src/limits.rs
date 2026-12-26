@@ -152,8 +152,9 @@ const _: () = assert!(FOLD_WAIT.as_secs() > FOLD_TIME.as_secs() + FOLD_GRACE.as_
 pub const FOLD_SPARE: usize = 64 * 1024 * 1024;
 /// Bytes of reductions that are kept. The largest one fits.
 pub const FOLDS_KEPT_BYTES: usize = 384 * 1024 * 1024;
-/// Bytes of memory that what one member signed in a repository may take, by an estimate: a third of
-/// what a reduction takes on. Operations that were built on the same ones share that list.
+/// Bytes of memory that what one member signed in a repository may take, with the contents that
+/// their operations name, by an estimate: a third of what a reduction takes on. Operations that
+/// were built on the same ones share that list, and those that name the same content share it.
 pub const MEMBER_BYTES: u64 = 512 * 1024 * 1024;
 /// Operations of one member in a repository. To be raised with the limit of a reduction.
 pub const MEMBER_OPERATIONS: u64 = 50_000;
@@ -163,6 +164,13 @@ pub const MEMBER_DEPS: u64 = 30_000_000;
 pub const OPERATION_DEPS: usize = 16_384;
 /// Bytes that each of them takes in a reduction. To be changed with the crates that reduce.
 pub const OPERATION_DEP_BYTES: u64 = 96;
+/// Bytes that a content takes in a reduction besides its own. To be changed with the crates that
+/// reduce, like the next one.
+pub const CONTENT_BYTES: u64 = 512;
+/// The least that each part of a content counts for.
+pub const CONTENT_PART_LEAST: u64 = 16 * 1024;
+/// What a part of a content counts for until it is here: clients make none that is larger.
+pub const CONTENT_PART: u64 = 64 * 1024 + 3;
 
 /// How long the log says nothing more of an error that it told of.
 pub const ERROR_AGAIN: Duration = Duration::from_secs(60);
