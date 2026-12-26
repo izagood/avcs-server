@@ -14,6 +14,8 @@ use avcs_core::{Value, compute_oid, sha256_hex};
 use avcs_store::{ObjectStore, StoreError};
 
 use crate::errors::Failure;
+use crate::json_bytes;
+use crate::limits::ACTOR_ID_BYTES;
 
 /// What a member may do. Each role includes the ones before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -169,6 +171,45 @@ pub(crate) fn is_revocation(membership: &Value) -> bool {
     membership
         .get("revokedAt")
         .is_some_and(|t| *t != Value::Null)
+}
+
+/// Whether the name of an actor takes more bytes in JSON than that of a new member may.
+fn is_long_name(name: &str) -> bool {
+    name.chars().map(json_bytes).sum::<usize>() > ACTOR_ID_BYTES
+}
+
+/// Why nobody may become a member by the name in `membership`: the status and the reason.
+/// Revocations may have any name, so that whoever has one can be revoked.
+pub(crate) fn refused_name(membership: &Value) -> Option<(u16, String)> {
+    let is_grant = membership.str_field("type") == Some("membership") && !is_revocation(membership);
+    let name = membership.str_field("actorId").filter(|_| is_grant)?;
+    if name.contains(char::is_control) {
+        return Some((400, "an actorId has no control characters".into()));
+    }
+    is_long_name(name).then(|| (413, format!("actorIdBytes exceeds {ACTOR_ID_BYTES}")))
+}
+
+/// The names of members and of authors of operations in `store` that no new member could have, each
+/// with an object that has it.
+pub(crate) fn unusual_names(store: &ObjectStore) -> Result<BTreeMap<String, String>, StoreError> {
+    let mut found = BTreeMap::new();
+    for kind in ["membership", "operation"] {
+        for oid in store.list_oids(Some(kind))? {
+            let object = match store.get(&oid) {
+                Err(StoreError::Corrupt { .. }) if store.unread(&oid)?.is_some() => continue,
+                object => object?,
+            };
+            let name = match kind {
+                "membership" => object.str_field("actorId"),
+                _ => object.get("actor").and_then(|a| a.str_field("id")),
+            };
+            let is_unusual = |n: &&str| n.contains(char::is_control) || is_long_name(n);
+            if let Some(name) = name.filter(is_unusual).filter(|n| !found.contains_key(*n)) {
+                found.insert(name.to_owned(), oid);
+            }
+        }
+    }
+    Ok(found)
 }
 
 impl Members {

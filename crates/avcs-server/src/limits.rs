@@ -194,6 +194,8 @@ pub const MEMBER_OPERATIONS: u64 = 50_000;
 pub const MEMBER_DEPS: u64 = 30_000_000;
 /// Bytes in a path that an operation names. As much as Linux takes.
 pub const PATH_BYTES: usize = 4096;
+/// Bytes in JSON that the name of a new member may take.
+pub const ACTOR_ID_BYTES: usize = 128;
 /// Operations that one names as what it was built on.
 pub const OPERATION_DEPS: usize = 16_384;
 /// Bytes that each of them takes in a reduction. To be changed with the crates that reduce.

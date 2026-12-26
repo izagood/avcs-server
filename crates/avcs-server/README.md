@@ -33,6 +33,9 @@ open mode.
 - **Members**: actors with a membership that a root signed. Admins and roots may send memberships,
   but only the signature of a root makes one count.
 - **Readers** may not write.
+- The name of a new member (`actorId`) takes up to 128 bytes in JSON (`actorIdBytes`, 413) and has no
+  control characters (400). In a batch, only that membership is refused. Members with another name stay,
+  and a revocation may have any name.
 - A signed revocation ends its key for good. To bring somebody back, give them a new key.
 - A revocation counts in the repository it was sent to. Send it to **every repository** where the key
   is a member.
@@ -97,7 +100,7 @@ docs/26 §6-4). Whoever may read may ask. What differs:
 | The first question | stores `view:main` | stores nothing |
 | Many concurrent edits of one file | all merged | only a few of each person, and the others are named in `setAside` |
 | Merging files takes too much | merged all the same | those that take the most are shown as they were finalized, and named in `unmerged` |
-| An answer of more than 64 MiB | sent | sent with only the start of each `key`, `reason` and `file` in the conflicts and of each `file` in `setAside` and `unmerged` (up to 64 bytes in JSON), and with every `purpose`, `regions` and `evidence` in the conflicts empty, with `conflictTextOmitted: true`. Then an empty value does not mean that there is none: the operations tell their purpose, and the contents of the `ops` which lines overlap. Nor is such a start to be taken for a path: it may be that of another file. The `id` of a conflict, the `ops` of a file and the `operation` of an edit that is set aside are whole and tell which it is. If it still takes more, also without the tree, with `treeOmitted: true`, and after that 422 |
+| An answer of more than 64 MiB | sent | sent with only the start of each `key`, `reason` and `file` in the conflicts and of each `file` in `setAside` and `unmerged` (up to 64 bytes in JSON), with every `purpose`, `regions` and `evidence` in the conflicts empty, and without their `requiredOwners`, with `conflictTextOmitted: true`. Then an empty or missing value does not mean that there is none: the operations tell their purpose, the contents of the `ops` which lines overlap, and the policy who the owners are. Nor is such a start to be taken for a path: it may be that of another file. The `id` of a conflict, the `ops` of a file and the `operation` of an edit that is set aside are whole and tell which it is. If it still takes more, also without the tree, with `treeOmitted: true`, and after that 422 |
 | `/reduced/blob` of a content that was redacted | what the redaction left in its place | 410 |
 | `/reduced/blob` of a content of about 48 MiB or more that needed no merge | sent | 422 with the oid of the stored `blob`, which `/objects` has in parts |
 | `/reduced/blob` of a content that needed no merge and takes more than 128 MiB to read, counting 16 KiB for each of its parts at least | sent | the same, with the limit `reduced_blob_read` |
@@ -318,7 +321,8 @@ a proxy that is not named sends no header at all.
    are many copies to replace. If it is killed, run it again with the same arguments: it goes on with what is
    left. One repository that fails does not keep the others from it.
 4. Read what it says. Of what is *left out* or *has no effect*, an admin checks the redactions, as what they were to
-   evict is still there: go by the **number**, as only the first are named.
+   evict is still there: go by the **number**, as only the first are named. It also tells how many *names of
+   members or authors* no new member could have, and the first of them. They stay as they are.
 5. Start the server. Memberships that no root key of this server signed have no effect; `/version` tells
    members how many there are (`unverifiedMemberships`). Get signed copies from who has them, or sign them again.
 

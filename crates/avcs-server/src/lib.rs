@@ -33,6 +33,15 @@ pub mod upkeep;
 mod usage;
 pub mod weight;
 
+/// The bytes that a character takes in a text in JSON.
+pub(crate) fn json_bytes(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        '\0'..' ' => 6,
+        c => c.len_utf8(),
+    }
+}
+
 /// Write the first few of `lines` to the log, and how many more there are: others may have sent
 /// what they are about, and as much of it as they like.
 pub(crate) fn log_first(
