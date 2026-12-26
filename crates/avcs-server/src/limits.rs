@@ -6,7 +6,7 @@ use avcs_store::PackLimit;
 
 use crate::places::Share;
 
-/// Bytes in the body of a write. Advertised as `batchMaxBytes`.
+/// Bytes in the body of a write.
 pub const BODY_BYTES: usize = 8 * 1024 * 1024;
 /// Bytes in the body of `POST /objects/fetch`, which needs no login: 64 for each of [`FETCH_OIDS`],
 /// of which an oid of the longest type there is takes 47.
@@ -14,6 +14,10 @@ pub const FETCH_BODY_BYTES: usize = 256 * 1024;
 /// Objects in one batch. Nobody else writes to the repository until they are stored, so it has to
 /// take less than [`PLACE_TIME`].
 pub const BATCH_OBJECTS: usize = 500;
+/// Bytes in the body of a batch that clients are asked to keep to, advertised as `batchMaxBytes`.
+/// They go by bytes and not by objects, and [`BATCH_OBJECTS`] operations take about that much. More
+/// is taken, up to [`BODY_BYTES`].
+pub const BATCH_BYTES: usize = 256 * 1024;
 /// Oids in one `POST /objects/fetch`.
 pub const FETCH_OIDS: usize = 4096;
 /// Bytes of objects after which the answer to a fetch is cut short.

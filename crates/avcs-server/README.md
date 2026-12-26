@@ -135,7 +135,8 @@ Over a limit the answer is 413 with its name in `limit`; the values are in
 [`limits.rs`](./src/limits.rs). `503` and `429` carry `Retry-After`. One key can sign 10,000 requests in
 five minutes. A repository takes 10,000 memberships that give a role (`memberships`), and any number of
 revocations. A batch holds up to 500 objects (`batchObjects`): with more, none of them is stored, so send them
-in several requests.
+in several requests. `/version` asks for batches of up to 256 KiB (`batchMaxBytes`), which about 500 operations
+take; a body of up to 8 MiB is taken all the same, such as one with a large blob.
 
 What one member signed in a repository has limits of its own, below those of `/reduced`:
 

@@ -26,9 +26,9 @@ use crate::connection::{self, Doubt, Network, client};
 use crate::errors::{Errors, Kind};
 use crate::fold::{Folds, Reduced, not_modified, stopped};
 use crate::limits::{
-    ASKING, BODY_BYTES, BODY_PLACE_TIME, BODY_RATE, BODY_TIME, FETCH_BODY_BYTES, FOLD_AGAIN,
-    FOLD_GRACE, FOLD_TIME, FOLD_WAIT, PLACE_TIME, READING, RECEIVING, REDUCED_TREE, SENDING,
-    SMALL_ANSWER, STORING, UNPROVEN, WAITING, WAKE_TIME, WRITING,
+    ASKING, BATCH_BYTES, BODY_BYTES, BODY_PLACE_TIME, BODY_RATE, BODY_TIME, FETCH_BODY_BYTES,
+    FOLD_AGAIN, FOLD_GRACE, FOLD_TIME, FOLD_WAIT, PLACE_TIME, READING, RECEIVING, REDUCED_TREE,
+    SENDING, SMALL_ANSWER, STORING, UNPROVEN, WAITING, WAKE_TIME, WRITING,
 };
 use crate::members::Members;
 use crate::places::{Key, Place, Places, Turns};
@@ -557,7 +557,7 @@ impl Server {
             "integrate": false,
             "events": true,
             "batch": true,
-            "batchMaxBytes": BODY_BYTES,
+            "batchMaxBytes": BATCH_BYTES,
             "reduced": true,
             "reducedTreeMaxEntries": REDUCED_TREE,
             // No more than that: which ones is for the operator, who has the log.

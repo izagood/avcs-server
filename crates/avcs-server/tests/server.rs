@@ -276,6 +276,7 @@ fn a_member_stores_and_everybody_reads() {
         (&json!(true), &json!("required"))
     );
     assert!(v.get("unverifiedMemberships").is_none());
+    assert_eq!(v["batchMaxBytes"], 256 * 1024);
     assert_eq!(
         s.send("GET", "/healthz", None, "").body,
         json!({ "ok": true })
@@ -1581,6 +1582,8 @@ fn a_batch_of_too_many_stores_none_of_them() {
     assert_eq!(said, (413, &json!("batchObjects"), &json!(500)));
     assert_eq!(have(), before);
     blobs.pop();
+    // More bytes are taken than clients are asked to keep to.
+    blobs[0]["data"] = json!("YWJj".repeat(100_000));
     let r = send(&blobs);
     assert_eq!(r.status, 200);
     let results = r.body["results"].as_array().unwrap();
