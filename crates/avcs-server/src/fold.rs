@@ -71,8 +71,8 @@ struct Body<'a> {
     head_ops: &'a [String],
     conflicts: Cow<'a, [Conflict]>,
     file_conflicts: FileConflicts<'a>,
-    /// Only if it is so: the conflicts are all there, without the lines that they are about, and
-    /// with the [`start`] of each `purpose`, `key`, `reason` and `file` only.
+    /// Only if it is so: the conflicts are all there, with the [`start`] of each `purpose`, `key`,
+    /// `reason` and `file` only, and with nothing in any `regions` and `evidence`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     conflict_text_omitted: bool,
     blocked_reasons: &'a BTreeMap<String, String>,
@@ -153,7 +153,7 @@ struct UnmergedFile<'a> {
     limit: &'static str,
 }
 
-/// The files with edits that overlap, with the lines in question or without.
+/// The files with edits that overlap, with the places in question or without.
 #[derive(Serialize)]
 #[serde(untagged)]
 enum FileConflicts<'a> {
@@ -161,46 +161,23 @@ enum FileConflicts<'a> {
     Bare(Vec<BareConflict<'a>>),
 }
 
-/// A [`FileConflict`] without any text, and with the start of its path. `ops` tell which it is.
+/// A [`FileConflict`] with the start of its path, and without the places. `ops` tell which it is.
 #[derive(Serialize)]
 struct BareConflict<'a> {
     file: &'a str,
     ops: &'a [String],
-    regions: Vec<BareRegion<'a>>,
+    /// Always empty: clients expect a list.
+    regions: [(); 0],
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     atomic: bool,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct BareRegion<'a> {
-    base_start: usize,
-    base_end: usize,
-    options: Vec<BareOption<'a>>,
-    merged_start: usize,
-}
-
-#[derive(Serialize)]
-struct BareOption<'a> {
-    sides: &'a [usize],
-}
-
 impl<'a> From<&'a FileConflict> for BareConflict<'a> {
     fn from(c: &'a FileConflict) -> Self {
-        let regions = c.regions.iter().map(|r| BareRegion {
-            base_start: r.base_start,
-            base_end: r.base_end,
-            options: r
-                .options
-                .iter()
-                .map(|o| BareOption { sides: &o.sides })
-                .collect(),
-            merged_start: r.merged_start,
-        });
         Self {
             file: start(&c.file),
             ops: &c.ops,
-            regions: regions.collect(),
+            regions: [],
             atomic: c.atomic,
         }
     }
@@ -246,13 +223,14 @@ fn start(text: &str) -> &str {
     end.map_or(text, |(_, (at, _))| &text[..at])
 }
 
-/// A conflict with no more than the start of each text in it. `id` tells which it is.
+/// A conflict with no more than the start of each text in it, and without the notes of the policy.
+/// `id` tells which it is.
 fn without_text(conflict: &Conflict) -> Conflict {
     let option = |o: &ConflictOption| ConflictOption {
         op_oid: o.op_oid.clone(),
         actor: o.actor.clone(),
         purpose: start(&o.purpose).to_owned(),
-        evidence: o.evidence.clone(),
+        evidence: Vec::new(),
         ..*o
     };
     Conflict {
@@ -349,7 +327,7 @@ impl Reduced {
         };
         let mut text = write(&body);
         if text.is_none() && !(fold.file_conflicts.is_empty() && r.conflicts.is_empty()) {
-            // The state is worth more than the lines, which are in the contents of the edits, too.
+            // The state is worth more than the places, which the contents of the edits tell, too.
             let bare = fold.file_conflicts.iter().map(BareConflict::from);
             body.file_conflicts = FileConflicts::Bare(bare.collect());
             body.conflicts = r.conflicts.iter().map(without_text).collect();
@@ -1432,7 +1410,7 @@ mod tests {
     }
 
     #[test]
-    fn what_operations_are_for_is_cut_short_if_there_is_no_room_for_it() {
+    fn options_are_told_in_short_if_there_is_no_room_for_it() {
         let dir = tempfile::tempdir().unwrap();
         let repo = repo(dir.path());
         for n in 0..2 {
@@ -1447,17 +1425,28 @@ mod tests {
                     "createdAt": "t" }),
             );
         }
-        let fold = fold_view_until(&repo.store, "main", &FoldOptions::default(), &|| false);
+        let fold = || fold_view_until(&repo.store, "main", &FoldOptions::default(), &|| false);
         let tag = repo.tag("main").unwrap();
-        let told = json(
-            &Reduced::new("main", &tag, fold.unwrap(), 5000)
-                .unwrap()
-                .answer(None),
-        );
+        let new = |max| Reduced::new("main", &tag, fold().unwrap(), max);
+        let whole = json(&new(REDUCED_BYTES).unwrap().answer(None));
+        let told = json(&new(5000).unwrap().answer(None));
         assert_eq!(told["conflictTextOmitted"], true);
-        let options = told["conflicts"][0]["options"].as_array().unwrap();
+
+        // The notes of the policy are left out, too. All else is the same.
+        let mut expected = whole;
+        assert!(expected.get("conflictTextOmitted").is_none());
+        expected["conflictTextOmitted"] = true.into();
+        let conflict = &mut expected["conflicts"][0];
+        assert!(conflict["id"].is_string());
+        let options = conflict["options"].as_array_mut().unwrap();
         assert_eq!(options.len(), 2);
-        assert!(options.iter().all(|o| o["purpose"] == "é".repeat(64)));
+        for option in options {
+            assert!(option["opOid"].is_string());
+            assert!(!option["evidence"].as_array().unwrap().is_empty());
+            option["purpose"] = "é".repeat(64).into();
+            option["evidence"] = json!([]);
+        }
+        assert_eq!(told, expected);
     }
 
     #[test]
@@ -1522,12 +1511,8 @@ mod tests {
             assert_eq!(files.len(), 20);
             for conflict in files {
                 cut(&mut conflict["file"]);
-                for region in conflict["regions"].as_array_mut().unwrap() {
-                    region.as_object_mut().unwrap().remove("base");
-                    for option in region["options"].as_array_mut().unwrap() {
-                        option.as_object_mut().unwrap().remove("text");
-                    }
-                }
+                assert_eq!(conflict["regions"].as_array().unwrap().len(), 1);
+                conflict["regions"] = json!([]);
             }
             assert_eq!(told, expected);
         }
@@ -1790,15 +1775,13 @@ mod tests {
         expected["conflictTextOmitted"] = true.into();
         let reason = &mut expected["conflicts"][0]["reason"];
         *reason = start(reason.as_str().unwrap()).into();
-        let region = &mut expected["fileConflicts"][0]["regions"][0];
-        assert_eq!(
-            region.as_object_mut().unwrap().remove("base"),
-            Some(json!("1"))
-        );
-        for option in region["options"].as_array_mut().unwrap() {
-            assert!(option.as_object_mut().unwrap().remove("text").is_some());
-        }
+        let region = &expected["fileConflicts"][0]["regions"][0];
+        assert_eq!(region["base"], "1");
+        expected["fileConflicts"][0]["regions"] = json!([]);
         assert_eq!(bare, expected);
+        // What tells which conflict it is, is there.
+        assert!(bare["conflicts"][0]["id"].is_string());
+        assert_eq!(bare["fileConflicts"][0]["ops"].as_array().unwrap().len(), 2);
         let least = new(bare_size - 1).unwrap();
         assert_eq!(json(&least.answer(None))["treeOmitted"], true);
         assert_eq!(new(least.body.len() - 1).unwrap_err().status, 422);
