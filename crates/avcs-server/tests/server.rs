@@ -1901,6 +1901,61 @@ fn a_repository_that_was_taken_over_is_read_and_written() {
 }
 
 #[test]
+fn unusual_names_are_told_when_a_repository_is_taken_over() {
+    let data = TempDir::new().unwrap();
+    let [root, a, b] = [(); 3].map(|()| generate_keypair().unwrap());
+    fs::write(data.path().join("root.pem"), &root.public_key).unwrap();
+    let (long, escape) = ("x".repeat(129), "human:\u{1b}[2J\nb");
+    let author = "é".repeat(65);
+    let objects = [
+        membership(&"y".repeat(128), &a, "proposer", &root),
+        membership(&long, &a, "proposer", &root),
+        membership(escape, &b, "proposer", &root),
+        operation(&author, 1),
+        // Each name is told once.
+        operation(&author, 2),
+        operation(escape, 3),
+    ];
+    other_program(data.path(), &objects, false);
+    let done = Command::new(env!("CARGO_BIN_EXE_avcs-server"))
+        .args(["adopt", "acme/web"])
+        .env("AVCS_SERVER_ROOT_KEYS", data.path().join("root.pem"))
+        .env("AVCS_SERVER_DATA", data.path())
+        .output()
+        .unwrap();
+    let told = String::from_utf8(done.stderr).unwrap();
+    assert!(done.status.success(), "{told}");
+    assert!(told.contains(": 3 names of members or authors"), "{told}");
+    assert_eq!(told.matches("the name ").count(), 3, "{told}");
+    assert!(told.contains(&format!(
+        "\"{}\"… of 129 bytes is in {}",
+        "x".repeat(128),
+        oid(&objects[1])
+    )));
+    let shown = r#"the name "human:\u{1b}[2J\nb" of 12 bytes is in "#;
+    assert!(told.contains(shown), "{told}");
+    assert!(told.contains(&format!("the name \"{author}\" of 130 bytes")));
+    assert!(!told.contains('\u{1b}'));
+
+    // They stay.
+    let s = start_as(data.path(), root.clone(), ReadAccess::Public);
+    assert_eq!(s.post(&long, &a, "/objects", &intent("x")).status, 200);
+    drop(s);
+
+    // Nothing is told where there is none.
+    let data = TempDir::new().unwrap();
+    fs::write(data.path().join("root.pem"), &root.public_key).unwrap();
+    other_program(data.path(), &objects[..1], false);
+    let done = Command::new(env!("CARGO_BIN_EXE_avcs-server"))
+        .args(["adopt", "acme/web"])
+        .env("AVCS_SERVER_ROOT_KEYS", data.path().join("root.pem"))
+        .env("AVCS_SERVER_DATA", data.path())
+        .output()
+        .unwrap();
+    assert!(done.status.success() && done.stderr.is_empty());
+}
+
+#[test]
 fn a_repository_that_does_not_pass_is_not_taken_over() {
     let data = TempDir::new().unwrap();
     let root = generate_keypair().unwrap();

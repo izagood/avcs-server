@@ -17,8 +17,9 @@ use avcs_store::membership::Admins;
 use avcs_store::{FsckReport, ObjectStore, StoreError};
 use serde_json::{Value as Json, json};
 
+use crate::limits::ACTOR_ID_BYTES;
 use crate::members::{
-    Decided, Members, Question, is_endorsed, is_revocation, is_usable, signature,
+    Decided, Members, Question, is_endorsed, is_revocation, is_usable, signature, unusual_names,
 };
 use crate::repo::{Repo, is_oid, lock};
 
@@ -493,6 +494,33 @@ fn look_before_cleaning(
     Ok(())
 }
 
+/// Name the members and authors with a name that this server gives no new member. They stay.
+fn tell_of_names(store: &ObjectStore, name: &dyn Display) -> Result<(), String> {
+    let names = unusual_names(store).map_err(|e| e.to_string())?;
+    if names.is_empty() {
+        return Ok(());
+    }
+    crate::log(
+        "warning",
+        format_args!(
+            "{name}: {} names of members or authors take more than {ACTOR_ID_BYTES} bytes or have \
+             control characters. They stay, but no new member can have such a name",
+            names.len()
+        ),
+    );
+    let lines = names.iter().map(|(actor, oid)| {
+        // Shown with escapes, so that a name cannot pass for another one or for a line of the log.
+        let start: String = actor.chars().take(ACTOR_ID_BYTES).collect();
+        let more = if start.len() < actor.len() { "…" } else { "" };
+        format!(
+            "the name {start:?}{more} of {} bytes is in {oid}",
+            actor.len()
+        )
+    });
+    crate::log_first("warning", name, lines);
+    Ok(())
+}
+
 /// Repair and check the repository in `dir`, and open it if nothing in it is damaged and nothing is
 /// left to decide. Nobody else may write to it meanwhile. With `decisions`, take it over.
 fn check(
@@ -587,6 +615,9 @@ fn check(
             }
         }
         crate::log_first("warning", &name, changed.into_iter());
+    }
+    if decisions.is_some() {
+        tell_of_names(&store, &name)?;
     }
     // Before any ref changes: from then on they are no longer what the other program left.
     if decisions.is_some() && read_mark(store.root()).as_ref() != Some(decided) {

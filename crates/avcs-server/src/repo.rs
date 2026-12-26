@@ -32,7 +32,7 @@ use crate::limits::{
     SMALL_ANSWER, UNAPPLIED_NAMED,
 };
 use crate::members::{
-    Decided, Members, Role, Watched, gone, is_endorsed, is_revocation, is_usable,
+    Decided, Members, Role, Watched, gone, is_endorsed, is_revocation, is_usable, refused_name,
     see_to_revocations, signature,
 };
 use crate::upkeep::Upkeep;
@@ -909,6 +909,11 @@ impl Repo {
                                 Some(refuse(413, format!("pathBytes exceeds {PATH_BYTES}")));
                             continue;
                         }
+                        if let Some((status, reason)) = refused_name(&object).filter(|_| !is_there)
+                        {
+                            verdicts[at] = Some(refuse(status, reason));
+                            continue;
+                        }
                         let grants = is_membership(&object) && !is_revocation(&object);
                         granted += usize::from(grants && !self.has(&oid)?);
                         // One whose key was revoked counts for nobody, until it is signed again.
@@ -1736,6 +1741,71 @@ mod tests {
         }
         // And it is read as before.
         assert!(repo.reduce("main", &|| false).unwrap().result.is_ok());
+    }
+
+    #[test]
+    fn the_name_of_a_new_member_has_only_so_many_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let [root, key] = [(); 2].map(|()| generate_keypair().unwrap());
+        let roots = vec![PublicKey::from_pem(&root.public_key).unwrap()];
+        let store = ObjectStore::new(dir.path()).with_roots(roots.clone());
+        store.init().unwrap();
+        let repo = Repo::new(store, roots, Decided::default()).unwrap();
+        let make = |who: &str, more: Json| {
+            let mut m = json!({ "type": "membership", "actorId": who, "role": "proposer",
+                "publicKey": key.public_key, "issuedBy": "root", "createdAt": "t" });
+            m.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            signed(m, &root)
+        };
+        let (long, control) = (
+            "actorIdBytes exceeds 128",
+            "an actorId has no control characters",
+        );
+        for (fits, refused, status, why) in [
+            ("x".repeat(128), "x".repeat(129), 413, long),
+            // Bytes in JSON count, and not characters.
+            ("é".repeat(64), "é".repeat(64) + "x", 413, long),
+            ("\"".repeat(64), "\"".repeat(64) + "x", 413, long),
+            ("a b".into(), "a\nb".into(), 400, control),
+            ("a".into(), "a\u{1b}".into(), 400, control),
+            ("b".into(), "b\u{7f}".into(), 400, control),
+            ("c".into(), "c\u{85}".into(), 400, control),
+        ] {
+            let new = make(&refused, json!({}));
+            // Only that one is refused.
+            let said = send(&repo, vec![new.clone(), make(&fits, json!({}))]);
+            assert_eq!(said, [(status, why.into()), (200, String::new())]);
+            assert!(repo.members().unwrap().keys(&refused).is_empty());
+            // It is one that gives a role, whatever else it says.
+            let null = make(&refused, json!({ "revokedAt": null }));
+            assert_eq!(statuses(&repo, vec![null]), [status]);
+
+            // One that is there already stays, and may be sent again.
+            repo.store.put(&new).unwrap();
+            assert_eq!(statuses(&repo, vec![new]), [200]);
+            assert_eq!(repo.members().unwrap().keys(&refused), [public(&key)]);
+        }
+    }
+
+    #[test]
+    fn a_member_with_any_name_can_be_revoked() {
+        for name in ["x".repeat(200), "a\u{1b}".into()] {
+            let dir = tempfile::tempdir().unwrap();
+            let [root, key] = [(); 2].map(|()| generate_keypair().unwrap());
+            let roots = vec![PublicKey::from_pem(&root.public_key).unwrap()];
+            let store = ObjectStore::new(dir.path()).with_roots(roots.clone());
+            store.init().unwrap();
+            let mut m = json!({ "type": "membership", "actorId": name, "role": "proposer",
+                "publicKey": key.public_key, "issuedBy": "root", "createdAt": "t" });
+            store.put(&signed(m.clone(), &root)).unwrap();
+            let repo = Repo::new(store, roots, Decided::default()).unwrap();
+            assert_eq!(repo.members().unwrap().keys(&name), [public(&key)]);
+            m["revokedAt"] = "t".into();
+            assert_eq!(statuses(&repo, vec![signed(m, &root)]), [200]);
+            assert!(repo.members().unwrap().keys(&name).is_empty());
+        }
     }
 
     #[test]

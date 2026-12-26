@@ -19,6 +19,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::answer::Answer;
+use crate::json_bytes;
 use crate::limits::{
     CONTENT_PART_LEAST, FOLD_AGAIN, FOLD_SPARE, FOLDS_KEPT_BYTES, FOLDS_WAITING, NOTICES,
     REDUCED_BLOB, REDUCED_BLOB_READ, REDUCED_BYTES, REDUCED_TREE,
@@ -72,8 +73,8 @@ struct Body<'a> {
     conflicts: Cow<'a, [Conflict]>,
     file_conflicts: FileConflicts<'a>,
     /// Only if it is so: the conflicts are all there, with only the [`start`] of each `key`, `reason`
-    /// and `file`, and with nothing in any `purpose`, `regions` and `evidence`. Each `file` in
-    /// `set_aside` and `unmerged` is only the start, too.
+    /// and `file`, with nothing in any `purpose`, `regions` and `evidence`, and without the owners.
+    /// Each `file` in `set_aside` and `unmerged` is only the start, too.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     conflict_text_omitted: bool,
     blocked_reasons: &'a BTreeMap<String, String>,
@@ -212,11 +213,7 @@ fn short(name: &str) -> String {
 fn start(text: &str) -> &str {
     let mut room: usize = 64;
     let end = text.char_indices().find(|&(_, c)| {
-        let size = match c {
-            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
-            '\0'..' ' => 6,
-            c => c.len_utf8(),
-        };
+        let size = json_bytes(c);
         let over = size > room;
         room = room.saturating_sub(size);
         over
@@ -224,8 +221,8 @@ fn start(text: &str) -> &str {
     end.map_or(text, |(at, _)| &text[..at])
 }
 
-/// A conflict with no more than the start of each text in it, and without the purposes and the notes
-/// of the policy. `id` tells which it is.
+/// A conflict with no more than the start of each text in it, and without the purposes, the notes of
+/// the policy and the owners. `id` tells which it is.
 fn without_text(conflict: &Conflict) -> Conflict {
     let option = |o: &ConflictOption| ConflictOption {
         op_oid: o.op_oid.clone(),
@@ -241,7 +238,7 @@ fn without_text(conflict: &Conflict) -> Conflict {
         options: conflict.options.iter().map(option).collect(),
         recommended_op: conflict.recommended_op.clone(),
         reason: start(&conflict.reason).to_owned(),
-        required_owners: conflict.required_owners.clone(),
+        required_owners: Vec::new(),
     }
 }
 
@@ -1457,6 +1454,44 @@ mod tests {
             option["evidence"] = json!([]);
         }
         assert_eq!(told, expected);
+    }
+
+    #[test]
+    fn the_owners_are_left_out_if_there_is_no_room_for_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let mut policy = json!(avcs_reducer::policy::default_policy("t"));
+        policy["type"] = "policy".into();
+        policy["owners"] = json!([{ "scope": "file:*", "owners": ["human:o"] }]);
+        let policy = put(&repo, policy);
+        repo.store.set_ref("policy", &policy).unwrap();
+        for n in 0..2 {
+            let content = blob(&repo, &[b'a' + n]);
+            put(
+                &repo,
+                json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+                    "actor": { "kind": "human", "id": "human:a" },
+                    "target": { "entityKind": "file", "entityId": "f" },
+                    "body": { "kind": "put_file", "path": "f", "blobOid": content },
+                    "causalDeps": [], "declaredPurpose": "p", "lamport": n, "createdAt": "t" }),
+            );
+        }
+        let fold = || fold_view_until(&repo.store, "main", &FoldOptions::default(), &|| false);
+        let tag = repo.tag("main").unwrap();
+        let new = |max| Reduced::new("main", &tag, fold().unwrap(), max).unwrap();
+        let whole = new(REDUCED_BYTES);
+        let size = whole.body.len();
+        let whole = json(&whole.answer(None));
+        assert_eq!(whole["conflicts"][0]["requiredOwners"], json!(["human:o"]));
+        // With just enough room, nothing is left out.
+        assert_eq!(json(&new(size).answer(None)), whole);
+        let told = json(&new(size - 1).answer(None));
+        assert_eq!(told["conflictTextOmitted"], true);
+        let (told, whole) = (&told["conflicts"][0], &whole["conflicts"][0]);
+        assert!(told.get("requiredOwners").is_none());
+        for field in ["id", "key", "kind", "recommendedOp"] {
+            assert_eq!(told[field], whole[field], "{field}");
+        }
     }
 
     #[test]
