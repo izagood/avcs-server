@@ -108,6 +108,17 @@ try {
     assert.equal(Buffer.from(blob.bytes).toString(), "ONE\ntwo\nthree\nfour\nFIVE\n");
     assert.equal((await hubReducedBlob(url, "main", oid, { signer, etag: '"x"' }))?.status, "stale");
   }
+  // An edit that meets no other: its content is stored, and has another name in the tree.
+  const single = await file("single.txt", text);
+  await edit("single.txt", text.replace("two", "TWO"), a, [single]);
+  const alone = await same("an edit that meets no other");
+  const left = alone.tree["single.txt"];
+  assert(alone.synth.includes(left));
+  const content = await ask(`/reduced/blob/${left}`);
+  assert.equal(content.status, 200);
+  assert.deepEqual(content.body, content.other);
+  assert.equal(Buffer.from(content.body.data, "base64").toString(), text.replace("two", "TWO"));
+
   const blobs: [string, number][] = [
     [`/reduced/blob/${oid}`, 200], [`/reduced/blob/${state.tree["clash.txt"]}?view=main`, 404],
     ["/reduced/blob/x", 404], [`/reduced/blob/${oid}?view=none`, 404], ["/reduced?view=none", 404], ["/reduced?view=", 404],

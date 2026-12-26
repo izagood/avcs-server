@@ -95,16 +95,23 @@ docs/26 §6-4). Whoever may read may ask. What differs:
 | An operation of an unknown kind | 500 | left out, and named in `unknownOperations` |
 | An operation whose content has not arrived | an error | left out, and named in `missingContents` |
 | The first question | stores `view:main` | stores nothing |
+| Many concurrent edits of one file | all merged | only a few of each person, and the others are named in `setAside` |
+| Merging files takes too much | merged all the same | those that take the most are shown as they were finalized, and named in `unmerged` |
+| An answer of more than 64 MiB | sent | sent without the text of the conflicts, with `conflictTextOmitted: true`. If it still takes more, 422 |
+| `/reduced/blob` of a content that was redacted | what the redaction left in its place | 410 |
+| `/reduced/blob` of a content of about 48 MiB or more that needed no merge | sent | 422 with the oid of the stored `blob`, which `/objects` has in parts |
 
-More fields tell why files may be missing, each `{ "count", "first": [...] }` with up to 100 entries.
+More fields tell what waits and why files may be missing, each `{ "count", "first": [...] }` with up to 100 entries.
 They are there only if there is something to tell, and the reference client passes them on:
 
 | Field | Entries | What it is about |
 |---|---|---|
+| `setAside` | `operation`, `file`, `by`, `limit` | Edits that wait for a decision only because there would be too much to merge: the one named in `limit`. `by` are the members who answer for it. They are in no conflict. Show them to the user |
+| `unmerged` | `file`, `limit` | Files that are shown as they were finalized, for the same reason. There can be some without any `setAside`. Show them to the user |
 | `unknownOperations` | `oid`, `kind` | Operations that this version does not know |
 | `missingContents` | `operation`, `oid` | Operations that wait for the blob `oid` |
 | `overlongOperations` | oids | Operations that do not count and name too many others to keep track of. What was built on them waits |
-| `pendingOperations` | oids | Operations that wait for another operation, or were built on one that waits. Those in the three lists above are not counted again. If more than 1,000 are in `overlongOperations`, `first` is empty |
+| `pendingOperations` | oids | Operations that wait for another operation, or were built on one that waits. Those in the three lists before it are not counted again. If more than 1,000 are in `overlongOperations`, `first` is empty |
 | `malformedObjects` | oids | Objects that were left out, as they lack the form of their type |
 | `absentElsewhere` | `oid`, `namedBy` | What the protected heads of other views were built on and is not here, or is there but cannot be used |
 
@@ -117,7 +124,9 @@ If there is no answer, `code` says why. The log has the details, such as whose k
 |---|---|---|
 | 409 | `incomplete` | Something that a protected head was built on is not here. Send it |
 | 422 | `too_much` | The view is over a limit, which is named in `limit` and `max` |
+| 422 | `too_much_settled` | The same, for what was finalized alone: nothing that waits is the reason |
 | 422 | `malformed`, `unknown_kind` | The view rests on an object that cannot be used, or on a damaged copy |
+| 410 | `redacted` | Only of `/reduced/blob`: the content was redacted |
 | 500 | none | The repository could not be read, or a revocation or a pack that was there is not there any more. See [below](#repair-a-damaged-pack) |
 | 503 | `stopped` | It took longer than 30 seconds. It is not tried again for five minutes |
 | 503 | none | Too many wait, or the repository changed meanwhile. Ask again |
