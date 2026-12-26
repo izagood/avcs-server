@@ -3506,12 +3506,12 @@ fn the_log_tells_of_an_error_once_and_not_for_each_request() {
             let lines = log.lines().filter(|l| l.starts_with(&start));
             lines.filter(|l| l.contains(what)).count()
         };
-        // Twice if it took more than a minute.
+        // Twice if it took more than a minute, and once by what counts the objects after a start.
         for what in [names, &oid(&content)] {
-            assert!((1..=2).contains(&count("web", what)), "{what}: {log}");
-            assert!((1..=2).contains(&count("app", what)), "{what}: {log}");
+            assert!((1..=3).contains(&count("web", what)), "{what}: {log}");
+            assert!((1..=3).contains(&count("app", what)), "{what}: {log}");
         }
-        assert!(log.lines().count() <= 8, "{log}");
+        assert!(log.lines().count() <= 10, "{log}");
     }
 }
 
