@@ -24,11 +24,13 @@ use crate::auth::{Credential, Nonces, Signed, now};
 use crate::config::ReadAccess;
 use crate::connection::{self, Doubt, Network, client};
 use crate::errors::{Errors, Kind};
+use crate::finalize::{self, Attempts};
 use crate::fold::{Content, Folds, Reduced, not_modified, stopped};
 use crate::limits::{
     ASKING, BATCH_BYTES, BODY_BYTES, BODY_PLACE_TIME, BODY_RATE, BODY_TIME, FETCH_BODY_BYTES,
-    FOLD_AGAIN, FOLD_GRACE, FOLD_TIME, FOLD_WAIT, PLACE_TIME, READING, RECEIVING, REDUCED_TREE,
-    SENDING, SMALL_ANSWER, STORING, UNPROVEN, WAITING, WAKE_TIME, WRITING,
+    FINALIZE_AGAIN, FINALIZE_BODY_BYTES, FINALIZE_GRACE, FINALIZE_TIME, FINALIZING, FOLD_AGAIN,
+    FOLD_GRACE, FOLD_TIME, FOLD_WAIT, PLACE_TIME, READING, RECEIVING, REDUCED_TREE, SENDING,
+    SMALL_ANSWER, STORING, UNPROVEN, WAITING, WAKE_TIME, WRITING,
 };
 use crate::members::Members;
 use crate::places::{Key, Place, Places, Turns};
@@ -61,6 +63,9 @@ struct Server {
     sending: Places,
     waiting: Places,
     folds: Arc<Folds>,
+    finalizing: Places,
+    attempts: Attempts,
+    finalize_time: Duration,
     stopping: watch::Receiver<bool>,
     /// What was said already about the settings of proxies.
     told: Mutex<HashSet<(Doubt, IpAddr)>>,
@@ -111,6 +116,9 @@ pub async fn serve(
         sending: Places::new(SENDING),
         waiting: Places::new(WAITING),
         folds: Arc::default(),
+        finalizing: Places::new(FINALIZING),
+        attempts: Attempts::default(),
+        finalize_time: FINALIZE_TIME,
         stopping: stopping.clone(),
         told: Mutex::default(),
         errors: Arc::default(),
@@ -304,7 +312,10 @@ impl Server {
             return Err(Answer::error(503, CLOSED));
         }
         let post = parts.method == Method::POST;
-        let writes = matches!(path.as_str(), "/objects" | "/objects/batch" | "/landed");
+        let writes = matches!(
+            path.as_str(),
+            "/objects" | "/objects/batch" | "/landed" | "/finalize"
+        );
         if post && writes {
             let answer = self.write(&way, name, path, auth, &parts.headers, body, found);
             return small(answer.await?, way);
@@ -682,7 +693,13 @@ impl Server {
             Some(_) => &self.receiving,
             None => &self.unproven,
         };
-        let body = receive(places, way, headers, body, BODY_BYTES).await?;
+        let finalizes = path == "/finalize";
+        let most = if finalizes {
+            FINALIZE_BODY_BYTES
+        } else {
+            BODY_BYTES
+        };
+        let body = receive(places, way, headers, body, most).await?;
         let (server, repo_name) = (self.clone(), name.clone());
         let key = Key::Repo(name.clone());
         let (sender, repo, path, body) = self
@@ -699,6 +716,8 @@ impl Server {
                 // Without members, only a root gets here.
                 let repo = match repo {
                     Some(repo) => repo,
+                    // There is nothing to finalize.
+                    None if finalizes => return Err(finalize::missing()),
                     None => server.create(&repo_name)?,
                 };
                 // Also when that was so before the body, as the key may be revoked since.
@@ -707,6 +726,11 @@ impl Server {
             })
             .await?;
         let keys = [way.address.clone(), key];
+        if finalizes {
+            let request = finalize::Request::read(&body.bytes)?;
+            drop(body);
+            return self.finalize(keys, name, repo, sender, request).await;
+        }
         let place = self.writing.take(&keys, 1, PLACE_TIME).await;
         let place = place.ok_or_else(busy)?;
         // It is received, so somebody else can send now.
@@ -730,6 +754,48 @@ impl Server {
             }
         })
         .await
+    }
+
+    /// `POST /finalize`, when it is its turn among the reductions: it reduces the view, too. That
+    /// goes on when the client leaves. Others write to the repository meanwhile.
+    async fn finalize(
+        &self,
+        keys: [Key; 2],
+        name: String,
+        repo: Arc<Repo>,
+        sender: Sender,
+        request: finalize::Request,
+    ) -> Result<Answer, Answer> {
+        let mut attempt = self.attempts.begin(&name, sender.key())?;
+        let place = self.finalizing.take(&keys, 1, PLACE_TIME).await;
+        let full = || {
+            let reason = "too many requests at once";
+            finalize::later("busy", reason, Duration::from_secs(5))
+        };
+        let place = place.ok_or_else(full)?;
+        let [address, repo_key] = keys;
+        let turn = self.folds.line.take(address, repo_key, FOLD_WAIT).await;
+        let turn = turn.ok_or_else(full)?;
+        let (time, stopping) = (self.finalize_time, self.stopping.clone());
+        let work = self.blocking(&name, move || {
+            let _held = (place, turn);
+            // The key may be revoked since.
+            sender.may_write(&repo)?;
+            let begin = Instant::now();
+            let stop = || begin.elapsed() >= time || *stopping.borrow();
+            let verdict = repo.finalize(&request, &stop);
+            let is_stopped = matches!(verdict, Ok(None));
+            if is_stopped && *stopping.borrow() {
+                let reason = "the server is stopping";
+                return Err(finalize::later("busy", reason, Duration::from_secs(5)));
+            }
+            // This is about whoever asked, and says nothing about `/reduced`.
+            attempt.took(begin.elapsed(), is_stopped);
+            verdict?.ok_or_else(|| finalize::stopped(FINALIZE_AGAIN))
+        });
+        timeout(time + FINALIZE_GRACE, work)
+            .await
+            .unwrap_or_else(|_| Err(finalize::stopped(FINALIZE_AGAIN)))
     }
 
     fn create(&self, name: &str) -> Result<Arc<Repo>, Answer> {
@@ -855,6 +921,7 @@ fn credential(header: Option<&str>, name: &str) -> Result<Credential, Answer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use avcs_core::identity::{Keypair, PublicKey, generate_keypair, sign_message};
 
     #[test]
     fn the_name_of_a_view_is_decoded() {
@@ -871,13 +938,10 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn one_view_is_reduced_at_a_time_and_only_so_many_wait() {
-        let data = tempfile::tempdir().unwrap();
-        let repos = Arc::new(Repos::open(data.path(), &[]).unwrap());
+    fn server(data: &std::path::Path, roots: &[PublicKey]) -> (Arc<Server>, watch::Sender<bool>) {
         let (tell, stopping) = watch::channel(false);
-        let server = Arc::new(Server {
-            repos: repos.clone(),
+        let server = Server {
+            repos: Arc::new(Repos::open(data, roots).unwrap()),
             read: ReadAccess::Public,
             proxies: Vec::new(),
             nonces: Mutex::default(),
@@ -890,10 +954,109 @@ mod tests {
             sending: Places::new(SENDING),
             waiting: Places::new(WAITING),
             folds: Arc::default(),
+            finalizing: Places::new(FINALIZING),
+            attempts: Attempts::default(),
+            finalize_time: FINALIZE_TIME,
             stopping,
             told: Mutex::default(),
             errors: Arc::default(),
-        });
+        };
+        (Arc::new(server), tell)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn finalizing_waits_for_its_turn_and_leaves_the_others_theirs() {
+        let data = tempfile::tempdir().unwrap();
+        let [root, keys @ ..] = [(); 5].map(|()| generate_keypair().unwrap());
+        let public = |k: &Keypair| PublicKey::from_pem(&k.public_key).unwrap();
+        let (mut server, _tell) = server(data.path(), &[public(&root)]);
+        let Ok(Found::Open(repo)) = server.repos.find_or_create("a/b") else {
+            panic!()
+        };
+        for key in &keys {
+            let mut m = json!({ "type": "membership", "actorId": "human:a", "role": "proposer",
+                "publicKey": key.public_key, "issuedBy": "root", "createdAt": "t" });
+            let oid = repo.store.put(&m.clone().into()).unwrap();
+            let sig = sign_message(&root.private_key, &oid).unwrap();
+            m["sig"] = json!({ "keyId": "root", "alg": "ed25519", "sig": sig });
+            repo.store.put(&m.into()).unwrap();
+        }
+        let ask = |server: &Arc<Server>, n: u8, who: usize| {
+            let (server, repo) = (server.clone(), repo.clone());
+            let sender = Sender::of("human:a", public(&keys[who]));
+            let body = json!({ "view": "main", "newCheckpoint": "checkpoint_0", "by": "x" });
+            let request = finalize::Request::read(body.to_string().as_bytes()).unwrap();
+            let keys = [Key::Address([10, 0, 0, n].into()), Key::Repo("a/b".into())];
+            async move {
+                let asked = server.finalize(keys, "a/b".into(), repo, sender, request);
+                asked.await.unwrap_or_else(|a| a)
+            }
+        };
+        let code = |a: &Answer| {
+            let body: Json = serde_json::from_slice(&a.body).unwrap();
+            (
+                a.status,
+                body["code"].as_str().unwrap_or_default().to_owned(),
+            )
+        };
+        let hold = |server: &Arc<Server>| {
+            let (server, address) = (server.clone(), Key::Address([10, 0, 0, 9].into()));
+            async move {
+                let line = &server.folds.line;
+                line.take(address, Key::Repo("c/d".into()), FOLD_WAIT).await
+            }
+        };
+        // Somebody reduces a view.
+        let turn = hold(&server).await.unwrap();
+        let start = tokio::time::Instant::now();
+        let first = tokio::spawn(ask(&server, 1, 0));
+        let second = tokio::spawn(ask(&server, 2, 1));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!first.is_finished() && !second.is_finished());
+        // The same person does not even wait, and of the others only so many do.
+        assert_eq!(code(&ask(&server, 3, 0).await), (503, "busy".into()));
+        assert_eq!(start.elapsed().as_secs(), 1);
+        assert_eq!(ask(&server, 3, 2).await.status, 503);
+        assert_eq!(start.elapsed().as_secs(), 1 + PLACE_TIME.as_secs());
+        drop(turn);
+        for one in [first, second] {
+            // They are no maintainers.
+            assert_eq!(code(&one.await.unwrap()), (422, "role".into()));
+        }
+
+        // There is no time at all.
+        Arc::get_mut(&mut server).unwrap().finalize_time = Duration::ZERO;
+        let late = ask(&server, 1, 0).await;
+        assert_eq!(code(&late), (503, "stopped".into()));
+        assert_eq!(late.retry_after, Some(FINALIZE_AGAIN.as_secs()));
+        // Whoever asked does not get another turn, not even when somebody has it.
+        let turn = hold(&server).await.unwrap();
+        assert_eq!(code(&ask(&server, 1, 0).await), (503, "stopped".into()));
+        drop(turn);
+        // It is nobody else's fault, and the view is reduced as before.
+        Arc::get_mut(&mut server).unwrap().finalize_time = FINALIZE_TIME;
+        assert_eq!(ask(&server, 1, 3).await.status, 422);
+        let way = Way {
+            address: Key::Address([10, 0, 0, 1].into()),
+            repo: Some(Key::Repo("a/b".into())),
+        };
+        let reduced = server.reduced(
+            way,
+            "a/b".into(),
+            Some(repo.clone()),
+            "main".into(),
+            None,
+            None,
+        );
+        let reduced = reduced.await.map_or_else(|a| a, |(a, _)| a);
+        assert_eq!(reduced.status, 200);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_view_is_reduced_at_a_time_and_only_so_many_wait() {
+        let data = tempfile::tempdir().unwrap();
+        let (server, tell) = server(data.path(), &[]);
+        let repos = server.repos.clone();
         let Ok(Found::Open(repo)) = repos.find_or_create("a/b") else {
             panic!()
         };

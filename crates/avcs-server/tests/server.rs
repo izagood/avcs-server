@@ -4630,3 +4630,193 @@ fn a_path_stays_where_the_files_are() {
     // A note is about anything.
     assert_eq!(status(json!({ "kind": "note" }), "/"), 200);
 }
+
+/// An operation of `who` that writes a file.
+fn file(who: &str, key: &Keypair, path: &str, blob: &Json, intent: &Json) -> Json {
+    let op = json!({ "type": "operation", "sessionOid": "s", "intentOid": oid(intent),
+        "actor": { "id": who, "kind": "human" },
+        "target": { "entityKind": "file", "entityId": path },
+        "body": { "kind": "put_file", "path": path, "blobOid": oid(blob) }, "causalDeps": [],
+        "declaredPurpose": "p", "lamport": 1, "createdAt": "t" });
+    signed(op, who, key)
+}
+
+/// Write a file, and make a checkpoint of `main` with it.
+fn checkpoint_with(s: &Server, who: &str, key: &Keypair, path: &str) -> String {
+    let blob = json!({ "type": "blob", "data": "eAo=", "encoding": "base64" });
+    let intent = json!({ "type": "intent", "title": "x", "owner": who, "kind": "feature",
+        "priority": "p", "constraints": [], "successCriteria": [], "allowedScopes": [],
+        "createdAt": "t" });
+    let op = file(who, key, path, &blob, &intent);
+    let r = s.post(
+        who,
+        key,
+        "/objects/batch",
+        &json!({ "objects": [blob, intent, op] }),
+    );
+    assert!(!r.body.to_string().contains("rejected"), "{}", r.body);
+    let state = s.get("/reduced").body;
+    assert!(state["tree"][path].is_string());
+    let cp = json!({ "type": "checkpoint", "viewOid": "v", "headOps": state["headOps"],
+        "treeHash": state["treeHash"], "policyOid": "p", "materializerVersion": "m",
+        "evidence": {}, "status": "verified", "summary": "", "createdAt": "t" });
+    assert_eq!(s.post(who, key, "/objects", &cp).status, 200);
+    oid(&cp)
+}
+
+/// The body that the reference client sends.
+fn finalizing(who: &str, key: &Keypair, view: &str, cp: &str, parent: Option<&str>) -> Json {
+    let message = format!("finalize:{view}:{cp}:{}", parent.unwrap_or(""));
+    let sig = sign_message(&key.private_key, &message).unwrap();
+    json!({ "view": view, "newCheckpoint": cp, "parentHead": parent, "by": who,
+        "sig": { "keyId": who, "alg": "ed25519", "sig": sig } })
+}
+
+#[test]
+fn a_maintainer_finalizes_and_whoever_waits_is_told() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let m = s.enlist("human:m", "maintainer");
+    let a = s.enlist("human:a", "proposer");
+    let one = checkpoint_with(&s, "human:a", &a, "a.txt");
+    let post = |body: &Json| s.post("human:m", &m, "/finalize", body);
+    let head = || s.get("/refs").body["refs"]["head:main"].clone();
+
+    // A role that is too low, also when somebody else sends it.
+    for who in [("human:a", &a), ("human:m", &a)] {
+        let r = post(&finalizing(who.0, who.1, "main", &one, None));
+        assert_eq!(
+            (r.status, &r.body["code"]),
+            (422, &json!("role")),
+            "{}",
+            r.body
+        );
+        assert_eq!(r.body["finalized"], false);
+        assert!(r.body["reason"].is_string());
+    }
+    let mut unsigned = finalizing("human:m", &m, "main", &one, None);
+    unsigned.as_object_mut().unwrap().remove("sig");
+    assert_eq!(post(&unsigned).body["code"], "role");
+    assert_eq!(head(), Json::Null);
+
+    let cursor = s.get("/sync").body["cursor"].clone();
+    let tag = s.get("/reduced").head;
+    thread::scope(|scope| {
+        let waits = scope.spawn(|| s.get(&format!("/events?since={cursor}&timeoutMs=20000")));
+        thread::sleep(Duration::from_millis(300));
+        let begin = Instant::now();
+        // Sent by a proposer, with the signature of the maintainer.
+        let r = s.post(
+            "human:a",
+            &a,
+            "/finalize",
+            &finalizing("human:m", &m, "main", &one, None),
+        );
+        assert_eq!(
+            (r.status, r.body),
+            (200, json!({ "finalized": true, "head": one }))
+        );
+        let told = waits.join().unwrap().body;
+        assert_eq!(told["refs"]["head:main"], one);
+        assert!(begin.elapsed() < Duration::from_secs(15));
+    });
+    assert_eq!(head(), one);
+    let etag = |head: &str| {
+        head.lines()
+            .find(|l| l.starts_with("etag"))
+            .unwrap()
+            .to_owned()
+    };
+    assert_ne!(etag(&s.get("/reduced").head), etag(&tag));
+
+    // Only by whoever knows the head.
+    let two = checkpoint_with(&s, "human:a", &a, "b.txt");
+    for parent in [None, Some(two.as_str())] {
+        let r = post(&finalizing("human:m", &m, "main", &two, parent));
+        assert_eq!((r.status, &r.body["code"]), (409, &json!("head_moved")));
+        assert!(r.body["reason"].as_str().unwrap().contains("head moved"));
+    }
+    assert_eq!(head(), one);
+    let r = post(&finalizing("human:m", &m, "main", &two, Some(&one)));
+    assert_eq!((r.status, head()), (200, json!(two)));
+    // One that lacks something of the head is no step ahead.
+    let r = post(&finalizing("human:m", &m, "main", &one, Some(&two)));
+    assert_eq!(
+        (r.status, &r.body["code"]),
+        (422, &json!("rollback")),
+        "{}",
+        r.body
+    );
+    assert_eq!(r.body["objects"]["count"], 1);
+}
+
+#[test]
+fn only_what_is_there_is_finalized() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let m = s.enlist("human:m", "maintainer");
+    let reader = s.enlist("human:r", "reader");
+    let cp = checkpoint_with(&s, "human:m", &m, "a.txt");
+    let names = |dir: &str| -> BTreeSet<String> {
+        let dir = fs::read_dir(data.path().join("acme/web/.avcs").join(dir));
+        let dir = dir.into_iter().flatten();
+        dir.map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    let before = ["", "refs"].map(names);
+    let post = |body: &Json| s.post("human:m", &m, "/finalize", body);
+    for view in ["", "other", "a/../b", "main:x", "Main", "protection:main"] {
+        let r = post(&finalizing("human:m", &m, view, &cp, None));
+        assert_eq!(
+            (r.status, &r.body["code"]),
+            (422, &json!("no_such_view")),
+            "{view}"
+        );
+    }
+    let absent = format!("checkpoint_{}", "0".repeat(32));
+    for cp in [&absent, "x", "../../x", ""] {
+        let r = post(&finalizing("human:m", &m, "main", cp, None));
+        assert_eq!(
+            (r.status, &r.body["code"]),
+            (422, &json!("missing_object")),
+            "{cp}"
+        );
+    }
+    let have = s.get("/have").body;
+    let mut have = have.as_array().unwrap().iter().filter_map(Json::as_str);
+    let other = have.find(|o| !o.starts_with("checkpoint")).unwrap();
+    let r = post(&finalizing("human:m", &m, "main", other, None));
+    assert_eq!((r.status, &r.body["code"]), (422, &json!("malformed")));
+
+    for body in [
+        json!({}),
+        json!([]),
+        json!({ "view": "main", "newCheckpoint": cp, "by": 1 }),
+    ] {
+        assert_eq!(post(&body).status, 400, "{body}");
+    }
+    let mut large = finalizing("human:m", &m, "main", &cp, None);
+    large["x"] = "x".repeat(64 * 1024).into();
+    assert_eq!(post(&large).status, 413);
+    let good = finalizing("human:m", &m, "main", &cp, None);
+    assert_eq!(s.post("human:r", &reader, "/finalize", &good).status, 403);
+    let to = format!("{REPO}/finalize");
+    assert_eq!(s.send("POST", &to, None, &good.to_string()).status, 401);
+    assert_eq!(s.send("GET", &to, None, "").status, 404);
+    // Nothing is made for a repository or a view that is not there.
+    let auth = credential(
+        "root",
+        &s.root,
+        "POST",
+        "/acme/new",
+        "/finalize",
+        &good.to_string(),
+    );
+    let r = s.send("POST", "/acme/new/finalize", Some(&auth), &good.to_string());
+    assert_eq!((r.status, &r.body["code"]), (422, &json!("missing_object")));
+    assert!(!data.path().join("acme/new").exists());
+    let after = ["", "refs"].map(names);
+    assert_eq!(after[1], before[1]);
+    assert_eq!(s.get("/refs").body["refs"].get("head:main"), None);
+    assert_eq!(post(&good).status, 200);
+}

@@ -60,6 +60,18 @@ impl Sender {
         }
     }
 
+    /// Somebody who signed with `key`.
+    #[cfg(test)]
+    pub(crate) fn of(actor: &str, key: PublicKey) -> Self {
+        let (actor, key) = (actor.to_owned(), Some(key));
+        Self { actor, key }
+    }
+
+    /// The key, as text.
+    pub(crate) fn key(&self) -> String {
+        self.key.as_ref().map_or("root".into(), PublicKey::to_pem)
+    }
+
     /// What the sender may do now. `None` when they are no member any more.
     fn role(&self, members: &Members) -> Option<Role> {
         match &self.key {
@@ -1306,7 +1318,7 @@ fn text(object: &Value) -> Result<String, Answer> {
         .map_err(|e| Answer::fault(500, UNUSABLE, format!("a stored object is no JSON: {e}")))
 }
 
-fn parse(body: &[u8]) -> Result<Value, Answer> {
+pub(crate) fn parse(body: &[u8]) -> Result<Value, Answer> {
     if is_over(body, BODY_MEMORY) {
         return Err(Answer::too_large("bodyMemory", BODY_MEMORY));
     }
