@@ -97,9 +97,10 @@ docs/26 §6-4). Whoever may read may ask. What differs:
 | The first question | stores `view:main` | stores nothing |
 | Many concurrent edits of one file | all merged | only a few of each person, and the others are named in `setAside` |
 | Merging files takes too much | merged all the same | those that take the most are shown as they were finalized, and named in `unmerged` |
-| An answer of more than 64 MiB | sent | sent without the text of the conflicts, with `conflictTextOmitted: true`. If it still takes more, 422 |
+| An answer of more than 64 MiB | sent | sent without the text of the conflicts and with only the start of each `purpose` in them, with `conflictTextOmitted: true`. If it still takes more, also without the tree, with `treeOmitted: true`, and after that 422 |
 | `/reduced/blob` of a content that was redacted | what the redaction left in its place | 410 |
 | `/reduced/blob` of a content of about 48 MiB or more that needed no merge | sent | 422 with the oid of the stored `blob`, which `/objects` has in parts |
+| `/reduced/blob` of a content that needed no merge and takes more than 128 MiB to read, counting 16 KiB for each of its parts at least | sent | the same, with the limit `reduced_blob_read` |
 
 More fields tell what waits and why files may be missing, each `{ "count", "first": [...] }` with up to 100 entries.
 They are there only if there is something to tell, and the reference client passes them on:
@@ -155,6 +156,7 @@ What one member signed in a repository has limits of its own, below those of `/r
 | `memberOperations` | 50,000 | Operations |
 | `memberOperationDeps` | 30,000,000 | Names in the `causalDeps` of all operations, each time |
 | `operationDeps` | 16,384 | Names in the `causalDeps` of one operation |
+| `pathBytes` | 4,096 | Bytes in a path of one operation, or in the `entityId` of its target |
 | `refusedContentBytes` | 16 MiB in one request | Lists of `chunks` that are looked into for operations that are then refused, each 4 KiB or more. After that, each member who signed operations of the request that name a content has an equal share of another 16 MiB, less what was looked into for theirs before. Send the rest again in another request |
 
 All keys of the member that count are added up. Over a limit, what is new and would count is refused with
