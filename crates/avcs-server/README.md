@@ -148,13 +148,13 @@ than half of it, and the rest is for the requests meanwhile and for the answers 
 
 `POST /finalize` with `{ view, newCheckpoint, parentHead, by, sig }` makes a checkpoint the protected head of
 a view. The answer is `{ finalized: true, head }`, or `{ finalized: false, reason, code }`. The request and both
-answers are those of the Node server (avcs docs/26). What differs:
+answers are those of the Node server (avcs docs/26). `sig` has to be the signature of `by` over
+`finalize:<view>:<newCheckpoint>:<parentHead>`. What differs:
 
 | | Node server | This server |
 |---|---|---|
 | Who may, in a view without a protection | everybody who may write | a maintainer |
 | A root key, and a repository without members | like everybody | 422 `role`: a root key has no role of its own. Let the root appoint a maintainer, which may be the root itself |
-| `sig`, the signature of `by` over `finalize:<view>:<newCheckpoint>:<parentHead>` | sent by clients, not checked | checked |
 | Required checks | what the checkpoint says of itself | the evidence that is stored |
 | Approvals | of every reviewer | not those of who wrote what is new |
 | The tree and the history of the checkpoint | only operations may not be missing | the tree has to be the one that the operations give, and intents and contents have to be here, too |
@@ -171,6 +171,7 @@ answers are those of the Node server (avcs docs/26). What differs:
 | 422 | `too_much` | The view is over a limit of `/reduced` |
 | 422 | `missing_object`, `malformed` | The checkpoint, or something that it needs, is not here or cannot be used |
 | 422 | `unmerged` | There would be too much to merge. `objects` are the edits of the checkpoint's history that are set aside, and `files` (`{ count, first }`) the paths that are not merged and where something of that history waits for a decision. What is not in the history does not matter here. Choose or reject them with a decision |
+| 422 | `unusable_name` | The name of the view takes more than 204 bytes, or has a NUL, `.tmp-` or `.tmp.new-` in it. `/`, `%` and `\` take three bytes each |
 | 422 | any other | The rules of the repository do not allow it. `reason` says why |
 | 503 | `busy` | Others are first, or the repository changes all the time. Send it again |
 | 503 | `stopped` | It took too long. The same key cannot finalize or integrate in this repository for five minutes. `/reduced` and other keys go on |
@@ -185,13 +186,14 @@ write to the repository meanwhile. `/events` tells of the new head.
 `POST /integrate` with `{ view, checkpoint, by, ticketId, sig }` joins a checkpoint with the protected head of a
 view, whatever that is by now. `GET /integrations/<ticketId>?view=<name>` tells what came of it last. Requests and
 answers are those of the Node server (avcs docs/17 and docs/26). `/version` says `integrate: true`.
+`sig` has to be the signature of `by` over `integrate:<view>:<checkpoint>:<ticketId>`.
 
 | Status | `verdict` | What it means |
 |---|---|---|
 | 200 | `advanced` | `head` contains the checkpoint. The same request again gets the same answer |
 | 202 | `queued` | Another ticket, `behindTicket`, waits for its checks. Ask again after `retryAfterMs` |
 | 409 | `conflict` | `packet.conflicts` have to be decided first |
-| 422 | `rejected` | `reason` and `code` say why. The codes are those of `/finalize`, and the two below |
+| 422 | `rejected` | `reason` and `code` say why. The codes are those of `/finalize`, and the two below. `unusable_name` is about the names of the view and the ticket together, which take up to 196 bytes: ask with a shorter `ticketId`. Without one the ticket takes 64 |
 | 428 | `needs_evidence` | `requiredChecks` have to pass for `treeHash`. Then send the same request again |
 | 413, 429 | `rejected`, `code: "too_many"` | Over a [limit](#limits) |
 | 503 | `rejected` | `busy` or `stopped`, as with `/finalize`. Send the same request again |
@@ -201,7 +203,6 @@ What differs from the Node server:
 | | Node server | This server |
 |---|---|---|
 | Who may, in a view without a protection | everybody who may write | a maintainer |
-| `sig`, the signature of `by` over `integrate:<view>:<checkpoint>:<ticketId>` | sent by clients, not checked | checked |
 | What is looked at first | whether the checkpoint is there, then the ticket, then who else waits, and the role after that | the form of the request, the signature and the role, then the ticket and who else waits, and then the checkpoint. So whoever lacks the role gets 422 `role` in place of an earlier success or of `queued` |
 | No signature of a member, or a role that is too low | the role is refused, and recorded | both are 422 `role`, and there is no record. If the role is lost while the request waits, there can be one |
 | A ticket that succeeded, for another checkpoint | the earlier success | 422 `ticket_used` |

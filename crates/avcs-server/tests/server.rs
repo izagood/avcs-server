@@ -5502,3 +5502,85 @@ fn many_at_once_lose_nothing() {
     };
     assert!(results.iter().any(|r| made(r) == refs["head:main"]));
 }
+
+/// A name whose file has as many bytes, mostly with `unit`, which takes `each` of them.
+fn filled(bytes: usize, unit: &str, each: usize) -> String {
+    unit.repeat(bytes / each) + &"v".repeat(bytes % each)
+}
+
+#[test]
+fn a_view_and_a_ticket_have_names_that_a_ref_can_have() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let m = s.enlist("human:m", "maintainer");
+    let a = s.enlist("human:a", "proposer");
+    let cp = checkpoint_with(&s, "human:m", &m, "a.txt");
+    let store = ObjectStore::new(data.path().join("acme/web"));
+    let head = |view: &str| store.get_ref(&format!("head:{view}")).unwrap();
+    let object = json!({ "type": "view", "name": "v", "baseViewOid": null, "createdAt": "t",
+        "query": { "includeStatuses": ["accepted"] } });
+    let object = store.put(&object.into()).unwrap();
+    // As another program may write it.
+    let new = |view: &str| {
+        let file = format!("view:{}", view.replace('%', "%25").replace('/', "%2F"));
+        fs::write(store.root().join("refs").join(file), &object).unwrap();
+    };
+    let integrate = |view: &str, ticket: Option<&str>| {
+        let body = integrating("human:m", &m, view, &cp, ticket);
+        s.post("human:m", &m, "/integrate", &body)
+    };
+    let same = |act: &dyn Fn() -> Reply, case: &str| {
+        let before = (store.list_refs().unwrap(), s.get("/have").body);
+        for _ in 0..2 {
+            let r = act();
+            assert_eq!(r.status, 422, "{case}: {}", r.body);
+            assert_eq!(r.body["code"], "unusable_name", "{case}");
+        }
+        let after = (store.list_refs().unwrap(), s.get("/have").body);
+        assert_eq!(after, before, "{case}");
+    };
+
+    for (unit, each) in [("v", 1), ("/", 3), ("%", 3), ("한", 3)] {
+        for ticket in [Some("t".repeat(128)), Some("t".into()), None] {
+            // A request without a ticket has one of 64 bytes.
+            let room = 196 - ticket.as_ref().map_or(64, String::len);
+            let ticket = ticket.as_deref();
+            let view = filled(room, unit, each);
+            new(&view);
+            let r = integrate(&view, ticket);
+            assert_eq!(r.status, 200, "{view}: {}", r.body);
+            assert_eq!(head(&view).as_ref(), Some(&cp));
+            let again = integrate(&view, ticket);
+            assert_eq!((again.status, again.body), (200, r.body));
+
+            let view = filled(room + 1, unit, each);
+            new(&view);
+            same(&|| integrate(&view, ticket), &view);
+            assert_eq!(head(&view), None);
+        }
+
+        let finalize = |view: &str, who: &str, key: &Keypair| {
+            let body = finalizing(who, key, view, &cp, None);
+            s.post(who, key, "/finalize", &body)
+        };
+        let view = filled(204, unit, each);
+        new(&view);
+        let r = finalize(&view, "human:m", &m);
+        assert_eq!(r.status, 200, "{view}: {}", r.body);
+        assert_eq!(head(&view).as_ref(), Some(&cp));
+        for bytes in [205, 209, 250] {
+            let view = filled(bytes, unit, each);
+            new(&view);
+            same(&|| finalize(&view, "human:m", &m), &view);
+            let r = finalize(&view, "human:a", &a);
+            assert_eq!((r.status, &r.body["code"]), (422, &json!("role")));
+        }
+    }
+
+    for ticket in ["t.tmp-1-2", "t.tmp.new-0123456789abcdef-1"] {
+        same(&|| integrate("main", Some(ticket)), ticket);
+    }
+    assert_eq!(head("main"), None);
+    assert_eq!(integrate("main", Some(&"t".repeat(128))).status, 200);
+    assert_eq!(head("main"), Some(cp.clone()));
+}

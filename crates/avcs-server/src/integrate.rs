@@ -22,6 +22,7 @@ use crate::finalize::{self, Act, Claim, Lacking, explain};
 use crate::limits::{
     INTEGRATE_BYTES, INTEGRATION_BYTES, INTEGRATIONS_PER_MINUTE, MEMBER_INTEGRATIONS,
 };
+use crate::refs;
 use crate::repo::{Repo, lock, parse, text};
 
 /// The body of a request.
@@ -68,6 +69,12 @@ impl Request {
             ticket,
             signature: signature.map(str::to_owned),
         })
+    }
+
+    /// The ticket, or the one that stands in for it.
+    fn ticket(&self) -> String {
+        let given = self.ticket.clone();
+        given.unwrap_or_else(|| ticket_of(&self.view, &self.checkpoint))
     }
 }
 
@@ -267,11 +274,7 @@ impl Repo {
         }
         lock(&self.integrations).count(&request.by)?;
         // What was done leaves no other record.
-        let ticket = ticket.map_or_else(
-            || ticket_of(&request.view, &request.checkpoint),
-            str::to_owned,
-        );
-        let before = self.recorded(&request.view, &ticket)?;
+        let before = self.recorded(&request.view, &request.ticket())?;
         if before.is_some_and(|(_, r)| r.str_field("verdict") == Some("advanced")) {
             return Ok(());
         }
@@ -308,19 +311,9 @@ impl Repo {
 
     /// The last record of `ticket`, and its oid.
     fn recorded(&self, view: &str, ticket: &str) -> Result<Option<(String, Value)>, StoreError> {
-        let oid = match self.store.get_ref(&reference(view, ticket)) {
-            // No ref has such a name.
-            Err(StoreError::Io { source, .. })
-                if matches!(
-                    source.kind(),
-                    ErrorKind::InvalidFilename | ErrorKind::InvalidInput
-                ) =>
-            {
-                None
-            }
-            oid => oid?,
+        let Some(oid) = refs::read(&self.store, &reference(view, ticket))? else {
+            return Ok(None);
         };
-        let Some(oid) = oid else { return Ok(None) };
         let record = self.find(&oid)?;
         let record = record.filter(|r| r.str_field("type") == Some("integration"));
         Ok(record.map(|record| (oid, record)))
@@ -372,7 +365,9 @@ impl Repo {
             by,
             ..
         } = request;
-        self.ready(Act::Integrate, view)?;
+        // The one of the head is shorter.
+        let name = reference(view, &request.ticket());
+        self.ready(Act::Integrate, view, &name)?;
         let asked = Integrate {
             view,
             checkpoint,
