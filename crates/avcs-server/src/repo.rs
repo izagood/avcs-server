@@ -2511,7 +2511,11 @@ mod tests {
             (seed >> 20) as usize % n
         };
         let (mut refused, mut failed) = (0, 0);
-        for _ in 0..4 {
+        // How many are refused is up to the keys, too, which are others every time.
+        for n in 0..40 {
+            if n >= 4 && refused > 5 {
+                break;
+            }
             let dir = tempfile::tempdir().unwrap();
             let mut repo = with_members(dir.path(), &[("a", &a), ("b", &b)]);
             let mut pool: Vec<_> = [1, 9_000, 20_000, 1 << 17]
