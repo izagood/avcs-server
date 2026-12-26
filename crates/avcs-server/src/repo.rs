@@ -920,6 +920,8 @@ impl Repo {
             if copies > 0 && !accepted.is_empty() {
                 self.count_copies(&sender.actor)?;
             }
+            let news = accepted.iter().filter_map(|(.., new)| new.as_ref());
+            lock(&self.usage).expect(news.map(|new| &new.entry));
             let (mut taken, mut has_room) = (Vec::new(), Vec::new());
             for (at, object, new) in accepted {
                 if let Some(new) = new {
@@ -2406,6 +2408,46 @@ mod tests {
             send(&repo, vec![entry(19)])[0].1,
             "memberBytes exceeds 536870912"
         );
+    }
+
+    #[test]
+    fn what_one_member_is_refused_leaves_the_others_their_share() {
+        let keys = [(); 4].map(|()| generate_keypair().unwrap());
+        let names = ["a", "b", "c", "d"];
+        let members: Vec<_> = names.into_iter().zip(&keys).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = with_members(dir.path(), &members);
+        let (tiny, tiny_oid) = blob("YWJj");
+        let (late, late_oid) = blob("Yg==");
+        let (whole, oid) = in_parts(&[(&tiny_oid, 30_000), (&late_oid, 1)]);
+        assert_eq!(statuses(&repo, vec![tiny, whole]), [200; 2]);
+        // For all but `b` it takes some more than there is room for, which only its parts tell.
+        let room = 30_001 * CONTENT_PART_LEAST + 30_001 * 80 + 20_000;
+        for i in [0, 2, 3] {
+            leave_room(&repo, names[i], &keys[i], room);
+        }
+        let new = |i: usize, n| edit(names[i], n, &oid, "", &keys[i]);
+        let looked = |said: &[(u16, String)]| {
+            let is_looked = |(_, why): &&(u16, String)| why.starts_with("memberBytes ");
+            said.iter().filter(is_looked).count()
+        };
+        // Whoever is alone has all of it.
+        let alone = looked(&send(&repo, (0..20).map(|n| new(0, n)).collect()));
+        assert!((2..10).contains(&alone), "{alone}");
+        // Those who come later have their share of as much again.
+        let mut request: Vec<_> = (0..20).map(|n| new(0, n)).collect();
+        request.extend((0..20).map(|n| new(2, n)));
+        request.extend((0..20).map(|n| new(3, n)));
+        request.push(new(1, 0));
+        let said = send(&repo, request);
+        assert_eq!(said[60].0, 200, "{}", said[60].1);
+        let counts = [0, 20, 40].map(|at| looked(&said[at..at + 20]));
+        assert_eq!(counts[0], alone);
+        assert!(counts[1] > 0 && counts[2] > 0, "{counts:?}");
+        assert!(counts[1] + counts[2] <= alone, "{counts:?}");
+        // Now that somebody names it, its size is known.
+        assert_eq!(looked(&send(&repo, vec![new(0, 0), new(2, 0)])), 2);
+        assert_eq!(statuses(&repo, vec![late, new(3, 0)]), [200; 2]);
     }
 
     #[test]

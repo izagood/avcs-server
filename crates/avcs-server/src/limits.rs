@@ -6,13 +6,18 @@ use avcs_store::PackLimit;
 
 use crate::places::Share;
 
-/// Bytes in the body of a write. Advertised as `batchMaxBytes`.
+/// Bytes in the body of a write.
 pub const BODY_BYTES: usize = 8 * 1024 * 1024;
 /// Bytes in the body of `POST /objects/fetch`, which needs no login: 64 for each of [`FETCH_OIDS`],
 /// of which an oid of the longest type there is takes 47.
 pub const FETCH_BODY_BYTES: usize = 256 * 1024;
-/// Objects in one batch.
-pub const BATCH_OBJECTS: usize = 4096;
+/// Objects in one batch. Nobody else writes to the repository until they are stored, so it has to
+/// take less than [`PLACE_TIME`].
+pub const BATCH_OBJECTS: usize = 500;
+/// Bytes in the body of a batch that clients are asked to keep to, advertised as `batchMaxBytes`.
+/// They go by bytes and not by objects, and [`BATCH_OBJECTS`] operations take about that much. More
+/// is taken, up to [`BODY_BYTES`].
+pub const BATCH_BYTES: usize = 256 * 1024;
 /// Oids in one `POST /objects/fetch`.
 pub const FETCH_OIDS: usize = 4096;
 /// Bytes of objects after which the answer to a fetch is cut short.
@@ -172,7 +177,8 @@ pub const CONTENT_PART_LEAST: u64 = 16 * 1024;
 /// What a part of a content, or a content, counts for until it is here: clients make none that is larger.
 pub const CONTENT_PART: u64 = 64 * 1024 + 3;
 /// Bytes of lists of parts that are looked into for the operations that one request is refused.
-/// After that it is refused those that would take more of it.
+/// After that, each member whose operations are in it has an equal share of as much again, less
+/// what was looked into for theirs before.
 pub const REFUSED_CONTENT_BYTES: u64 = 16 * 1024 * 1024;
 /// The least that each such list counts for.
 pub const REFUSED_CONTENT_LEAST: u64 = 4 * 1024;

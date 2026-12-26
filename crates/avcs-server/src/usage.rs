@@ -331,8 +331,11 @@ pub(crate) struct Usage {
     fresh: HashSet<String>,
     /// Of what was there at the start, what the disk did not give. It is tried again.
     unread: Vec<String>,
-    /// The bytes of contents that were looked into for what this request was refused.
-    refused: u64,
+    /// The bytes of contents that were looked into for what this request was refused, by the
+    /// member who signed it.
+    refused: HashMap<String, u64>,
+    /// How many members signed operations of this request that name a content.
+    signers: u64,
     /// The keys that the log named because they have no more room, by the limit.
     told: HashSet<(PublicKey, &'static str)>,
 }
@@ -398,6 +401,24 @@ impl Usage {
         named.filter(lacks).collect()
     }
 
+    /// What a request is about to [`take`](Self::take), all of it.
+    pub fn expect<'a>(&mut self, entries: impl Iterator<Item = &'a Entry>) {
+        let signers = entries.filter_map(|entry| match entry {
+            Entry::Signed(signed) if !signed.contents.is_empty() => Some(&signed.actor),
+            _ => None,
+        });
+        self.signers = signers.collect::<HashSet<_>>().len() as u64;
+    }
+
+    /// Whether so much was looked into for what `actor` is refused that it is enough for one
+    /// request. What others are refused leaves everybody their share, and all shares together are
+    /// no more than what one may have who is alone.
+    fn is_enough(&self, actor: &str) -> bool {
+        let own = self.refused.get(actor).copied().unwrap_or(0);
+        self.refused.values().sum::<u64>() >= REFUSED_CONTENT_BYTES
+            && own >= REFUSED_CONTENT_BYTES / self.signers.max(1)
+    }
+
     /// Refuse what there is no room for by what is known without the parts of contents. Those of
     /// others have to be looked into, and one request is refused only so much after that.
     pub fn pre_check(&mut self, members: &Members, entry: &Entry) -> Result<(), Full> {
@@ -408,8 +429,7 @@ impl Usage {
             return Ok(());
         }
         self.has_room_signed(members, signed, |usage, content| usage.least_of(content))?;
-        if self.refused >= REFUSED_CONTENT_BYTES && signed.contents.iter().any(|c| self.is_open(c))
-        {
+        if signed.contents.iter().any(|c| self.is_open(c)) && self.is_enough(&signed.actor) {
             return Err(Full {
                 limit: "refusedContentBytes",
                 max: REFUSED_CONTENT_BYTES,
@@ -437,8 +457,10 @@ impl Usage {
 
     /// Keep what was found out about contents for something that is refused, so that nobody has to
     /// look into them again for the same.
-    fn remember(&mut self, contents: &[Digest], lists: &Lists) {
-        for digest in contents
+    fn remember(&mut self, signed: &Signed, lists: &Lists) {
+        let mut looked = 0;
+        for digest in signed
+            .contents
             .iter()
             .filter(|c| self.is_open(c))
             .copied()
@@ -450,8 +472,11 @@ impl Usage {
             }
             if let Some(stored) = self.blobs.get_mut(&digest) {
                 stored.least = stored.least.max(sized.least);
-                self.refused += u64::from(stored.bytes).max(REFUSED_CONTENT_LEAST);
+                looked += u64::from(stored.bytes).max(REFUSED_CONTENT_LEAST);
             }
+        }
+        if looked > 0 {
+            *self.refused.entry(signed.actor.clone()).or_default() += looked;
         }
     }
 
@@ -467,7 +492,7 @@ impl Usage {
         if self.progress == Progress::Done {
             let room = self.has_room(members, entry, lists);
             if let (Err(_), Entry::Signed(signed)) = (&room, entry) {
-                self.remember(&signed.contents, lists);
+                self.remember(signed, lists);
             }
             room?;
         }
@@ -498,7 +523,8 @@ impl Usage {
     pub fn settle(&mut self) {
         self.arrived = HashMap::new();
         self.lists = HashMap::new();
-        self.refused = 0;
+        self.refused = HashMap::new();
+        self.signers = 0;
     }
 
     /// Undo [`take`](Self::take), as it was not stored.

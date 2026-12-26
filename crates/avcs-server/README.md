@@ -134,7 +134,9 @@ than half of it, and the rest is for the requests meanwhile and for the answers 
 Over a limit the answer is 413 with its name in `limit`; the values are in
 [`limits.rs`](./src/limits.rs). `503` and `429` carry `Retry-After`. One key can sign 10,000 requests in
 five minutes. A repository takes 10,000 memberships that give a role (`memberships`), and any number of
-revocations.
+revocations. A batch holds up to 500 objects (`batchObjects`): with more, none of them is stored, so send them
+in several requests. `/version` asks for batches of up to 256 KiB (`batchMaxBytes`), which about 500 operations
+take; a body of up to 8 MiB is taken all the same, such as one with a large blob.
 
 What one member signed in a repository has limits of its own, below those of `/reduced`:
 
@@ -144,7 +146,7 @@ What one member signed in a repository has limits of its own, below those of `/r
 | `memberOperations` | 50,000 | Operations |
 | `memberOperationDeps` | 30,000,000 | Names in the `causalDeps` of all operations, each time |
 | `operationDeps` | 16,384 | Names in the `causalDeps` of one operation |
-| `refusedContentBytes` | 16 MiB in one request | Lists of `chunks` that are looked into for operations that are then refused, each 4 KiB or more. Send the rest again in another request |
+| `refusedContentBytes` | 16 MiB in one request | Lists of `chunks` that are looked into for operations that are then refused, each 4 KiB or more. After that, each member who signed operations of the request that name a content has an equal share of another 16 MiB, less what was looked into for theirs before. Send the rest again in another request |
 
 All keys of the member that count are added up. Over a limit, what is new and would count is refused with
 413, and the log names the member once. What is stored stays and is read as before, and memberships,
