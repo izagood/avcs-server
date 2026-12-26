@@ -10,7 +10,7 @@ use avcs_core::{Value, sha256_hex};
 
 use crate::limits::{
     CONTENT_BYTES, CONTENT_PART, CONTENT_PART_LEAST, MEMBER_BYTES, MEMBER_DEPS, MEMBER_OPERATIONS,
-    OPERATION_DEP_BYTES, OPERATION_DEPS, REFUSED_CONTENT_BYTES, REFUSED_CONTENT_LEAST,
+    OPERATION_DEP_BYTES, OPERATION_DEPS, PATH_BYTES, REFUSED_CONTENT_BYTES, REFUSED_CONTENT_LEAST,
 };
 use crate::members::{Members, signature};
 use crate::repo::is_oid;
@@ -170,6 +170,17 @@ pub(crate) fn is_overlong(object: &Value) -> bool {
     let deps = object.get("causalDeps");
     object.str_field("type") == Some("operation")
         && matches!(deps, Some(Value::Arr(deps)) if deps.len() > OPERATION_DEPS)
+}
+
+/// Whether an operation names a longer path than one may. The target takes the place of a path that
+/// is not there, so it counts as one, and for every kind of operation.
+pub(crate) fn has_long_path(object: &Value) -> bool {
+    let is_long = |of: &str, field| {
+        let text = object.get(of).and_then(|o| o.str_field(field));
+        text.is_some_and(|text| text.len() > PATH_BYTES)
+    };
+    object.str_field("type") == Some("operation")
+        && (is_long("body", "path") || is_long("body", "fromPath") || is_long("target", "entityId"))
 }
 
 /// The member for whom an object of type `kind` counts, and the key it is signed with.

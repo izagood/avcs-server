@@ -27,16 +27,16 @@ use crate::auth::{Credential, Nonces, Signed, Spent};
 use crate::errors::Failure;
 use crate::limits::{
     BATCH_OBJECTS, BODY_MEMORY, FETCH_BYTES, FETCH_OIDS, LANDED_NAME_BYTES, LANDED_NAMES,
-    LANDED_TOTAL, MEMBERSHIPS, OPERATION_DEPS, OTHER_COPIES, OTHER_COPIES_PER_MINUTE, REDACTIONS,
-    ROSTER_ATTEMPTS, SIG_ALG_BYTES, SIG_BYTES, SIG_KEY_ID_BYTES, SIGNED_BY, SMALL_ANSWER,
-    UNAPPLIED_NAMED,
+    LANDED_TOTAL, MEMBERSHIPS, OPERATION_DEPS, OTHER_COPIES, OTHER_COPIES_PER_MINUTE, PATH_BYTES,
+    REDACTIONS, ROSTER_ATTEMPTS, SIG_ALG_BYTES, SIG_BYTES, SIG_KEY_ID_BYTES, SIGNED_BY,
+    SMALL_ANSWER, UNAPPLIED_NAMED,
 };
 use crate::members::{
     Decided, Members, Role, Watched, gone, is_endorsed, is_revocation, is_usable,
     see_to_revocations, signature,
 };
 use crate::upkeep::Upkeep;
-use crate::usage::{COUNTED, Entry, Lists, Usage, is_overlong, parts, signer};
+use crate::usage::{COUNTED, Entry, Lists, Usage, has_long_path, is_overlong, parts, signer};
 use crate::weight::is_over;
 
 /// The ref to the set of landed workspaces.
@@ -892,6 +892,11 @@ impl Repo {
                             verdicts[at] = Some(refuse(413, reason));
                             continue;
                         }
+                        if !is_there && has_long_path(&object) {
+                            verdicts[at] =
+                                Some(refuse(413, format!("pathBytes exceeds {PATH_BYTES}")));
+                            continue;
+                        }
                         let grants = is_membership(&object) && !is_revocation(&object);
                         granted += usize::from(grants && !self.has(&oid)?);
                         // One whose key was revoked counts for nobody, until it is signed again.
@@ -1674,6 +1679,51 @@ mod tests {
         // One that is there already stays, and may be sent again.
         repo.store.put(&long).unwrap();
         assert_eq!(statuses(&repo, vec![long]), [200]);
+    }
+
+    #[test]
+    fn a_path_has_only_so_many_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = generate_keypair().unwrap();
+        let repo = with_members(dir.path(), &[("a", &a)]);
+        let make = |n: usize, kind: &str, field: &str, bytes: usize| {
+            // Bytes count, and not characters.
+            let long = "é".repeat(bytes / 2) + &"x".repeat(bytes % 2);
+            let mut op = json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+                "actor": { "kind": "human", "id": "a" }, "declaredPurpose": "p", "lamport": n,
+                "target": { "entityKind": "file", "entityId": "f" }, "createdAt": "t",
+                "body": { "kind": kind, "path": "to", "fromPath": "from" }, "causalDeps": [] });
+            match field {
+                "entityId" => {
+                    op["body"] = json!({ "kind": kind });
+                    op["target"][field] = long.into();
+                }
+                _ => op["body"][field] = long.into(),
+            }
+            signed(op, &a)
+        };
+        let mut n = 0;
+        for kind in [
+            "put_file",
+            "edit_file",
+            "delete_file",
+            "rename_file",
+            "note",
+        ] {
+            for field in ["path", "fromPath", "entityId"] {
+                n += 2;
+                let fits = make(n, kind, field, PATH_BYTES);
+                let long = make(n + 1, kind, field, PATH_BYTES + 1);
+                let said = send(&repo, vec![fits, long.clone()]);
+                let refused = (413, "pathBytes exceeds 4096".into());
+                assert_eq!(said, [(200, String::new()), refused], "{kind} {field}");
+                // One that is there already stays, and may be sent again.
+                repo.store.put(&long).unwrap();
+                assert_eq!(statuses(&repo, vec![long]), [200], "{kind} {field}");
+            }
+        }
+        // And it is read as before.
+        assert!(repo.reduce("main", &|| false).unwrap().result.is_ok());
     }
 
     #[test]
