@@ -1548,7 +1548,7 @@ fn a_request_over_a_limit_names_it() {
         limit(s.post("human:a", &a, "/objects", &long)),
         (413, "bodyBytes".into())
     );
-    let many = json!({ "objects": vec![0; 4097] });
+    let many = json!({ "objects": vec![0; 501] });
     assert_eq!(
         limit(s.post("human:a", &a, "/objects/batch", &many)),
         (413, "batchObjects".into())
@@ -1561,6 +1561,31 @@ fn a_request_over_a_limit_names_it() {
         limit(s.post("human:a", &a, "/landed", &names)),
         (413, "landedNames".into())
     );
+}
+
+#[test]
+fn a_batch_of_too_many_stores_none_of_them() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let blobs = (0..501).map(|n| json!({ "type": "blob", "data": "", "encoding": n.to_string() }));
+    let mut blobs: Vec<_> = blobs.collect();
+    let have = || s.get("/have").body["oids"].as_array().unwrap().len();
+    let before = have();
+    let send = |objects: &[Json]| {
+        let batch = json!({ "objects": objects });
+        s.post("human:a", &a, "/objects/batch", &batch)
+    };
+    let r = send(&blobs);
+    let said = (r.status, &r.body["limit"], &r.body["max"]);
+    assert_eq!(said, (413, &json!("batchObjects"), &json!(500)));
+    assert_eq!(have(), before);
+    blobs.pop();
+    let r = send(&blobs);
+    assert_eq!(r.status, 200);
+    let results = r.body["results"].as_array().unwrap();
+    assert!(results.iter().all(|r| r["status"] == "stored"));
+    assert_eq!((results.len(), have()), (500, before + 500));
 }
 
 #[test]
