@@ -615,7 +615,10 @@ fn refused(view: &str, e: &RepoError) -> Answer {
             "unknown_kind",
             "this view rests on an operation that this version does not know",
         ),
-        RepoError::Malformed { .. } | RepoError::Mismatch(_) | RepoError::Reduce(_) => unusable(),
+        RepoError::Malformed { .. }
+        | RepoError::Mismatch(_)
+        | RepoError::Redacted(_)
+        | RepoError::Reduce(_) => unusable(),
         RepoError::Store(StoreError::LockTimeout(_))
         | RepoError::Unsettled
         | RepoError::LockLost(_) => Answer::again(503, "the repository is busy", 5),
@@ -2285,7 +2288,7 @@ mod tests {
         let pins: HashSet<_> = toml.lines().filter(|l| l.starts_with("avcs-")).collect();
         let revs = pins.iter().map(|l| l.split("rev = ").nth(1).unwrap());
         let revs: HashSet<_> = revs.collect();
-        let rev = "\"a3ca2283ca4c1305ea0f1b55cb1b644112de4cee\" }";
+        let rev = "\"60b5d72cb94fadf966a755fd266d56b7ad8507a2\" }";
         assert_eq!((pins.len(), revs, RULES), (5, [rev].into(), 6));
         // What `avcs-repo` counts for a name.
         assert_eq!(crate::limits::OPERATION_DEP_BYTES, 96);

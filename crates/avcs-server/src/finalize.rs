@@ -123,6 +123,7 @@ impl Act {
             RepoError::NoRoot
             | RepoError::Malformed { .. }
             | RepoError::Mismatch(_)
+            | RepoError::Redacted(_)
             | RepoError::Reduce(_)
             | RepoError::TooMuch { .. }
             | RepoError::TooMuchSettled { .. } => {
@@ -755,6 +756,7 @@ pub(crate) mod tests {
             ),
             (absent().into(), (422, "missing_object"), false),
             (RepoError::Mismatch("x".into()), (422, "malformed"), false),
+            (RepoError::Redacted("x".into()), (422, "malformed"), false),
         ] {
             let answer = Act::Finalize.failed(error);
             assert_eq!(told(&answer), (expected.0, json!(expected.1)));
