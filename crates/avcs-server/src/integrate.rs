@@ -499,7 +499,12 @@ mod tests {
         }
 
         fn protect(&self, approvals: u32) {
-            let rules = json!({ "type": "protection", "view": "main", "requiredChecks": [],
+            self.protect_with(approvals, json!([]));
+        }
+
+        fn protect_with(&self, approvals: u32, checks: Json) {
+            let rules = json!({ "type": "protection", "view": "main", "requiredChecks": checks,
+                "integration": { "evidenceMode": "fresh" },
                 "requiredApprovals": approvals, "requireOwnerApproval": false,
                 "allowForcePush": false, "finalizeRole": "maintainer", "requireSignedOps": false,
                 "requireUpToDate": true, "createdAt": "t" });
@@ -771,6 +776,39 @@ mod tests {
         assert_eq!(team.records().len(), 2);
         // What was done is told all the same.
         assert_eq!(team.ask(&checkpoint, Some("done")).status, 200);
+    }
+
+    #[test]
+    fn one_waits_for_its_checks_and_the_others_for_it() {
+        let (team, checkpoint) = Team::beside();
+        let head = team.head();
+        team.protect_with(0, json!(["unit_test"]));
+        let waits = team.ask(&checkpoint, Some("t"));
+        assert_eq!(waits.status, 428);
+        let told = body(&waits);
+        assert_eq!(
+            (&told["verdict"], &told["ticketId"]),
+            (&json!("needs_evidence"), &json!("t"))
+        );
+        assert_eq!(told["requiredChecks"], json!(["unit_test"]));
+        assert!(!told["missingLocally"].as_array().unwrap().is_empty());
+        let made = told["integratedCheckpoint"].as_str().unwrap();
+        let made = team.repo.store.get(made).unwrap();
+        assert_eq!(made.str_field("treeHash"), told["treeHash"].as_str());
+        let (oid, record) = team.repo.recorded("main", "t").unwrap().unwrap();
+        assert_eq!(record.str_field("verdict"), Some("needs_evidence"));
+        assert_eq!(told["integration"], json!(oid));
+
+        let records = team.records().len();
+        let queued = team.ask(&checkpoint, Some("other"));
+        assert_eq!(queued.status, 202);
+        let told = body(&queued);
+        assert_eq!(
+            (&told["verdict"], &told["behindTicket"]),
+            (&json!("queued"), &json!("t"))
+        );
+        assert!(told["retryAfterMs"].as_u64().unwrap() >= 1000);
+        assert_eq!((team.head(), team.records().len()), (head, records));
     }
 
     #[test]

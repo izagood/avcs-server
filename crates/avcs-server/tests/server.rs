@@ -5013,7 +5013,15 @@ fn a_maintainer_integrates_beside_the_head() {
     assert_eq!((r.status, &r.body["verdict"]), (200, &json!("advanced")));
     assert_eq!((&r.body["head"], head()), (&json!(cps[0]), json!(cps[0])));
     let cursor = s.get("/sync").body["cursor"].clone();
-    let r = post(&integrating("human:m", &m, "main", &cps[1], Some("t-1")));
+    let r = thread::scope(|scope| {
+        let waits = scope.spawn(|| s.get(&format!("/events?since={cursor}&timeoutMs=20000")));
+        thread::sleep(Duration::from_millis(300));
+        let begin = Instant::now();
+        let r = post(&integrating("human:m", &m, "main", &cps[1], Some("t-1")));
+        assert_ne!(waits.join().unwrap().body["oids"], json!([]));
+        assert!(begin.elapsed() < Duration::from_secs(15));
+        r
+    });
     assert_eq!((r.status, &r.body["head"]), (200, &head()));
     assert_ne!(head(), json!(cps[1]));
     let made = head();
