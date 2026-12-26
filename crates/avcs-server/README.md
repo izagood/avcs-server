@@ -4,8 +4,7 @@ A self-hostable, multi-repo server for the [avcs](https://github.com/izagood/avc
 speaks the same HTTP protocol as the Node server in this repository and is meant to replace it.
 
 **In progress.** What works: `/version`, `/have`, `/sync`, `/refs`, `/events`, `/landed`,
-`/objects`, `/objects/batch`, `/objects/fetch`, `/reduced`, `/finalize`. Not served yet, and answered with 404, which
-tells a client to do without: `/integrate`, `/integrations`.
+`/objects`, `/objects/batch`, `/objects/fetch`, `/reduced`, `/finalize`, `/integrate`, `/integrations`.
 
 ## Run
 
@@ -168,12 +167,53 @@ answers are those of the Node server (avcs docs/26). What differs:
 | 422 | `unmerged` | There would be too much to merge. `objects` are the edits of the checkpoint's history that are set aside, and `files` (`{ count, first }`) the paths that are not merged and where something of that history waits for a decision. What is not in the history does not matter here. Choose or reject them with a decision |
 | 422 | any other | The rules of the repository do not allow it. `reason` says why |
 | 503 | `busy` | Others are first, or the repository changes all the time. Send it again |
-| 503 | `stopped` | It took too long. The same key cannot finalize in this repository for five minutes. `/reduced` and other keys go on |
+| 503 | `stopped` | It took too long. The same key cannot finalize or integrate in this repository for five minutes. `/reduced` and other keys go on |
 
 The role and the signature are checked before a request waits, and again when it has its turn. It waits with those
 of `/reduced`: one is worked on at a time. Each key has one request in a
 repository at a time, and after one that took more than five seconds it waits for as long as that took. Others
 write to the repository meanwhile. `/events` tells of the new head.
+
+## Integrating
+
+`POST /integrate` with `{ view, checkpoint, by, ticketId, sig }` joins a checkpoint with the protected head of a
+view, whatever that is by now. `GET /integrations/<ticketId>?view=<name>` tells what came of it last. Requests and
+answers are those of the Node server (avcs docs/17 and docs/26). `/version` says `integrate: true`.
+
+| Status | `verdict` | What it means |
+|---|---|---|
+| 200 | `advanced` | `head` contains the checkpoint. The same request again gets the same answer |
+| 202 | `queued` | Another ticket, `behindTicket`, waits for its checks. Ask again after `retryAfterMs` |
+| 409 | `conflict` | `packet.conflicts` have to be decided first |
+| 422 | `rejected` | `reason` and `code` say why. The codes are those of `/finalize`, and the two below |
+| 428 | `needs_evidence` | `requiredChecks` have to pass for `treeHash`. Then send the same request again |
+| 413, 429 | `rejected`, `code: "too_many"` | Over a [limit](#limits) |
+| 503 | `rejected` | `busy` or `stopped`, as with `/finalize`. Send the same request again |
+
+What differs from the Node server:
+
+| | Node server | This server |
+|---|---|---|
+| Who may, in a view without a protection | everybody who may write | a maintainer |
+| `sig`, the signature of `by` over `integrate:<view>:<checkpoint>:<ticketId>` | sent by clients, not checked | checked |
+| What is looked at first | whether the checkpoint is there, then the ticket, then who else waits, and the role after that | the form of the request, the signature and the role, then the ticket and who else waits, and then the checkpoint. So whoever lacks the role gets 422 `role` in place of an earlier success or of `queued` |
+| No signature of a member, or a role that is too low | the role is refused, and recorded | both are 422 `role`, and there is no record. If the role is lost while the request waits, there can be one |
+| A ticket that succeeded, for another checkpoint | the earlier success | 422 `ticket_used` |
+| `ticketId` | any text | 1 to 128 letters, digits, `.`, `_` and `-`, or else 400 |
+| `dryRun` | not part of the protocol | 422 `dry_run`, and nothing is done. There is no preview |
+| The checkpoint is not there or is none | 422, or 500 | 422 `missing_object` or `malformed`, without a record |
+| Checks, approvals, tree and history | | as with [`/finalize`](#finalizing) |
+| A view that is not there | taken | 422 `no_such_view` |
+| `code`, and `objects` or `files` | none | with every refusal, and with those that are about them |
+| An answer with conflicts of more than 8 MiB | sent | sent with `conflictTextOmitted: true` and `conflictCount`: without `regions` and `priorDecisions`, with every `purpose` empty, and with as many conflicts as there is room for |
+| A record of more than 1 MiB | sent | sent without `conflictKeys` and with `conflictKeysOmitted: true`. If it still takes more, 422 with its oid in `integration` |
+| Time | no limit | 30 seconds |
+
+A request waits like one to `/finalize`, and the two count together: each key has one of either in a repository at a
+time, and the wait after one that took long is for both. If a request is stopped, neither the head nor
+the queue has changed. If there was no answer, send the same request again: what was begun is completed.
+
+Whoever may read may ask for a ticket.
 
 ## Limits
 
@@ -202,6 +242,11 @@ they name, is refused only if none of the members who signed them has room for i
 another over the limit. To make room, revoke the key and enlist a new one: what the old key signed counts for the
 limits no more. **Nor does it count in a view**, but for operations that were finalized or promoted, until it
 is signed again. So a `pass` may have to be given again before what needs one can be finalized.
+
+A member can ask to integrate 60 times in a minute (429), and for 50,000 records in a repository
+(`memberIntegrations`, 413). Every answer but `queued` leaves one, except for a request that is refused before it
+waits and one that had succeeded already. What was done is told also over that limit. Then another
+member has to ask, or `/finalize`.
 
 After a start, what is there is counted in the background, and until then only `operationDeps` is enforced.
 What is damaged is left out, and the log names it. If there is too much in a view, the log names the
@@ -502,4 +547,5 @@ cargo clippy --all-targets -- -D warnings
 ```
 
 CI also runs the avcs conformance suite; [`tests/conformance.ts`](./tests/conformance.ts) prepares it. And
-it takes over repositories that the reference implementation made: [`tests/adopt.ts`](./tests/adopt.ts).
+it takes over repositories that the reference implementation made: [`tests/adopt.ts`](./tests/adopt.ts). [`tests/finalize.ts`](./tests/finalize.ts) and
+[`tests/integrate.ts`](./tests/integrate.ts) ask both servers the same.

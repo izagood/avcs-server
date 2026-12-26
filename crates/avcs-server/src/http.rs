@@ -24,8 +24,9 @@ use crate::auth::{Credential, Nonces, Signed, now};
 use crate::config::ReadAccess;
 use crate::connection::{self, Doubt, Network, client};
 use crate::errors::{Errors, Kind};
-use crate::finalize::{self, Attempts};
+use crate::finalize::{Act, Attempts};
 use crate::fold::{Content, Folds, Reduced, not_modified, stopped};
+use crate::integrate::Asked;
 use crate::limits::{
     ASKING, BATCH_BYTES, BODY_BYTES, BODY_PLACE_TIME, BODY_RATE, BODY_TIME, FETCH_BODY_BYTES,
     FINALIZE_AGAIN, FINALIZE_BODY_BYTES, FINALIZE_GRACE, FINALIZE_TIME, FINALIZING, FOLD_AGAIN,
@@ -226,11 +227,15 @@ fn query<'q>(query: Option<&'q str>, name: &str) -> Option<&'q str> {
 
 /// The view that a query asks for: `main` if it names none, and `None` if that is no text.
 fn view(raw: Option<&str>) -> Option<String> {
-    let mut bytes = query(raw, "view").unwrap_or("main").bytes();
-    let mut name = Vec::new();
+    decoded(&query(raw, "view").unwrap_or("main").replace('+', " "))
+}
+
+/// A part of a URL without its `%` escapes. `None` if that is no text.
+fn decoded(raw: &str) -> Option<String> {
+    let mut bytes = raw.bytes();
+    let mut text = Vec::new();
     while let Some(b) = bytes.next() {
-        name.push(match b {
-            b'+' => b' ',
+        text.push(match b {
             b'%' => {
                 let digits = [bytes.next()?, bytes.next()?].map(|b| char::from(b).to_digit(16));
                 (digits[0]? * 16 + digits[1]?) as u8
@@ -238,7 +243,7 @@ fn view(raw: Option<&str>) -> Option<String> {
             b => b,
         });
     }
-    String::from_utf8(name).ok()
+    String::from_utf8(text).ok()
 }
 
 /// A position in the log. Anything else means the beginning.
@@ -314,11 +319,21 @@ impl Server {
         let post = parts.method == Method::POST;
         let writes = matches!(
             path.as_str(),
-            "/objects" | "/objects/batch" | "/landed" | "/finalize"
+            "/objects" | "/objects/batch" | "/landed" | "/finalize" | "/integrate"
         );
         if post && writes {
             let answer = self.write(&way, name, path, auth, &parts.headers, body, found);
-            return small(answer.await?, way);
+            let answer = answer.await?;
+            if answer.body.len() <= SMALL_ANSWER {
+                return small(answer, way);
+            }
+            // Asked again, the answer is the same.
+            let room = self
+                .sending
+                .take(&way.keys(), kib(&answer), PLACE_TIME)
+                .await;
+            let room = Some(room.ok_or_else(busy)?);
+            return Ok((answer, Out { way, room }));
         }
         let fetches = post && path == "/objects/fetch";
         if !get && !fetches {
@@ -401,7 +416,19 @@ impl Server {
             };
             return small(Answer::ok(empty), way);
         };
+        let ticket = match path.strip_prefix("/integrations/") {
+            Some(ticket) if !ticket.contains('/') => {
+                let of = view(parts.uri.query()).zip(decoded(ticket));
+                let of = of.ok_or_else(|| Answer::error(400, "`view` or the ticket is no text"));
+                Some(of?)
+            }
+            _ => None,
+        };
         let read = move || match (path.as_str(), &oid) {
+            _ if ticket.is_some() => {
+                let (view, ticket) = ticket.as_ref().expect("just looked");
+                repo.integration(view, ticket)
+            }
             ("/have", _) => repo.have(),
             ("/sync", _) => repo.sync(since),
             ("/refs", _) => repo.refs(),
@@ -581,7 +608,7 @@ impl Server {
             "materializer": MATERIALIZER_VERSION,
             "gated": true,
             "auth": "required",
-            "integrate": false,
+            "integrate": true,
             "events": true,
             "batch": true,
             "batchMaxBytes": BATCH_BYTES,
@@ -693,12 +720,12 @@ impl Server {
             Some(_) => &self.receiving,
             None => &self.unproven,
         };
-        let finalizes = path == "/finalize";
-        let most = if finalizes {
-            FINALIZE_BODY_BYTES
-        } else {
-            BODY_BYTES
+        let act = match path.as_str() {
+            "/finalize" => Some(Act::Finalize),
+            "/integrate" => Some(Act::Integrate),
+            _ => None,
         };
+        let most = act.map_or(BODY_BYTES, |_| FINALIZE_BODY_BYTES);
         let body = receive(places, way, headers, body, most).await?;
         let (server, repo_name) = (self.clone(), name.clone());
         let key = Key::Repo(name.clone());
@@ -714,11 +741,11 @@ impl Server {
                     None => server.writer(repo.as_deref(), &credential, &path, &hash)?,
                 };
                 // Without members, only a root gets here.
-                let repo = match repo {
-                    Some(repo) => repo,
-                    // There is nothing to finalize.
-                    None if finalizes => return Err(finalize::missing()),
-                    None => server.create(&repo_name)?,
+                let repo = match (repo, act) {
+                    (Some(repo), _) => repo,
+                    // There is no checkpoint.
+                    (None, Some(act)) => return Err(act.missing()),
+                    (None, None) => server.create(&repo_name)?,
                 };
                 // Also when that was so before the body, as the key may be revoked since.
                 sender.may_write(&repo)?;
@@ -726,10 +753,10 @@ impl Server {
             })
             .await?;
         let keys = [way.address.clone(), key];
-        if finalizes {
-            let request = finalize::Request::read(&body.bytes)?;
+        if let Some(act) = act {
+            let asked = Asked::read(act, &body.bytes)?;
             drop(body);
-            return self.finalize(keys, name, repo, sender, request).await;
+            return self.judge(keys, name, repo, sender, asked).await;
         }
         let place = self.writing.take(&keys, 1, PLACE_TIME).await;
         let place = place.ok_or_else(busy)?;
@@ -756,27 +783,27 @@ impl Server {
         .await
     }
 
-    /// `POST /finalize`, when it is its turn among the reductions: it reduces the view, too. That
-    /// goes on when the client leaves. Others write to the repository meanwhile.
-    async fn finalize(
+    /// `POST /finalize` or `POST /integrate`, when it is its turn among the reductions: both reduce
+    /// the view, too. That goes on when the client leaves. Others write to the repository meanwhile.
+    async fn judge(
         &self,
         keys: [Key; 2],
         name: String,
         repo: Arc<Repo>,
         sender: Sender,
-        request: finalize::Request,
+        request: Asked,
     ) -> Result<Answer, Answer> {
-        let mut attempt = self.attempts.begin(&name, sender.key())?;
-        // Places and turns are for those who may finalize. The one of the key is taken by now, so it
+        let act = request.act();
+        let mut attempt = self.attempts.begin(act, &name, sender.key())?;
+        // Places and turns are for those who may have this done. The one of the key is taken by now, so it
         // has this done once at a time, too.
         let (asked, request) = (repo.clone(), Arc::new(request));
         let claim = request.clone();
-        self.blocking(&name, move || asked.may_finalize(&claim))
-            .await?;
+        self.blocking(&name, move || claim.may(&asked)).await?;
         let place = self.finalizing.take(&keys, 1, PLACE_TIME).await;
         let full = || {
             let reason = "too many requests at once";
-            finalize::later("busy", reason, Duration::from_secs(5))
+            act.later("busy", reason, Duration::from_secs(5))
         };
         let place = place.ok_or_else(full)?;
         let [address, repo_key] = keys;
@@ -789,19 +816,19 @@ impl Server {
             sender.may_write(&repo)?;
             let begin = Instant::now();
             let stop = || begin.elapsed() >= time || *stopping.borrow();
-            let verdict = repo.finalize(&request, &stop);
+            let verdict = request.judge(&repo, &stop);
             let is_stopped = matches!(verdict, Ok(None));
             if is_stopped && *stopping.borrow() {
                 let reason = "the server is stopping";
-                return Err(finalize::later("busy", reason, Duration::from_secs(5)));
+                return Err(act.later("busy", reason, Duration::from_secs(5)));
             }
             // This is about whoever asked, and says nothing about `/reduced`.
             attempt.took(begin.elapsed(), is_stopped);
-            verdict?.ok_or_else(|| finalize::stopped(FINALIZE_AGAIN))
+            verdict?.ok_or_else(|| act.stopped(FINALIZE_AGAIN))
         });
         timeout(time + FINALIZE_GRACE, work)
             .await
-            .unwrap_or_else(|_| Err(finalize::stopped(FINALIZE_AGAIN)))
+            .unwrap_or_else(|_| Err(act.stopped(FINALIZE_AGAIN)))
     }
 
     fn create(&self, name: &str) -> Result<Arc<Repo>, Answer> {
@@ -1020,17 +1047,30 @@ mod tests {
 
         /// `sender` sends from the address `n` what `by` signed.
         fn ask(&self, n: u8, sender: usize, by: usize) -> impl Future<Output = Answer> + use<> {
+            self.ask_to(Act::Finalize, n, sender, by)
+        }
+
+        fn ask_to(
+            &self,
+            act: Act,
+            n: u8,
+            sender: usize,
+            by: usize,
+        ) -> impl Future<Output = Answer> + use<> {
             let (server, repo) = (self.server.clone(), self.repo.clone());
             let key = PublicKey::from_pem(&self.keys[sender].public_key).unwrap();
             let sender = Sender::of(&format!("human:{sender}"), key);
-            let message = "finalize:main:checkpoint_0:";
+            let message = match act {
+                Act::Finalize => "finalize:main:checkpoint_0:",
+                Act::Integrate => "integrate:main:checkpoint_0:",
+            };
             let sig = sign_message(&self.keys[by].private_key, message).unwrap();
             let body = json!({ "view": "main", "newCheckpoint": "checkpoint_0",
-                "by": format!("human:{by}"), "sig": { "sig": sig } });
-            let request = finalize::Request::read(body.to_string().as_bytes()).unwrap();
+                "checkpoint": "checkpoint_0", "by": format!("human:{by}"), "sig": { "sig": sig } });
+            let request = Asked::read(act, body.to_string().as_bytes()).unwrap();
             let keys = [Key::Address([10, 0, 0, n].into()), Key::Repo("a/b".into())];
             async move {
-                let asked = server.finalize(keys, "a/b".into(), repo, sender, request);
+                let asked = server.judge(keys, "a/b".into(), repo, sender, request);
                 asked.await.unwrap_or_else(|a| a)
             }
         }
@@ -1146,6 +1186,65 @@ mod tests {
         );
         let reduced = reduced.await.map_or_else(|a| a, |(a, _)| a);
         assert_eq!(reduced.status, 200);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn finalizing_and_integrating_count_together() {
+        let mut all = Finalizing::new(&["maintainer", "maintainer", "maintainer", "proposer"]);
+        for (first, second) in [
+            (Act::Finalize, Act::Integrate),
+            (Act::Integrate, Act::Finalize),
+        ] {
+            let turn = all.hold().await;
+            let start = tokio::time::Instant::now();
+            // Who may not does not wait.
+            let low = all.ask_to(Act::Integrate, 4, 3, 3).await;
+            assert_eq!(code(&low), (422, "role".into()));
+            let waits = tokio::spawn(all.ask_to(first, 1, 0, 0));
+            let other = tokio::spawn(all.ask_to(second, 2, 1, 1));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(!waits.is_finished() && !other.is_finished());
+            // One at a time with each key, and only so many together.
+            let same = all.ask_to(second, 3, 0, 0).await;
+            assert_eq!(code(&same), (503, "busy".into()));
+            assert_eq!(start.elapsed().as_secs(), 1);
+            assert_eq!(all.ask_to(second, 3, 2, 2).await.status, 503);
+            assert_eq!(start.elapsed().as_secs(), 1 + PLACE_TIME.as_secs());
+            drop(turn);
+            for one in [waits, other] {
+                assert_eq!(code(&one.await.unwrap()), judged());
+            }
+
+            // After one that took too long, the other has to wait, too.
+            Arc::get_mut(&mut all.server).unwrap().finalize_time = Duration::ZERO;
+            let late = all.ask_to(first, 1, 0, 0).await;
+            assert_eq!(code(&late), (503, "stopped".into()));
+            Arc::get_mut(&mut all.server).unwrap().finalize_time = FINALIZE_TIME;
+            assert_eq!(
+                code(&all.ask_to(second, 1, 0, 0).await),
+                (503, "stopped".into())
+            );
+            assert_eq!(code(&all.ask_to(second, 1, 1, 1).await), judged());
+            Arc::get_mut(&mut all.server).unwrap().attempts = Attempts::default();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_may_integrate_is_looked_at_again_when_it_is_their_turn() {
+        let all = Finalizing::new(&["maintainer", "maintainer", "proposer"]);
+        let turn = all.hold().await;
+        let own = tokio::spawn(all.ask_to(Act::Integrate, 1, 0, 0));
+        let sent = tokio::spawn(all.ask_to(Act::Integrate, 2, 2, 1));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!own.is_finished() && !sent.is_finished());
+        for who in [0, 1] {
+            all.enlist(who, "maintainer", Some("u"));
+        }
+        drop(turn);
+        assert_eq!(own.await.unwrap().status, 403);
+        assert_eq!(code(&sent.await.unwrap()), (422, "role".into()));
+        let records = all.repo.store.list_oids(Some("integration")).unwrap();
+        assert!(records.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
