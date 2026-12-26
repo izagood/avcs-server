@@ -767,6 +767,12 @@ impl Server {
         request: finalize::Request,
     ) -> Result<Answer, Answer> {
         let mut attempt = self.attempts.begin(&name, sender.key())?;
+        // Places and turns are for those who may finalize. The one of the key is taken by now, so it
+        // has this done once at a time, too.
+        let (asked, request) = (repo.clone(), Arc::new(request));
+        let claim = request.clone();
+        self.blocking(&name, move || asked.may_finalize(&claim))
+            .await?;
         let place = self.finalizing.take(&keys, 1, PLACE_TIME).await;
         let full = || {
             let reason = "too many requests at once";
@@ -779,7 +785,7 @@ impl Server {
         let (time, stopping) = (self.finalize_time, self.stopping.clone());
         let work = self.blocking(&name, move || {
             let _held = (place, turn);
-            // The key may be revoked since.
+            // The key may be revoked since. Who signed the request is looked at again below.
             sender.may_write(&repo)?;
             let begin = Instant::now();
             let stop = || begin.elapsed() >= time || *stopping.borrow();
@@ -964,86 +970,176 @@ mod tests {
         (Arc::new(server), tell)
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn finalizing_waits_for_its_turn_and_leaves_the_others_theirs() {
-        let data = tempfile::tempdir().unwrap();
-        let [root, keys @ ..] = [(); 5].map(|()| generate_keypair().unwrap());
-        let public = |k: &Keypair| PublicKey::from_pem(&k.public_key).unwrap();
-        let (mut server, _tell) = server(data.path(), &[public(&root)]);
-        let Ok(Found::Open(repo)) = server.repos.find_or_create("a/b") else {
-            panic!()
-        };
-        for key in &keys {
-            let mut m = json!({ "type": "membership", "actorId": "human:a", "role": "proposer",
-                "publicKey": key.public_key, "issuedBy": "root", "createdAt": "t" });
-            let oid = repo.store.put(&m.clone().into()).unwrap();
-            let sig = sign_message(&root.private_key, &oid).unwrap();
-            m["sig"] = json!({ "keyId": "root", "alg": "ed25519", "sig": sig });
-            repo.store.put(&m.into()).unwrap();
+    /// A server with a repository whose members sign with `keys`.
+    struct Finalizing {
+        server: Arc<Server>,
+        repo: Arc<Repo>,
+        root: Keypair,
+        keys: Vec<Keypair>,
+        _tell: watch::Sender<bool>,
+        _data: tempfile::TempDir,
+    }
+
+    impl Finalizing {
+        /// Each of `roles` is the one of the member with that number.
+        fn new(roles: &[&str]) -> Self {
+            let data = tempfile::tempdir().unwrap();
+            let root = generate_keypair().unwrap();
+            let key = PublicKey::from_pem(&root.public_key).unwrap();
+            let (server, _tell) = server(data.path(), &[key]);
+            let Ok(Found::Open(repo)) = server.repos.find_or_create("a/b") else {
+                panic!()
+            };
+            let keys = roles.iter().map(|_| generate_keypair().unwrap()).collect();
+            let all = Self {
+                server,
+                repo,
+                root,
+                keys,
+                _tell,
+                _data: data,
+            };
+            for (who, role) in roles.iter().enumerate() {
+                all.enlist(who, role, None);
+            }
+            all
         }
-        let ask = |server: &Arc<Server>, n: u8, who: usize| {
-            let (server, repo) = (server.clone(), repo.clone());
-            let sender = Sender::of("human:a", public(&keys[who]));
-            let body = json!({ "view": "main", "newCheckpoint": "checkpoint_0", "by": "x" });
+
+        fn enlist(&self, who: usize, role: &str, end: Option<&str>) {
+            let mut m = json!({ "type": "membership", "actorId": format!("human:{who}"),
+                "role": role, "publicKey": self.keys[who].public_key, "issuedBy": "root",
+                "createdAt": "t" });
+            if let Some(end) = end {
+                m["revokedAt"] = end.into();
+            }
+            let oid = self.repo.store.put(&m.clone().into()).unwrap();
+            let sig = sign_message(&self.root.private_key, &oid).unwrap();
+            m["sig"] = json!({ "keyId": "root", "alg": "ed25519", "sig": sig });
+            self.repo.store.put(&m.into()).unwrap();
+        }
+
+        /// `sender` sends from the address `n` what `by` signed.
+        fn ask(&self, n: u8, sender: usize, by: usize) -> impl Future<Output = Answer> + use<> {
+            let (server, repo) = (self.server.clone(), self.repo.clone());
+            let key = PublicKey::from_pem(&self.keys[sender].public_key).unwrap();
+            let sender = Sender::of(&format!("human:{sender}"), key);
+            let message = "finalize:main:checkpoint_0:";
+            let sig = sign_message(&self.keys[by].private_key, message).unwrap();
+            let body = json!({ "view": "main", "newCheckpoint": "checkpoint_0",
+                "by": format!("human:{by}"), "sig": { "sig": sig } });
             let request = finalize::Request::read(body.to_string().as_bytes()).unwrap();
             let keys = [Key::Address([10, 0, 0, n].into()), Key::Repo("a/b".into())];
             async move {
                 let asked = server.finalize(keys, "a/b".into(), repo, sender, request);
                 asked.await.unwrap_or_else(|a| a)
             }
-        };
-        let code = |a: &Answer| {
-            let body: Json = serde_json::from_slice(&a.body).unwrap();
-            (
-                a.status,
-                body["code"].as_str().unwrap_or_default().to_owned(),
-            )
-        };
-        let hold = |server: &Arc<Server>| {
-            let (server, address) = (server.clone(), Key::Address([10, 0, 0, 9].into()));
-            async move {
-                let line = &server.folds.line;
-                line.take(address, Key::Repo("c/d".into()), FOLD_WAIT).await
-            }
-        };
-        // Somebody reduces a view.
-        let turn = hold(&server).await.unwrap();
+        }
+
+        /// Have the turn, as somebody who reduces a view elsewhere.
+        async fn hold(&self) -> crate::line::InLine {
+            let address = Key::Address([10, 0, 0, 9].into());
+            let line = &self.server.folds.line;
+            let turn = line.take(address, Key::Repo("c/d".into()), FOLD_WAIT);
+            turn.await.unwrap()
+        }
+    }
+
+    fn code(a: &Answer) -> (u16, String) {
+        let body: Json = serde_json::from_slice(&a.body).unwrap();
+        let code = body["code"].as_str().unwrap_or_default();
+        (a.status, code.to_owned())
+    }
+
+    /// The checkpoint is not there, which is seen when it is judged.
+    fn judged() -> (u16, String) {
+        (422, "missing_object".into())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn places_are_for_those_who_may_finalize() {
+        let all = Finalizing::new(&["proposer", "reviewer", "proposer", "maintainer"]);
+        let turn = all.hold().await;
         let start = tokio::time::Instant::now();
-        let first = tokio::spawn(ask(&server, 1, 0));
-        let second = tokio::spawn(ask(&server, 2, 1));
+        let others: Vec<_> = (0..3)
+            .map(|who| {
+                let asks: Vec<_> = (0..20).map(|_| all.ask(who as u8, who, who)).collect();
+                tokio::spawn(async move {
+                    for ask in asks {
+                        assert_eq!(code(&ask.await), (422, "role".into()));
+                    }
+                })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        let waits = tokio::spawn(all.ask(5, 3, 3));
+        for other in others {
+            other.await.unwrap();
+        }
+        // Nobody waited for that, though the turn is somebody else's.
+        assert!(start.elapsed() < Duration::from_secs(1));
+        tokio::time::sleep(PLACE_TIME * 2).await;
+        assert!(!waits.is_finished());
+        drop(turn);
+        assert_eq!(code(&waits.await.unwrap()), judged());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_may_finalize_is_looked_at_again_when_it_is_their_turn() {
+        let all = Finalizing::new(&["maintainer", "maintainer", "proposer"]);
+        let turn = all.hold().await;
+        let own = tokio::spawn(all.ask(1, 0, 0));
+        // Somebody else sends it, whose own key is fine.
+        let sent = tokio::spawn(all.ask(2, 2, 1));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!own.is_finished() && !sent.is_finished());
+        for who in [0, 1] {
+            all.enlist(who, "maintainer", Some("u"));
+        }
+        drop(turn);
+        assert_eq!(own.await.unwrap().status, 403);
+        assert_eq!(code(&sent.await.unwrap()), (422, "role".into()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn finalizing_waits_for_its_turn_and_leaves_the_others_theirs() {
+        let mut all = Finalizing::new(&["maintainer"; 4]);
+        // Somebody reduces a view.
+        let turn = all.hold().await;
+        let start = tokio::time::Instant::now();
+        let first = tokio::spawn(all.ask(1, 0, 0));
+        let second = tokio::spawn(all.ask(2, 1, 1));
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(!first.is_finished() && !second.is_finished());
         // The same person does not even wait, and of the others only so many do.
-        assert_eq!(code(&ask(&server, 3, 0).await), (503, "busy".into()));
+        assert_eq!(code(&all.ask(3, 0, 0).await), (503, "busy".into()));
         assert_eq!(start.elapsed().as_secs(), 1);
-        assert_eq!(ask(&server, 3, 2).await.status, 503);
+        assert_eq!(all.ask(3, 2, 2).await.status, 503);
         assert_eq!(start.elapsed().as_secs(), 1 + PLACE_TIME.as_secs());
         drop(turn);
         for one in [first, second] {
-            // They are no maintainers.
-            assert_eq!(code(&one.await.unwrap()), (422, "role".into()));
+            assert_eq!(code(&one.await.unwrap()), judged());
         }
 
         // There is no time at all.
-        Arc::get_mut(&mut server).unwrap().finalize_time = Duration::ZERO;
-        let late = ask(&server, 1, 0).await;
+        Arc::get_mut(&mut all.server).unwrap().finalize_time = Duration::ZERO;
+        let late = all.ask(1, 0, 0).await;
         assert_eq!(code(&late), (503, "stopped".into()));
         assert_eq!(late.retry_after, Some(FINALIZE_AGAIN.as_secs()));
         // Whoever asked does not get another turn, not even when somebody has it.
-        let turn = hold(&server).await.unwrap();
-        assert_eq!(code(&ask(&server, 1, 0).await), (503, "stopped".into()));
+        let turn = all.hold().await;
+        assert_eq!(code(&all.ask(1, 0, 0).await), (503, "stopped".into()));
         drop(turn);
         // It is nobody else's fault, and the view is reduced as before.
-        Arc::get_mut(&mut server).unwrap().finalize_time = FINALIZE_TIME;
-        assert_eq!(ask(&server, 1, 3).await.status, 422);
+        Arc::get_mut(&mut all.server).unwrap().finalize_time = FINALIZE_TIME;
+        assert_eq!(all.ask(1, 3, 3).await.status, 422);
         let way = Way {
             address: Key::Address([10, 0, 0, 1].into()),
             repo: Some(Key::Repo("a/b".into())),
         };
-        let reduced = server.reduced(
+        let reduced = all.server.reduced(
             way,
             "a/b".into(),
-            Some(repo.clone()),
+            Some(all.repo.clone()),
             "main".into(),
             None,
             None,

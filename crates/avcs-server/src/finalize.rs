@@ -4,16 +4,20 @@
 //! the verdict is told, in the form that the reference implementation has.
 
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use avcs_core::Value;
-use avcs_repo::{Finalize, Listed, Refusal, RepoError, Verdict, finalize_until};
+use avcs_core::identity::PublicKey;
+use avcs_objects::{Protection, RoleName};
+use avcs_repo::{Finalize, Listed, Refusal, RepoError, Verdict, finalize_message, finalize_until};
 use avcs_store::StoreError;
 use serde_json::{Value as Json, json};
 
 use crate::answer::Answer;
 use crate::limits::{FINALIZE_AGAIN, FINALIZE_LONG, NOTICES, PATH_BYTES};
+use crate::members::Role;
 use crate::repo::{Repo, lock, parse};
 
 /// The body of a request.
@@ -145,7 +149,123 @@ fn failed(e: RepoError) -> Answer {
     }
 }
 
+/// What a request about the head of a view says of who makes it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Claim<'a> {
+    /// The name of the view.
+    pub view: &'a str,
+    /// Who asks.
+    pub by: &'a str,
+    /// What they have to sign.
+    pub message: &'a str,
+    /// Their signature of it.
+    pub signature: Option<&'a str>,
+}
+
+/// The rules of a view for which a claim does not do.
+#[derive(Debug)]
+pub(crate) struct Lacking {
+    rules: Option<Protection>,
+    /// The least role that would do.
+    needs: RoleName,
+}
+
 impl Repo {
+    /// Whether there is such a view. The name may be made up, and nothing else is read for it.
+    fn has_view(&self, view: &str) -> Result<bool, StoreError> {
+        match self.store.get_ref(&format!("view:{view}")) {
+            Ok(oid) => Ok(view == "main" || oid.is_some()),
+            // No ref has such a name.
+            Err(StoreError::Io { source, .. })
+                if matches!(
+                    source.kind(),
+                    ErrorKind::InvalidFilename | ErrorKind::InvalidInput
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The protection of a view, as `avcs-repo` takes it.
+    fn rules(&self, view: &str) -> Result<Option<Protection>, RepoError> {
+        let Some(oid) = self.store.get_ref(&format!("protection:{view}"))? else {
+            return Ok(None);
+        };
+        let malformed = |reason: String| RepoError::Malformed {
+            oid: oid.clone(),
+            reason,
+        };
+        let rules = match self.store.get(&oid) {
+            Err(e @ StoreError::Corrupt { .. }) => {
+                return Err(match self.store.unread(&oid)? {
+                    Some(reason) => malformed(reason.to_string()),
+                    None => e.into(),
+                });
+            }
+            rules => rules?,
+        };
+        if rules.str_field("type") != Some("protection") {
+            return Err(malformed("not a protection".into()));
+        }
+        let rules: Protection = rules.to_typed().map_err(|e| malformed(e.to_string()))?;
+        match Role::from(rules.finalize_role.as_str()) {
+            Role::Maintainer | Role::Admin => Ok(Some(rules)),
+            _ => Err(malformed("finalizeRole is too low".into())),
+        }
+    }
+
+    /// `None` if whoever makes `claim` signed it with a key of the role that the view takes. This
+    /// takes little, so it is for before a request waits for its turn. It decides nothing for good:
+    /// what it goes by may change until then, and `avcs-repo` looks at all of it again.
+    pub(crate) fn lacking(&self, claim: &Claim) -> Result<Option<Lacking>, Answer> {
+        let members = self.members()?;
+        let signature = claim.signature.unwrap_or_default();
+        let has = |least| {
+            let signed = |key: &PublicKey| key.verify(claim.message, signature);
+            members.signed(claim.by, least, signed)
+        };
+        let rules = self.rules(claim.view);
+        let needs = match &rules {
+            Ok(Some(rules)) => rules.finalize_role.clone(),
+            // No rules take less.
+            _ => RoleName::Maintainer,
+        };
+        if has(Role::from(needs.as_str())) {
+            return Ok(None);
+        }
+        if !self.has_view(claim.view)? {
+            return Err(failed(RepoError::NoSuchView(claim.view.to_owned())));
+        }
+        let rules = rules.map_err(failed)?;
+        Ok(Some(Lacking { rules, needs }))
+    }
+
+    /// Refuse a request that [`finalize`](Self::finalize) would refuse for who makes it, with the
+    /// same answer; see [`lacking`](Self::lacking).
+    pub(crate) fn may_finalize(&self, request: &Request) -> Result<(), Answer> {
+        let parent = request.parent.as_deref();
+        let claim = Claim {
+            view: &request.view,
+            by: &request.by,
+            message: &finalize_message(&request.view, &request.checkpoint, parent),
+            signature: request.signature.as_deref(),
+        };
+        let Some(Lacking { rules, needs }) = self.lacking(&claim)? else {
+            return Ok(());
+        };
+        let current = self.store.get_ref(&format!("head:{}", request.view))?;
+        let force = rules.is_some_and(|rules| rules.allow_force_push);
+        let is_free = force && !parent.is_some_and(|p| p.contains(':'));
+        Err(answer(&if current.as_deref() != parent && !is_free {
+            Refusal::HeadMoved { current }
+        } else {
+            let by = request.by.clone();
+            Refusal::Role { by, needs }
+        }))
+    }
+
     /// Finalize, until `stop` says that it takes too long: then there is no answer, and the head is
     /// what it was. Nobody is kept from writing meanwhile. What the verdict rests on is read again
     /// just before the head changes, and if it is not the same, it is judged anew.
@@ -263,8 +383,8 @@ impl Drop for Attempt {
 mod tests {
     use super::*;
     use crate::members::Decided;
-    use avcs_core::identity::{Keypair, PublicKey, generate_keypair, sign_message};
-    use avcs_repo::{FoldOptions, finalize_message, fold_view};
+    use avcs_core::identity::{Keypair, generate_keypair, sign_message};
+    use avcs_repo::{FoldOptions, fold_view};
     use avcs_store::ObjectStore;
     use std::cell::Cell;
 
@@ -489,6 +609,99 @@ mod tests {
         }
         let done = team.repo.finalize(&request, &stop).unwrap().unwrap();
         assert_eq!(done.status, 200);
+    }
+
+    #[test]
+    fn who_may_not_finalize_is_told_the_same_before_the_turn() {
+        let team = Team::new();
+        let store = &team.repo.store;
+        let [low, admin, gone] = [(); 3].map(|()| generate_keypair().unwrap());
+        for (who, key, role, end) in [
+            ("human:low", &low, "reviewer", None),
+            ("human:admin", &admin, "admin", None),
+            ("human:gone", &gone, "maintainer", None),
+            ("human:gone", &gone, "maintainer", Some("u")),
+        ] {
+            let mut m = json!({ "type": "membership", "actorId": who, "role": role,
+                "publicKey": key.public_key, "issuedBy": "root", "createdAt": "t" });
+            if let Some(end) = end {
+                m["revokedAt"] = end.into();
+            }
+            store.put(&signed(m, "root", &team.root)).unwrap();
+        }
+        let checkpoint = team.now();
+        let protect = |view: &str, role: &str, force: bool| {
+            let rules = json!({ "type": "protection", "view": view, "requiredChecks": [],
+                "requiredApprovals": 0, "requireOwnerApproval": false, "allowForcePush": force,
+                "finalizeRole": role, "requireSignedOps": false, "requireUpToDate": true,
+                "createdAt": "t" });
+            let oid = store.put(&rules.into()).unwrap();
+            store.set_ref(&format!("protection:{view}"), &oid).unwrap();
+        };
+        let views = ["open", "admins", "forced", "low", "lost", "other"];
+        for view in views {
+            store.set_ref(&format!("view:{view}"), "view_0").unwrap();
+        }
+        protect("admins", "admin", false);
+        protect("forced", "maintainer", true);
+        protect("low", "reviewer", false);
+        let nowhere = format!("protection_{}", "0".repeat(32));
+        store.set_ref("protection:lost", &nowhere).unwrap();
+        store.set_ref("protection:other", &checkpoint).unwrap();
+        store.set_ref("head:open", "checkpoint_0").unwrap();
+        store.set_ref("head:forced", "checkpoint_0").unwrap();
+
+        let long = "x".repeat(300);
+        let slashes = "/".repeat(100);
+        let made_up = ["", "none", "a\0b", &long, &slashes];
+        let mut codes = std::collections::BTreeSet::new();
+        for view in ["main"].iter().chain(&views).chain(&made_up) {
+            for parent in [None, Some("checkpoint_0"), Some("a:b")] {
+                let message = finalize_message(view, &checkpoint, parent);
+                let request = |by: &str, key: Option<&Keypair>, message: &str| Request {
+                    view: (*view).to_owned(),
+                    checkpoint: checkpoint.clone(),
+                    parent: parent.map(str::to_owned),
+                    by: by.to_owned(),
+                    signature: key.map(|k| sign_message(&k.private_key, message).unwrap()),
+                };
+                let team_key = Some(&team.key);
+                for (request, may) in [
+                    (request("human:m", team_key, &message), *view != "admins"),
+                    (request("human:admin", Some(&admin), &message), true),
+                    (request("human:low", Some(&low), &message), false),
+                    (request("human:m", Some(&low), &message), false),
+                    (request("human:low", team_key, &message), false),
+                    (request("human:gone", Some(&gone), &message), false),
+                    (request("human:nobody", team_key, &message), false),
+                    (request("root", Some(&team.root), &message), false),
+                    (request("human:m", team_key, "finalize:x"), false),
+                    (request("human:m", None, &message), false),
+                ] {
+                    let before = team.repo.may_finalize(&request);
+                    let case = format!("{request:?}");
+                    assert_eq!(before.is_ok(), may, "{case}");
+                    if let Err(before) = before {
+                        let answer = team.repo.finalize(&request, &|| false);
+                        let answer = answer.map_or_else(|a| a, Option::unwrap);
+                        let body = |a: &Answer| serde_json::from_slice::<Json>(&a.body).unwrap();
+                        assert_eq!(before.status, answer.status, "{case}");
+                        assert_eq!(body(&before), body(&answer), "{case}");
+                        assert_eq!(before.retry_after, answer.retry_after, "{case}");
+                        codes.insert(told(&before).1.as_str().unwrap().to_owned());
+                    }
+                }
+            }
+        }
+        let expected = [
+            "head_moved",
+            "malformed",
+            "missing_object",
+            "no_such_view",
+            "role",
+        ];
+        assert!(codes.iter().eq(expected), "{codes:?}");
+        assert_eq!(team.head(), None);
     }
 
     #[test]
