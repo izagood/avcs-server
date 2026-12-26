@@ -71,8 +71,9 @@ struct Body<'a> {
     head_ops: &'a [String],
     conflicts: Cow<'a, [Conflict]>,
     file_conflicts: FileConflicts<'a>,
-    /// Only if it is so: the conflicts are all there, with the [`start`] of each `purpose`, `key`,
-    /// `reason` and `file` only, and with nothing in any `regions` and `evidence`.
+    /// Only if it is so: the conflicts are all there, with only the [`start`] of each `key`, `reason`
+    /// and `file`, and with nothing in any `purpose`, `regions` and `evidence`. Each `file` in
+    /// `set_aside` and `unmerged` is only the start, too.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     conflict_text_omitted: bool,
     blocked_reasons: &'a BTreeMap<String, String>,
@@ -207,29 +208,29 @@ fn short(name: &str) -> String {
     name.chars().take(64).collect()
 }
 
-/// The start of a text in a conflict: up to 64 characters that take up to 128 bytes in JSON.
+/// The start of a text: as many whole characters as take up to 64 bytes in JSON.
 fn start(text: &str) -> &str {
-    let mut room = 128;
-    let end = text.char_indices().enumerate().find(|&(n, (_, c))| {
+    let mut room: usize = 64;
+    let end = text.char_indices().find(|&(_, c)| {
         let size = match c {
             '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
             '\0'..' ' => 6,
             c => c.len_utf8(),
         };
-        let over = n == 64 || size > room;
+        let over = size > room;
         room = room.saturating_sub(size);
         over
     });
-    end.map_or(text, |(_, (at, _))| &text[..at])
+    end.map_or(text, |(at, _)| &text[..at])
 }
 
-/// A conflict with no more than the start of each text in it, and without the notes of the policy.
-/// `id` tells which it is.
+/// A conflict with no more than the start of each text in it, and without the purposes and the notes
+/// of the policy. `id` tells which it is.
 fn without_text(conflict: &Conflict) -> Conflict {
     let option = |o: &ConflictOption| ConflictOption {
         op_oid: o.op_oid.clone(),
         actor: o.actor.clone(),
-        purpose: start(&o.purpose).to_owned(),
+        purpose: String::new(),
         evidence: Vec::new(),
         ..*o
     };
@@ -326,11 +327,20 @@ impl Reduced {
             written.ok().map(|()| text.bytes)
         };
         let mut text = write(&body);
-        if text.is_none() && !(fold.file_conflicts.is_empty() && r.conflicts.is_empty()) {
+        let has_text = !(fold.file_conflicts.is_empty() && r.conflicts.is_empty())
+            || body.set_aside.is_some()
+            || body.unmerged.is_some();
+        if text.is_none() && has_text {
             // The state is worth more than the places, which the contents of the edits tell, too.
             let bare = fold.file_conflicts.iter().map(BareConflict::from);
             body.file_conflicts = FileConflicts::Bare(bare.collect());
             body.conflicts = r.conflicts.iter().map(without_text).collect();
+            for edit in body.set_aside.iter_mut().flat_map(|n| &mut n.first) {
+                edit.file = start(edit.file);
+            }
+            for unmerged in body.unmerged.iter_mut().flat_map(|n| &mut n.first) {
+                unmerged.file = start(unmerged.file);
+            }
             body.conflict_text_omitted = true;
             text = write(&body);
         }
@@ -1443,7 +1453,7 @@ mod tests {
         for option in options {
             assert!(option["opOid"].is_string());
             assert!(!option["evidence"].as_array().unwrap().is_empty());
-            option["purpose"] = "é".repeat(64).into();
+            option["purpose"] = "".into();
             option["evidence"] = json!([]);
         }
         assert_eq!(told, expected);
@@ -1454,18 +1464,18 @@ mod tests {
         for (text, chars) in [
             ("", 0),
             ("a", 64),
-            ("é", 64),
-            ("한", 42),
-            ("😀", 32),
-            ("\"", 64),
-            ("\n", 64),
-            ("\u{8}", 64),
-            ("\u{1}", 21),
+            ("é", 32),
+            ("한", 21),
+            ("😀", 16),
+            ("\"", 32),
+            ("\n", 32),
+            ("\u{8}", 32),
+            ("\u{1}", 10),
             ("\u{7f}", 64),
         ] {
             let cut = start(&text.repeat(100)).to_owned();
             assert_eq!(cut, text.repeat(chars));
-            assert!(json!(cut).to_string().len() <= 128 + 2);
+            assert!(json!(cut).to_string().len() <= 64 + 2);
             // What fits is left as it is.
             assert_eq!(start(&cut), cut);
         }
@@ -1506,6 +1516,9 @@ mod tests {
             for conflict in conflicts {
                 cut(&mut conflict["key"]);
                 cut(&mut conflict["reason"]);
+                for option in conflict["options"].as_array_mut().unwrap() {
+                    option["purpose"] = "".into();
+                }
             }
             let files = expected["fileConflicts"].as_array_mut().unwrap();
             assert_eq!(files.len(), 20);
@@ -1513,6 +1526,62 @@ mod tests {
                 cut(&mut conflict["file"]);
                 assert_eq!(conflict["regions"].as_array().unwrap().len(), 1);
                 conflict["regions"] = json!([]);
+            }
+            assert_eq!(told, expected);
+        }
+    }
+
+    #[test]
+    fn what_was_not_merged_is_told_with_the_start_of_its_names_if_that_is_too_much() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        write(&repo, "a", "put_file", &[]);
+        let tag = repo.tag("main").unwrap();
+        let file = |n: usize| format!("{n:03}{}", "é\u{1}".repeat(1000));
+        let new = |max, asides: usize, unmerged: usize| {
+            let fold = fold_view_until(&repo.store, "main", &FoldOptions::default(), &|| false);
+            let mut fold = fold.unwrap();
+            fold.set_aside = (0..asides)
+                .map(|n| avcs_repo::SetAside {
+                    operation: ABSENT.into(),
+                    file: file(n),
+                    by: vec!["human:a".into()],
+                    limit: Limit::ConcurrentEdits,
+                })
+                .collect();
+            fold.unmerged = (0..unmerged)
+                .map(|n| avcs_repo::Unmerged {
+                    file: file(n),
+                    limit: Limit::ComparedLines,
+                })
+                .collect();
+            Reduced::new("main", &tag, fold, max).unwrap()
+        };
+        // Either of them is enough, also without any conflict.
+        for (asides, unmerged) in [(120, 130), (120, 0), (0, 130)] {
+            let whole = new(REDUCED_BYTES, asides, unmerged);
+            let size = whole.body.len();
+            let whole = json(&whole.answer(None));
+            assert!(whole.get("conflictTextOmitted").is_none());
+            assert_eq!(new(size, asides, unmerged).body.len(), size);
+            let told = json(&new(size - 1, asides, unmerged).answer(None));
+
+            // All else is the same.
+            let mut expected = whole;
+            expected["conflictTextOmitted"] = true.into();
+            for (list, count) in [("setAside", asides), ("unmerged", unmerged)] {
+                assert_eq!(expected.get(list).is_some(), count > 0);
+                if count == 0 {
+                    continue;
+                }
+                assert_eq!(expected[list]["count"], count);
+                let first = expected[list]["first"].as_array_mut().unwrap();
+                assert_eq!(first.len(), NOTICES);
+                for (n, entry) in first.iter_mut().enumerate() {
+                    assert_eq!(entry["file"], file(n));
+                    // 3 bytes, and 7 times 8 more.
+                    entry["file"] = format!("{n:03}{}", "é\u{1}".repeat(7) + "é").into();
+                }
             }
             assert_eq!(told, expected);
         }
@@ -1775,6 +1844,10 @@ mod tests {
         expected["conflictTextOmitted"] = true.into();
         let reason = &mut expected["conflicts"][0]["reason"];
         *reason = start(reason.as_str().unwrap()).into();
+        for option in expected["conflicts"][0]["options"].as_array_mut().unwrap() {
+            assert_ne!(option["purpose"], "");
+            option["purpose"] = "".into();
+        }
         let region = &expected["fileConflicts"][0]["regions"][0];
         assert_eq!(region["base"], "1");
         expected["fileConflicts"][0]["regions"] = json!([]);
