@@ -21,6 +21,7 @@ use crate::limits::ACTOR_ID_BYTES;
 use crate::members::{
     Decided, Members, Question, is_endorsed, is_revocation, is_usable, signature, unusual_names,
 };
+use crate::refs;
 use crate::repo::{Repo, is_oid, lock};
 
 /// The file in `.avcs` that says that this server made a repository, or took it over. As it is in
@@ -509,13 +510,8 @@ fn tell_of_names(store: &ObjectStore, name: &dyn Display) -> Result<(), String> 
         ),
     );
     let lines = names.iter().map(|(actor, oid)| {
-        // Shown with escapes, so that a name cannot pass for another one or for a line of the log.
-        let start: String = actor.chars().take(ACTOR_ID_BYTES).collect();
-        let more = if start.len() < actor.len() { "…" } else { "" };
-        format!(
-            "the name {start:?}{more} of {} bytes is in {oid}",
-            actor.len()
-        )
+        let (start, bytes) = (crate::shown(actor), actor.len());
+        format!("the name {start} of {bytes} bytes is in {oid}")
     });
     crate::log_first("warning", name, lines);
     Ok(())
@@ -602,12 +598,18 @@ fn check(
     }
     if read_mark(store.root()).is_some() {
         let mut changed = Vec::new();
-        for (member, oid) in members.refs() {
-            let named = store.get_ref(&member).map_err(|e| e.to_string())?;
-            if named.as_deref() != Some(oid) {
+        for (actor, (member, oid)) in members.refs() {
+            let named = refs::read(&store, &member).map_err(|e| e.to_string())?;
+            let is_kept = refs::is_kept(&member);
+            if named.as_deref() != Some(oid) && (is_kept || named.is_some()) {
                 let named = named.as_deref().unwrap_or("nothing");
+                let becomes = match is_kept {
+                    true => format!("set to {oid}"),
+                    false => format!("removed, as {oid} counts"),
+                };
+                let actor = crate::shown(actor);
                 changed.push(format!(
-                    "the ref {member:?} points at {named}, and is set to {oid}. This can be if the \
+                    "the ref member:<actor> of {actor} points at {named}, and is {becomes}. This can be if the \
                      server was killed, the root keys changed, or somebody just decided about \
                      memberships. Otherwise another program changed it: ask an admin which keys \
                      and roles are right, and let the root revoke the others"
@@ -616,6 +618,7 @@ fn check(
         }
         crate::log_first("warning", &name, changed.into_iter());
     }
+    crate::log_first("warning", &name, members.without_ref(|_| true).into_iter());
     if decisions.is_some() {
         tell_of_names(&store, &name)?;
     }

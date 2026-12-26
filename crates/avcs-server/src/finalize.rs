@@ -4,7 +4,6 @@
 //! the verdict is told, in the form that the reference implementation has.
 
 use std::collections::HashMap;
-use std::io::ErrorKind;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,6 +17,7 @@ use serde_json::{Value as Json, json};
 use crate::answer::Answer;
 use crate::limits::{FINALIZE_AGAIN, FINALIZE_LONG, NOTICES, PATH_BYTES};
 use crate::members::Role;
+use crate::refs;
 use crate::repo::{Repo, lock, parse};
 
 /// The body of a request.
@@ -199,24 +199,13 @@ pub(crate) struct Lacking {
 impl Repo {
     /// Whether there is such a view. The name may be made up, and nothing else is read for it.
     fn has_view(&self, view: &str) -> Result<bool, StoreError> {
-        match self.store.get_ref(&format!("view:{view}")) {
-            Ok(oid) => Ok(view == "main" || oid.is_some()),
-            // No ref has such a name.
-            Err(StoreError::Io { source, .. })
-                if matches!(
-                    source.kind(),
-                    ErrorKind::InvalidFilename | ErrorKind::InvalidInput
-                ) =>
-            {
-                Ok(false)
-            }
-            Err(e) => Err(e),
-        }
+        let oid = refs::read(&self.store, &format!("view:{view}"))?;
+        Ok(view == "main" || oid.is_some())
     }
 
     /// The protection of a view, as `avcs-repo` takes it.
     fn rules(&self, view: &str) -> Result<Option<Protection>, RepoError> {
-        let Some(oid) = self.store.get_ref(&format!("protection:{view}"))? else {
+        let Some(oid) = refs::read(&self.store, &format!("protection:{view}"))? else {
             return Ok(None);
         };
         let malformed = |reason: String| RepoError::Malformed {
@@ -292,8 +281,9 @@ impl Repo {
         }))
     }
 
-    /// Whether anything can be judged by what is stored, for this `view`.
-    pub(crate) fn ready(&self, act: Act, view: &str) -> Result<(), Answer> {
+    /// Whether anything can be judged by what is stored, for this `view`, and be kept in `name`, the
+    /// longest ref that is written for it.
+    pub(crate) fn ready(&self, act: Act, view: &str, name: &str) -> Result<(), Answer> {
         // The name goes into those of a lock and a ref, so it is not for whoever asks to make up.
         if view != "main"
             && !self
@@ -302,6 +292,16 @@ impl Repo {
                 .contains_key(&format!("view:{view}"))
         {
             return Err(act.failed(RepoError::NoSuchView(view.to_owned())));
+        }
+        if !refs::is_kept(name) {
+            let reason = match act {
+                Act::Finalize => "there can be no head for a view with this name",
+                Act::Integrate => {
+                    "there can be no record for a view and a ticket with these names: ask with another \
+                     `ticketId`, such as a shorter one"
+                }
+            };
+            return Err(act.refused(422, "unusable_name", reason));
         }
         // Whatever is gone would not be missed.
         self.see_to_revocations()?;
@@ -320,7 +320,7 @@ impl Repo {
         let Request {
             view, checkpoint, ..
         } = request;
-        self.ready(Act::Finalize, view)?;
+        self.ready(Act::Finalize, view, &format!("head:{view}"))?;
         let asked = Finalize {
             view,
             checkpoint,

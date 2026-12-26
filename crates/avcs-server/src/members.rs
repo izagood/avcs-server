@@ -16,6 +16,7 @@ use avcs_store::{ObjectStore, StoreError};
 use crate::errors::Failure;
 use crate::json_bytes;
 use crate::limits::ACTOR_ID_BYTES;
+use crate::refs;
 
 /// What a member may do. Each role includes the ones before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -96,16 +97,17 @@ enum Asks {
 impl fmt::Display for Question {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { oid, actor, asks } = self;
+        let actor = crate::shown(actor);
         match asks {
             Asks::Grant(role) => write!(
                 f,
-                "{oid} gives {actor:?} the role {role:?}, which goes beyond the ref member:<actor>"
+                "{oid} gives {actor} the role {role:?}, which goes beyond the ref member:<actor>"
             ),
             Asks::Revocation { role, named } => {
                 let not = if *named { "" } else { "not " };
                 write!(
                     f,
-                    "{oid} revokes a key of {actor:?} without the signature of a root; the ref \
+                    "{oid} revokes a key of {actor} without the signature of a root; the ref \
                      member:<actor> does {not}point at it; "
                 )?;
                 match role {
@@ -327,14 +329,14 @@ impl Members {
             questions.push(Question {
                 asks: Asks::Revocation {
                     role: doubt.role,
-                    named: store.get_ref(&ref_of(actor))?.as_ref() == Some(oid),
+                    named: refs::read(store, &ref_of(actor))?.as_ref() == Some(oid),
                 },
                 oid: oid.clone(),
                 actor: actor.clone(),
             });
         }
         for (actor, grants) in &self.grants {
-            let named = store.get_ref(&ref_of(actor))?;
+            let named = refs::read(store, &ref_of(actor))?;
             let is_unsigned = |oid: &String| self.is_unsigned_revocation(oid);
             if taken_over && !named.as_ref().is_some_and(is_unsigned) {
                 continue;
@@ -380,9 +382,9 @@ impl Members {
             .any(|g| g.role >= least && signed(&g.key))
     }
 
-    /// What the refs `member:<actor>` have to point at: the membership with the highest role, or
-    /// a revocation if none is left.
-    pub fn refs(&self) -> BTreeMap<String, &str> {
+    /// What the ref `member:<actor>` of each actor has to point at: the membership with the highest
+    /// role, or a revocation if none is left. Not every such ref is kept.
+    pub fn refs(&self) -> BTreeMap<&str, (String, &str)> {
         let revoked = self.revocations.iter().map(|(a, oid)| (a, oid.as_str()));
         let granted = self.grants.keys().filter_map(|actor| {
             let best = self.counting(actor).max_by_key(|g| (g.role, &g.oid))?;
@@ -390,7 +392,18 @@ impl Members {
         });
         revoked
             .chain(granted)
-            .map(|(actor, oid)| (ref_of(actor), oid))
+            .map(|(actor, oid)| (actor.as_str(), (ref_of(actor), oid)))
+            .collect()
+    }
+
+    /// For the log: which of the actors that `is_meant` have no ref, because of their name.
+    pub(crate) fn without_ref(&self, is_meant: impl Fn(&str) -> bool) -> Vec<String> {
+        let refs = self.refs().into_iter();
+        refs.filter(|(actor, (name, _))| !refs::is_kept(name) && is_meant(actor))
+            .map(|(actor, (_, oid))| {
+                let (start, bytes) = (crate::shown(actor), actor.len());
+                format!("no ref is kept for the name {start} of {bytes} bytes. {oid} counts all the same")
+            })
             .collect()
     }
 }

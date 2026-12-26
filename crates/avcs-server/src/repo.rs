@@ -36,6 +36,7 @@ use crate::members::{
     Decided, Members, Role, Watched, gone, is_endorsed, is_revocation, is_usable, refused_name,
     see_to_revocations, signature,
 };
+use crate::refs;
 use crate::upkeep::Upkeep;
 use crate::usage::{COUNTED, Entry, Lists, Usage, has_long_path, is_overlong, parts, signer};
 use crate::weight::is_over;
@@ -558,10 +559,8 @@ impl Repo {
     }
 
     fn point_at_members(&self, members: &Members) -> Result<(), StoreError> {
-        for (name, oid) in members.refs() {
-            if self.store.get_ref(&name)?.as_deref() != Some(oid) {
-                self.store.set_ref(&name, oid)?;
-            }
+        for (name, oid) in members.refs().into_values() {
+            refs::point(&self.store, &name, oid)?;
         }
         Ok(())
     }
@@ -1016,9 +1015,12 @@ impl Repo {
             lock(&self.members).forget();
         }
         self.wake();
-        for (at, put) in at.into_iter().zip(stored?) {
+        let mut new = HashSet::new();
+        for ((at, put), object) in at.into_iter().zip(stored?).zip(&objects) {
             if put.existed && !put.replaced {
                 unchanged.insert(at);
+            } else if object.str_field("type") == Some("membership") {
+                new.extend(object.str_field("actorId"));
             }
             verdicts[at] = Some(match put.unreadable {
                 false => Ok(put.oid),
@@ -1026,7 +1028,10 @@ impl Repo {
             });
         }
         if has_members {
-            self.point_at_members(&*self.members()?)?;
+            let members = self.members()?;
+            self.point_at_members(&members)?;
+            let without = members.without_ref(|actor| new.contains(actor));
+            crate::log_first("warning", &self.name(), without.into_iter());
             self.wake();
         }
         Ok(unchanged)
