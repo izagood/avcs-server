@@ -20,6 +20,7 @@ pub mod auth;
 pub mod config;
 pub mod connection;
 mod errors;
+mod finalize;
 mod fold;
 pub mod http;
 pub mod limits;

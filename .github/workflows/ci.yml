@@ -125,6 +125,10 @@ jobs:
         run: |
           cd server
           node --experimental-strip-types crates/avcs-server/tests/reduced.ts "$PWD/target/debug/avcs-server"
+      - name: Compare /finalize with the reference implementation
+        run: |
+          cd server
+          node --experimental-strip-types crates/avcs-server/tests/finalize.ts "$PWD/target/debug/avcs-server"
       - name: Start server + seed one repo
         run: |
           cd server

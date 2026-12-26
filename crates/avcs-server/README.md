@@ -4,8 +4,8 @@ A self-hostable, multi-repo server for the [avcs](https://github.com/izagood/avc
 speaks the same HTTP protocol as the Node server in this repository and is meant to replace it.
 
 **In progress.** What works: `/version`, `/have`, `/sync`, `/refs`, `/events`, `/landed`,
-`/objects`, `/objects/batch`, `/objects/fetch`, `/reduced`. Not served yet, and answered with 404, which
-tells a client to do without: `/finalize`, `/integrate`, `/integrations`.
+`/objects`, `/objects/batch`, `/objects/fetch`, `/reduced`, `/finalize`. Not served yet, and answered with 404, which
+tells a client to do without: `/integrate`, `/integrations`.
 
 ## Run
 
@@ -138,6 +138,41 @@ had the least time lately. So an answer can take 80 seconds: let the proxy wait 
 is written while a view is reduced, it is reduced again as long as there is time, and otherwise the answer
 is the state from before that, with its `cursor`. The answer is kept until something changes. **Give the server 8 GB of memory**: a reduction may need more
 than half of it, and the rest is for the requests meanwhile and for the answers that are kept.
+
+## Finalizing
+
+`POST /finalize` with `{ view, newCheckpoint, parentHead, by, sig }` makes a checkpoint the protected head of
+a view. The answer is `{ finalized: true, head }`, or `{ finalized: false, reason, code }`. The request and both
+answers are those of the Node server (avcs docs/26). What differs:
+
+| | Node server | This server |
+|---|---|---|
+| Who may, in a view without a protection | everybody who may write | a maintainer |
+| A root key, and a repository without members | like everybody | 422 `role`: a root key has no role of its own. Let the root appoint a maintainer, which may be the root itself |
+| `sig`, the signature of `by` over `finalize:<view>:<newCheckpoint>:<parentHead>` | sent by clients, not checked | checked |
+| Required checks | what the checkpoint says of itself | the evidence that is stored |
+| Approvals | of every reviewer | not those of who wrote what is new |
+| The tree and the history of the checkpoint | only operations may not be missing | the tree has to be the one that the operations give, and intents and contents have to be here, too |
+| A checkpoint that lacks something of the head | taken | 422 `rollback`, unless the protection allows to force |
+| A checkpoint whose history has something that is left out, because there would be too much to merge | merged all the same | 422 `unmerged` |
+| A view that is not there | taken | 422 `no_such_view` |
+| `code`, and `objects` (`{ count, first }`, up to 100) | none | with every refusal, and with those that are about objects |
+| A checkpoint that is not there or is none | 500 | 422 |
+| Time | no limit | 30 seconds |
+
+| Status | `code` | What it means |
+|---|---|---|
+| 409 | `head_moved` | The head is not `parentHead`. Make a new checkpoint. If the head is `newCheckpoint`, an earlier request was carried out |
+| 422 | `too_much` | The view is over a limit of `/reduced` |
+| 422 | `missing_object`, `malformed` | The checkpoint, or something that it needs, is not here or cannot be used |
+| 422 | `unmerged` | There would be too much to merge. `objects` are the edits of the checkpoint's history that are set aside, and `files` (`{ count, first }`) the paths that are not merged and where something of that history waits for a decision. What is not in the history does not matter here. Choose or reject them with a decision |
+| 422 | any other | The rules of the repository do not allow it. `reason` says why |
+| 503 | `busy` | Others are first, or the repository changes all the time. Send it again |
+| 503 | `stopped` | It took too long. The same key cannot finalize in this repository for five minutes. `/reduced` and other keys go on |
+
+A request waits for its turn with those of `/reduced`: one is worked on at a time. Each key has one request in a
+repository at a time, and after one that took more than five seconds it waits for as long as that took. Others
+write to the repository meanwhile. `/events` tells of the new head.
 
 ## Limits
 
@@ -346,7 +381,7 @@ Operations that nobody signed come along with the directory, and everybody can r
 sent to this server: it rejects them, and stores what else is in the request. Clients do not
 send what the server has.
 
-**Not possible yet**: to accept such operations into a view, and to finalize. Until then, use a repository that
+**Not possible yet**: to accept such operations into a view, and so to finalize them. Until then, use a repository that
 has any only to try this out, and keep the Node server and the backup for work.
 
 ## Repair a damaged pack
