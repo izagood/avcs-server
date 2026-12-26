@@ -23,6 +23,7 @@ const name = "acme/web";
 const port = 20000 + Math.floor(Math.random() * 20000);
 const env = { ...process.env, AVCS_SERVER_DATA: join(home, "rust"), AVCS_SERVER_ROOT_KEYS: join(home, "root.pem"), PORT: String(port) };
 const server: ChildProcess = spawn(program, { env, stdio: "ignore" });
+const ended = new Promise((done) => server.once("exit", done));
 const reference = await startAvcsServer({ dataDir: join(home, "ts"), port: 0 });
 const rust = `http://127.0.0.1:${port}/${name}`;
 const both = [rust, `${reference.url}/${name}`];
@@ -81,7 +82,6 @@ try {
   }
   console.log("ok");
 } finally {
-  const ended = new Promise((done) => server.once("exit", done));
   server.kill();
   await ended;
   await reference.close();
