@@ -161,25 +161,34 @@ pub const FOLDS_WAITING: Share = Share {
 /// How long each of them waits: longer than a reduction may take.
 pub const FOLD_WAIT: Duration = Duration::from_secs(45);
 const _: () = assert!(FOLD_WAIT.as_secs() > FOLD_TIME.as_secs() + FOLD_GRACE.as_secs());
-/// Bytes in the body of `POST /finalize`: names, oids and a signature.
+/// Bytes in the body of `POST /finalize` and `POST /integrate`: names, oids and a signature.
 pub const FINALIZE_BODY_BYTES: usize = 64 * 1024;
-/// Requests to finalize that wait for their turn among the reductions, or have it. Fewer than may
+/// Requests to finalize or to integrate that wait for their turn among the reductions, or have it. Fewer than may
 /// wait there, so that they do not keep others from reading.
 pub const FINALIZING: Share = Share {
     total: 8,
     address: 2,
     repo: 2,
 };
-/// How long finalizing may take.
+/// How long finalizing or integrating may take.
 pub const FINALIZE_TIME: Duration = Duration::from_secs(30);
 /// It may go on for a while after that. It does not look at the time while it checks the members and
 /// lists the objects.
 pub const FINALIZE_GRACE: Duration = Duration::from_secs(10);
 const _: () = assert!(FOLD_WAIT.as_secs() > FINALIZE_TIME.as_secs() + FINALIZE_GRACE.as_secs());
-/// How long somebody whose request took too long cannot finalize in that repository.
+/// How long somebody whose request took too long cannot finalize or integrate in that repository.
 pub const FINALIZE_AGAIN: Duration = Duration::from_secs(300);
 /// After a request that took this long, the same person has to wait for as long as it took.
 pub const FINALIZE_LONG: Duration = Duration::from_secs(5);
+/// Requests to integrate that one member may sign in a minute.
+pub const INTEGRATIONS_PER_MINUTE: usize = 60;
+/// Records of integrations that one member asked for in a repository. Each request leaves one, also
+/// one that is refused when it has its turn.
+pub const MEMBER_INTEGRATIONS: usize = 50_000;
+/// Bytes in the answer to `POST /integrate`. Of a larger one the conflicts are told in short.
+pub const INTEGRATE_BYTES: usize = 8 * 1024 * 1024;
+/// Bytes in the answer to `GET /integrations/:ticket`.
+pub const INTEGRATION_BYTES: usize = 1024 * 1024;
 /// Bytes of a reduction that is held while the view is reduced again.
 pub const FOLD_SPARE: usize = 64 * 1024 * 1024;
 /// Bytes of reductions that are kept. The largest one fits.
