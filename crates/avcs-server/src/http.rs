@@ -24,7 +24,7 @@ use crate::auth::{Credential, Nonces, Signed, now};
 use crate::config::ReadAccess;
 use crate::connection::{self, Doubt, Network, client};
 use crate::errors::{Errors, Kind};
-use crate::fold::{Folds, Reduced, not_modified, stopped};
+use crate::fold::{Content, Folds, Reduced, not_modified, stopped};
 use crate::limits::{
     ASKING, BATCH_BYTES, BODY_BYTES, BODY_PLACE_TIME, BODY_RATE, BODY_TIME, FETCH_BODY_BYTES,
     FOLD_AGAIN, FOLD_GRACE, FOLD_TIME, FOLD_WAIT, PLACE_TIME, READING, RECEIVING, REDUCED_TREE,
@@ -465,6 +465,7 @@ impl Server {
         blob: Option<String>,
         known: Option<String>,
     ) -> Routed {
+        let stored = repo.clone();
         let reduced = match repo {
             None => Arc::new(Reduced::empty(&view)?),
             Some(repo) => {
@@ -490,20 +491,35 @@ impl Server {
         let Some(oid) = blob else {
             return Ok((reduced.answer(known.as_deref()), Out { way, room: None }));
         };
-        // Made anew for everybody who asks, so the room comes first.
-        let bytes = reduced.blob_bytes(&oid);
-        let (keys, kib) = (way.keys(), bytes.div_ceil(1024));
-        let room = match bytes > SMALL_ANSWER {
-            true => {
-                let room = self.sending.take(&keys, kib, PLACE_TIME).await;
-                Some(room.ok_or_else(busy)?)
-            }
-            false => None,
-        };
-        // The room is moved in and out: it is taken until this is done, also when the client leaves.
-        let make = move || Ok((reduced.blob(&oid, &view, known.as_deref()), room));
-        let (answer, room) = self.blocking(&name, make).await?;
-        Ok((answer, Out { way, room }))
+        // Made anew for everybody who asks, so the room comes first if it is large.
+        let keys = way.keys();
+        let mut room = None;
+        let mut most = SMALL_ANSWER;
+        loop {
+            let place = self.reading.take(&keys, 1, PLACE_TIME).await;
+            let place = place.ok_or_else(busy)?;
+            let (reduced, stored) = (reduced.clone(), stored.clone());
+            let (oid, view, known) = (oid.clone(), view.clone(), known.clone());
+            // The room is moved in and out: it is taken until this is done, also when the client
+            // leaves.
+            let make = move || {
+                let _place = place;
+                let made = reduced.blob(stored.as_deref(), &oid, &view, known.as_deref(), most)?;
+                Ok((made, room))
+            };
+            let (made, held) = self.blocking(&name, make).await?;
+            most = match made {
+                Content::Answer(answer) => return Ok((answer, Out { way, room: held })),
+                // What is stored under an oid does not grow.
+                Content::Large(_) if held.is_some() => return Err(busy()),
+                Content::Large(bytes) => bytes,
+            };
+            let taken = self
+                .sending
+                .take(&keys, most.div_ceil(1024), PLACE_TIME)
+                .await;
+            room = Some(taken.ok_or_else(busy)?);
+        }
     }
 
     /// Reduce a view when it is its turn. That goes on when the client leaves, for the next one.

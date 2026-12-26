@@ -135,9 +135,14 @@ pub const REDUCED_TREE: usize = 50_000;
 /// Bytes in the answer to a `/reduced`. 60,000 operations and [`REDUCED_TREE`] files take about 10
 /// MiB, without conflicts.
 pub const REDUCED_BYTES: usize = 64 * 1024 * 1024;
+/// Bytes in the answer to a `/reduced/blob/:oid` with a content that is stored under another oid. As
+/// much as one address may have on its way, so that there is room for all of it before it is made.
+pub const REDUCED_BLOB: usize = 64 * 1024 * 1024;
+const _: () = assert!(REDUCED_BLOB <= SENDING.address * 1024);
 /// Entries of each list in a `/reduced` that tells what may be missing.
 pub const NOTICES: usize = 100;
-/// How long a view may be reduced. The largest that there may be should take about 10 seconds.
+/// How long a view may be reduced. The largest that there may be should take about 15
+/// seconds, by a calculation.
 pub const FOLD_TIME: Duration = Duration::from_secs(30);
 /// It may go on for a while after that, until it gets to where it looks at the time.
 pub const FOLD_GRACE: Duration = Duration::from_secs(5);

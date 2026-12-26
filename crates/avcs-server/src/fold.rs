@@ -8,9 +8,9 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use avcs_core::{base64, sha256_hex};
+use avcs_core::{Value, base64, compute_oid, sha256_hex};
 use avcs_reducer::policy::MATERIALIZER_VERSION;
-use avcs_reducer::{Conflict, FileConflict, ReduceError};
+use avcs_reducer::{Conflict, FileConflict, ReduceError, SynthBlob};
 use avcs_repo::{Absent, Fold, FoldOptions, RepoError, fold_view_until};
 use avcs_store::StoreError;
 use axum::body::Bytes;
@@ -19,14 +19,15 @@ use serde_json::json;
 
 use crate::answer::Answer;
 use crate::limits::{
-    FOLD_AGAIN, FOLD_SPARE, FOLDS_KEPT_BYTES, FOLDS_WAITING, NOTICES, REDUCED_BYTES, REDUCED_TREE,
+    FOLD_AGAIN, FOLD_SPARE, FOLDS_KEPT_BYTES, FOLDS_WAITING, NOTICES, REDUCED_BLOB, REDUCED_BYTES,
+    REDUCED_TREE,
 };
 use crate::line::Line;
 use crate::repo::{Repo, lock};
 
 /// Goes into every tag. To be changed when the same objects give another answer than before, as
 /// after an update of the crates that reduce them.
-const RULES: u32 = 5;
+const RULES: u32 = 6;
 /// How often a view is reduced again because the repository changed meanwhile.
 const ATTEMPTS: usize = 3;
 
@@ -44,8 +45,16 @@ pub(crate) struct Tag {
 pub(crate) struct Reduced {
     pub etag: String,
     body: Bytes,
-    /// The contents that a merge produced, and that are in no store.
-    synth: BTreeMap<String, Vec<u8>>,
+    /// The contents of the tree that no operation names by this oid.
+    synth: BTreeMap<String, SynthBlob>,
+}
+
+/// An answer about a content, or how much room it takes to make one.
+#[derive(Debug)]
+pub(crate) enum Content {
+    Answer(Answer),
+    /// So many bytes at most.
+    Large(usize),
 }
 
 /// The answer to `GET /reduced`.
@@ -59,7 +68,10 @@ struct Body<'a> {
     statuses: BTreeMap<&'a str, String>,
     head_ops: &'a [String],
     conflicts: &'a [Conflict],
-    file_conflicts: &'a [FileConflict],
+    file_conflicts: FileConflicts<'a>,
+    /// Only if it is so: the conflicts are all there, without the lines that they are about.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    conflict_text_omitted: bool,
     blocked_reasons: &'a BTreeMap<String, String>,
     untrusted_evidence: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -67,6 +79,12 @@ struct Body<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     synth: Option<Vec<&'a String>>,
     tree_omitted: bool,
+    /// Edits that wait for a decision, as there would be too much to merge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    set_aside: Option<Notice<SetAsideEdit<'a>>>,
+    /// The files that are shown as they were settled for the same reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unmerged: Option<Notice<UnmergedFile<'a>>>,
     /// Only here, and only if there is any: why files may be missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     unknown_operations: Option<Notice<UnknownOperation<'a>>>,
@@ -118,6 +136,73 @@ struct MissingContent<'a> {
     oid: &'a str,
 }
 
+#[derive(Serialize)]
+struct SetAsideEdit<'a> {
+    operation: &'a str,
+    file: &'a str,
+    by: &'a [String],
+    limit: &'static str,
+}
+
+#[derive(Serialize)]
+struct UnmergedFile<'a> {
+    file: &'a str,
+    limit: &'static str,
+}
+
+/// The files with edits that overlap, with the lines in question or without.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum FileConflicts<'a> {
+    Whole(&'a [FileConflict]),
+    Bare(Vec<BareConflict<'a>>),
+}
+
+/// A [`FileConflict`] without any text.
+#[derive(Serialize)]
+struct BareConflict<'a> {
+    file: &'a str,
+    ops: &'a [String],
+    regions: Vec<BareRegion<'a>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    atomic: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BareRegion<'a> {
+    base_start: usize,
+    base_end: usize,
+    options: Vec<BareOption<'a>>,
+    merged_start: usize,
+}
+
+#[derive(Serialize)]
+struct BareOption<'a> {
+    sides: &'a [usize],
+}
+
+impl<'a> From<&'a FileConflict> for BareConflict<'a> {
+    fn from(c: &'a FileConflict) -> Self {
+        let regions = c.regions.iter().map(|r| BareRegion {
+            base_start: r.base_start,
+            base_end: r.base_end,
+            options: r
+                .options
+                .iter()
+                .map(|o| BareOption { sides: &o.sides })
+                .collect(),
+            merged_start: r.merged_start,
+        });
+        Self {
+            file: &c.file,
+            ops: &c.ops,
+            regions: regions.collect(),
+            atomic: c.atomic,
+        }
+    }
+}
+
 /// The operations that wait for another operation, and not for anything else that is told: how many
 /// there are, and those of them that can be named.
 fn waiting(fold: &Fold) -> (usize, Vec<&String>) {
@@ -137,9 +222,9 @@ fn waiting(fold: &Fold) -> (usize, Vec<&String>) {
     (count, pending)
 }
 
-/// The name of a kind, of which whoever made it chose the length.
-fn short(kind: &str) -> String {
-    kind.chars().take(64).collect()
+/// The start of a name, of which whoever made it chose the length.
+fn short(name: &str) -> String {
+    name.chars().take(64).collect()
 }
 
 /// Grows up to a size, and fails then.
@@ -179,8 +264,18 @@ impl Reduced {
             operation: &m.operation,
             oid: &m.blob,
         });
+        let aside = fold.set_aside.iter().map(|a| SetAsideEdit {
+            operation: &a.operation,
+            file: &a.file,
+            by: &a.by,
+            limit: a.limit.name(),
+        });
+        let unmerged = fold.unmerged.iter().map(|u| UnmergedFile {
+            file: &u.file,
+            limit: u.limit.name(),
+        });
         let (malformed, overlong) = (&fold.malformed, &fold.overlong);
-        let body = Body {
+        let mut body = Body {
             view,
             cursor: tag.cursor,
             materializer: MATERIALIZER_VERSION,
@@ -188,12 +283,15 @@ impl Reduced {
             statuses: statuses.map(|(k, v)| (&**k, v.to_string())).collect(),
             head_ops: &r.head_ops,
             conflicts: &r.conflicts,
-            file_conflicts: &fold.file_conflicts,
+            file_conflicts: FileConflicts::Whole(&fold.file_conflicts),
+            conflict_text_omitted: false,
             blocked_reasons: &r.blocked_reasons,
             untrusted_evidence: fold.untrusted,
             tree: has_room.then_some(&r.tree),
             synth: has_room.then(|| r.synth_blobs.keys().collect()),
             tree_omitted: !has_room,
+            set_aside: Notice::of(fold.set_aside.len(), aside),
+            unmerged: Notice::of(fold.unmerged.len(), unmerged),
             unknown_operations: Notice::of(fold.unknown.len(), unknown),
             absent_elsewhere: Notice::of(elsewhere.count, absent),
             missing_contents: Notice::of(fold.missing.len(), missing),
@@ -202,15 +300,26 @@ impl Reduced {
             malformed_objects: Notice::of(malformed.count, malformed.first.iter()),
             governed: fold.governed,
         };
-        let mut text = Bounded {
-            bytes: Vec::new(),
-            max,
+        let write = |body: &Body| {
+            let mut text = Bounded {
+                bytes: Vec::new(),
+                max,
+            };
+            let written = serde_json::to_writer(&mut text, body);
+            written.ok().map(|()| text.bytes)
         };
-        serde_json::to_writer(&mut text, &body)
-            .map_err(|_| too_much("reduced_bytes", max as u64))?;
+        let mut text = write(&body);
+        if text.is_none() && !fold.file_conflicts.is_empty() {
+            // The state is worth more than the lines, which are in the contents of the edits, too.
+            let bare = fold.file_conflicts.iter().map(BareConflict::from);
+            body.file_conflicts = FileConflicts::Bare(bare.collect());
+            body.conflict_text_omitted = true;
+            text = write(&body);
+        }
+        let text = text.ok_or_else(|| too_much("reduced_bytes", max as u64))?;
         Ok(Self {
             etag: tag.etag.clone(),
-            body: text.bytes.into(),
+            body: text.into(),
             synth: fold.reduction.synth_blobs,
         })
     }
@@ -248,46 +357,135 @@ impl Reduced {
         }
     }
 
-    /// How many bytes [`blob`](Self::blob) takes at most.
-    pub fn blob_bytes(&self, oid: &str) -> usize {
-        let content = self.synth.get(oid).map_or(0, Vec::len);
-        content.div_ceil(3) * 4 + 256
-    }
-
-    /// `GET /reduced/blob/:oid`, for somebody who read the answer with the tag `known`.
-    pub fn blob(&self, oid: &str, view: &str, known: Option<&str>) -> Answer {
+    /// `GET /reduced/blob/:oid`, for somebody who read the answer with the tag `known`. If that takes
+    /// more than `room` bytes, it tells how much it takes. What is stored is read from `repo` each
+    /// time, as it may have been redacted.
+    pub fn blob(
+        &self,
+        repo: Option<&Repo>,
+        oid: &str,
+        view: &str,
+        known: Option<&str>,
+        room: usize,
+    ) -> Result<Content, Answer> {
         let etag = Some(self.etag.clone());
+        let tagged = |status, body| {
+            let etag = etag.clone();
+            let answer = Answer::ok(body);
+            Ok(Content::Answer(Answer {
+                status,
+                etag,
+                ..answer
+            }))
+        };
         if known.is_some_and(|known| known != self.etag) {
             let error = "reduction changed — re-read /reduced";
-            let body = json!({ "error": error, "etag": self.etag });
-            return Answer {
-                status: 412,
-                etag,
-                ..Answer::ok(body)
-            };
+            return tagged(412, json!({ "error": error, "etag": self.etag }));
         }
-        let answer = match self.synth.get(oid) {
-            Some(bytes) => {
-                // An oid needs no escapes, nor does base64.
-                let data = base64::encode(bytes);
-                Answer::text(format!(
-                    r#"{{"oid":"{oid}","data":"{data}","encoding":"base64"}}"#
-                ))
+        let mut text = Base64::new(&format!(r#"{{"oid":"{oid}","data":""#), room);
+        match (self.synth.get(oid), repo) {
+            (Some(SynthBlob::Merged(content)), _) => text.push(content),
+            (Some(SynthBlob::Same(blob)), Some(repo)) => {
+                repo.read_content(blob, |part| {
+                    text.push(part);
+                    match text.size() > REDUCED_BLOB {
+                        true => Err(too_large(blob)),
+                        false => Ok(()),
+                    }
+                })?;
             }
-            None => {
+            _ => {
                 let error = "not a synthetic blob of this view's current reduction";
-                let body = json!({ "error": error, "oid": oid, "view": view });
-                Answer {
-                    status: 404,
-                    ..Answer::ok(body)
-                }
+                return tagged(404, json!({ "error": error, "oid": oid, "view": view }));
             }
-        };
-        Answer { etag, ..answer }
+        }
+        let size = text.size();
+        Ok(match text.end() {
+            Some(text) => Content::Answer(Answer {
+                etag,
+                ..Answer::text(text)
+            }),
+            None => Content::Large(size),
+        })
     }
 
     fn bytes(&self) -> usize {
-        self.body.len() + self.synth.values().map(Vec::len).sum::<usize>()
+        let synth = self.synth.iter().map(|(oid, blob)| {
+            oid.len()
+                + match blob {
+                    SynthBlob::Merged(content) => content.len(),
+                    SynthBlob::Same(blob) => blob.len(),
+                }
+        });
+        self.body.len() + synth.sum::<usize>()
+    }
+}
+
+/// What comes after the data in the answer with a content.
+const BLOB_END: &str = r#"","encoding":"base64"}"#;
+
+/// A text that ends with a content in base64, which comes in parts. Of one that would take more
+/// than `room`, only the size is known in the end.
+struct Base64 {
+    text: Option<String>,
+    room: usize,
+    /// Bytes of the text without the content, and of the content.
+    around: usize,
+    content: usize,
+    /// The last bytes, if they do not make up a group of three.
+    rest: Vec<u8>,
+}
+
+impl Base64 {
+    fn new(start: &str, room: usize) -> Self {
+        // At once, as a text that grows takes up to twice as much.
+        let mut text = String::with_capacity(room);
+        text.push_str(start);
+        Self {
+            around: text.len() + BLOB_END.len(),
+            text: Some(text),
+            room,
+            content: 0,
+            rest: Vec::new(),
+        }
+    }
+
+    /// Bytes of the whole text.
+    fn size(&self) -> usize {
+        self.around + self.content.div_ceil(3) * 4
+    }
+
+    fn push(&mut self, mut part: &[u8]) {
+        self.content += part.len();
+        if self.size() > self.room {
+            self.text = None;
+        }
+        let Some(text) = &mut self.text else {
+            return;
+        };
+        if !self.rest.is_empty() {
+            let (more, after) = part.split_at(part.len().min(3 - self.rest.len()));
+            self.rest.extend_from_slice(more);
+            part = after;
+            if self.rest.len() < 3 {
+                return;
+            }
+            text.push_str(&base64::encode(&self.rest));
+            self.rest.clear();
+        }
+        let (whole, rest) = part.split_at(part.len() / 3 * 3);
+        // In pieces, so that there is no second copy of all of it.
+        for piece in whole.chunks(3 << 14) {
+            text.push_str(&base64::encode(piece));
+        }
+        self.rest.extend_from_slice(rest);
+    }
+
+    fn end(self) -> Option<String> {
+        let mut text = self.text?;
+        text.push_str(&base64::encode(&self.rest));
+        text.push_str(BLOB_END);
+        Some(text)
     }
 }
 
@@ -318,11 +516,28 @@ fn refusal(status: u16, code: &str, reason: &str) -> Answer {
     }
 }
 
+fn unusable() -> Answer {
+    let reason = "an object that this view needs cannot be used";
+    refusal(422, "malformed", reason)
+}
+
 fn too_much(limit: &str, max: u64) -> Answer {
     let reason = format!("this view is too large to be reduced here: {limit} exceeds {max}");
     Answer {
         status: 422,
         ..Answer::ok(json!({ "error": reason, "code": "too_much", "limit": limit, "max": max }))
+    }
+}
+
+/// A content takes more than [`REDUCED_BLOB`]. It can still be had in the parts that `blob` names.
+fn too_large(blob: &str) -> Answer {
+    let (limit, max) = ("reduced_blob", REDUCED_BLOB);
+    let reason = format!("this content is too large to be sent whole: {limit} exceeds {max}");
+    Answer {
+        status: 422,
+        ..Answer::ok(json!({
+            "error": reason, "code": "too_much", "limit": limit, "max": max, "blob": blob,
+        }))
     }
 }
 
@@ -337,6 +552,18 @@ pub(crate) fn stopped(again: Duration) -> Answer {
 
 /// What to answer instead of a state. Whom it is about, and which file, is for the log only.
 fn refused(view: &str, e: &RepoError) -> Answer {
+    if let (RepoError::TooMuchSettled { .. }, Some(limit)) = (e, e.limit()) {
+        let (limit, max) = (limit.name(), limit.max());
+        let reason = format!(
+            "what was finalized in this view is too large to be merged here: {limit} exceeds {max}"
+        );
+        return Answer {
+            status: 422,
+            ..Answer::ok(json!({
+                "error": reason, "code": "too_much_settled", "limit": limit, "max": max,
+            }))
+        };
+    }
     if let Some(limit) = e.limit() {
         return too_much(limit.name(), limit.max());
     }
@@ -359,11 +586,7 @@ fn refused(view: &str, e: &RepoError) -> Answer {
             "unknown_kind",
             "this view rests on an operation that this version does not know",
         ),
-        RepoError::Malformed { .. } | RepoError::Mismatch(_) | RepoError::Reduce(_) => refusal(
-            422,
-            "malformed",
-            "an object that this view needs cannot be used",
-        ),
+        RepoError::Malformed { .. } | RepoError::Mismatch(_) | RepoError::Reduce(_) => unusable(),
         RepoError::Store(StoreError::LockTimeout(_))
         | RepoError::Unsettled
         | RepoError::LockLost(_) => Answer::again(503, "the repository is busy", 5),
@@ -397,6 +620,62 @@ pub(crate) struct Outcome {
 }
 
 impl Repo {
+    /// Read the content that is stored as `oid`, and give it to `take` part by part. Fails if any
+    /// of it is not what was stored: nobody is to take what a redaction left for the content.
+    fn read_content(
+        &self,
+        oid: &str,
+        mut take: impl FnMut(&[u8]) -> Result<(), Answer>,
+    ) -> Result<(), Answer> {
+        let whole = self.sound_blob(oid)?;
+        let data = |blob: &Value| {
+            let data = blob.str_field("data").unwrap_or_default();
+            base64::decode_lenient(data)
+        };
+        let parts = match (whole.get("chunked"), whole.get("chunks")) {
+            (Some(Value::Bool(true)), Some(Value::Arr(parts))) => parts,
+            _ => return take(&data(&whole)),
+        };
+        // Many parts may be the same, such as of a file that is empty for the most part.
+        let mut last: Option<(&str, Vec<u8>)> = None;
+        for part in parts {
+            let part = part.as_str().ok_or_else(unusable)?;
+            let content = match last.take() {
+                Some(same) if same.0 == part => same.1,
+                _ => {
+                    let blob = self.sound_blob(part)?;
+                    // Nothing writes that, and no view is reduced with it.
+                    if blob.get("chunked") == Some(&Value::Bool(true)) {
+                        return Err(unusable());
+                    }
+                    data(&blob)
+                }
+            };
+            take(&content)?;
+            last = Some((part, content));
+        }
+        Ok(())
+    }
+
+    /// Read a blob that has to be here as it was stored first.
+    fn sound_blob(&self, oid: &str) -> Result<Value, Answer> {
+        let blob = match self.store.get(oid) {
+            Err(StoreError::NotFound(_)) => {
+                let reason = "the content is not here any more";
+                return Err(refusal(409, "incomplete", reason));
+            }
+            blob => blob?,
+        };
+        let fields = blob.as_obj().ok_or_else(unusable)?;
+        if compute_oid("blob", fields).is_ok_and(|is| is == oid) {
+            return Ok(blob);
+        }
+        Err(match blob.get("redacted") {
+            Some(Value::Bool(true)) => refusal(410, "redacted", "the content was redacted"),
+            _ => unusable(),
+        })
+    }
+
     /// What the state of `view` rests on now, or an answer if there is no such view.
     pub(crate) fn tag(&self, view: &str) -> Result<Tag, Answer> {
         // The log before `unsettled`: that is set before the log grows by what it is about.
@@ -518,6 +797,22 @@ fn notes_of(fold: &Fold) -> Vec<(&'static str, String)> {
     let unknown =
         unknown.map(|u| format!("{} has the unknown kind {:?}", u.operation, short(&u.kind)));
     let mut notes = crate::first(unknown);
+    if let Some(first) = fold.set_aside.first() {
+        let (n, oid, file) = (fold.set_aside.len(), &first.operation, short(&first.file));
+        notes.push(format!(
+            "{n} edits wait for a decision, as there would be too much to merge, such as {oid} of \
+             {file:?}: {} is over its limit",
+            first.limit.name()
+        ));
+    }
+    if let Some(first) = fold.unmerged.first() {
+        let (n, file) = (fold.unmerged.len(), short(&first.file));
+        notes.push(format!(
+            "{n} files are shown as they were finalized, as there would be too much to merge, such \
+             as {file:?}: {} is over its limit",
+            first.limit.name()
+        ));
+    }
     let elsewhere = &fold.absent_elsewhere;
     if let Some(first) = elsewhere.first.first() {
         let (oid, by, n) = (&first.oid, &first.named_by, elsewhere.count);
@@ -568,6 +863,14 @@ fn why_not(e: &RepoError) -> Vec<(&'static str, String)> {
                 "{bytes} bytes, {operations} operations and {deps} names of what these were built \
                  on are signed by {actor} with the {revoked}key {key}"
             )
+        })));
+    }
+    if let RepoError::TooMuchSettled { source, shares } = e {
+        let limit = e.limit().map_or("", |l| l.name());
+        notes = vec![format!("it is not reduced: {source}")];
+        notes.extend(crate::first(shares.iter().map(|s| {
+            let (actor, amount) = (&s.actor, s.amount);
+            format!("about {amount} of the {limit} are in finalized files that {actor} edited")
         })));
     }
     notes.into_iter().map(|note| ("error", note)).collect()
@@ -644,10 +947,9 @@ impl Folds {
 mod tests {
     use super::*;
     use crate::members::Decided;
-    use avcs_core::Value;
     use avcs_core::identity::{Keypair, PublicKey, generate_keypair, sign_message};
     use avcs_reducer::Limit;
-    use avcs_repo::Share;
+    use avcs_repo::{SettledShare, Share};
     use avcs_store::{Listed, ObjectStore};
     use serde_json::Value as Json;
     use std::cell::Cell;
@@ -1056,6 +1358,252 @@ mod tests {
         assert_eq!(json(&answer)["limit"], "reduced_bytes");
     }
 
+    fn blob(repo: &Repo, content: &[u8]) -> String {
+        let data = base64::encode(content);
+        put(
+            repo,
+            json!({ "type": "blob", "data": data, "encoding": "base64" }),
+        )
+    }
+
+    fn whole(repo: &Repo, parts: &[&str]) -> String {
+        put(
+            repo,
+            json!({ "type": "blob", "data": "", "encoding": "base64", "chunked": true,
+                "chunks": parts }),
+        )
+    }
+
+    fn edit(repo: &Repo, path: &str, n: usize, base: &str, content: &str) -> String {
+        let actor = json!({ "kind": "human", "id": "human:a" });
+        put(
+            repo,
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": "i", "actor": actor,
+                "target": { "entityKind": "file", "entityId": path },
+                "body": { "kind": "edit_file", "path": path, "blobOid": content,
+                    "baseBlobOid": base },
+                "causalDeps": [], "declaredPurpose": "p", "lamport": n, "createdAt": "t" }),
+        )
+    }
+
+    fn reduced(repo: &Repo) -> Arc<Reduced> {
+        repo.reduce("main", &|| false).unwrap().result.unwrap()
+    }
+
+    /// Ask for the content of the file `path`, first without the room for it.
+    fn content(repo: &Repo, reduced: &Reduced, path: &str) -> (bool, Answer) {
+        let oid = json(&reduced.answer(None))["tree"][path].clone();
+        let oid = oid.as_str().unwrap();
+        let ask = |room| reduced.blob(Some(repo), oid, "main", None, room);
+        match ask(1024) {
+            Err(answer) | Ok(Content::Answer(answer)) => (false, answer),
+            Ok(Content::Large(room)) => {
+                assert!(matches!(ask(room - 1), Ok(Content::Large(n)) if n == room));
+                let Ok(Content::Answer(answer)) = ask(room) else {
+                    panic!()
+                };
+                assert_eq!(answer.body.len(), room);
+                (true, answer)
+            }
+        }
+    }
+
+    #[test]
+    fn a_content_in_parts_is_the_same_as_in_one() {
+        for n in 0..10 {
+            let bytes: Vec<u8> = (0..n).collect();
+            for size in 1..5 {
+                let mut text = Base64::new("", 100);
+                bytes.chunks(size).for_each(|part| text.push(part));
+                assert_eq!(text.size(), base64::encode(&bytes).len() + BLOB_END.len());
+                assert_eq!(text.end().unwrap(), base64::encode(&bytes) + BLOB_END);
+            }
+        }
+    }
+
+    #[test]
+    fn a_content_that_no_edit_changed_is_read_from_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let base = blob(&repo, b"1\n2");
+        let small = blob(&repo, b"small");
+        let bytes: Vec<u8> = (0..5000u32).map(|n| (n % 89) as u8 + b' ').collect();
+        let parts = [&bytes[..2000], &bytes[2000..2001], &bytes[2001..]].map(|b| blob(&repo, b));
+        let large = whole(&repo, &parts.each_ref().map(String::as_str));
+        edit(&repo, "small", 1, &base, &small);
+        edit(&repo, "large", 2, &base, &large);
+        let made = reduced(&repo);
+        assert_eq!(made.synth.len(), 2);
+        // Nor are they held.
+        assert!(made.bytes() - made.body.len() < 500);
+        for (path, is_large, bytes) in [("small", false, &b"small"[..]), ("large", true, &bytes)] {
+            let (was_large, answer) = content(&repo, &made, path);
+            assert_eq!((was_large, answer.status), (is_large, 200));
+            let told = json(&answer);
+            assert_eq!(told["oid"], json(&made.answer(None))["tree"][path]);
+            assert_eq!(told["data"], base64::encode(bytes));
+            assert_eq!(answer.etag.as_ref(), Some(&made.etag));
+        }
+        // Only by the oid that it has in the tree.
+        let stored = made.blob(Some(&repo), &small, "main", None, 1024).unwrap();
+        assert!(matches!(stored, Content::Answer(a) if a.status == 404));
+
+        // Nothing that was read before is kept, and nothing else goes for the content.
+        let refused = |path| {
+            let (_, answer) = content(&repo, &made, path);
+            (answer.status, json(&answer)["code"].clone())
+        };
+        let stub = |reason: &str| {
+            json!({ "type": "blob", "data": base64::encode(reason.as_bytes()),
+                "encoding": "base64", "redacted": true })
+        };
+        for oid in [&small, &parts[1]] {
+            repo.store
+                .overwrite_at(oid, &stub("SECRET").into())
+                .unwrap();
+        }
+        assert_eq!(refused("small"), (410, json!("redacted")));
+        assert_eq!(refused("large"), (410, json!("redacted")));
+        let other = json!({ "type": "blob", "data": "eAo=", "encoding": "base64" });
+        repo.store.overwrite_at(&small, &other.into()).unwrap();
+        assert_eq!(refused("small"), (422, json!("malformed")));
+        for oid in [&small, &parts[1]] {
+            repo.store.delete_object(oid).unwrap();
+        }
+        assert_eq!(refused("small"), (409, json!("incomplete")));
+        assert_eq!(refused("large"), (409, json!("incomplete")));
+    }
+
+    #[test]
+    fn a_content_that_is_too_large_is_refused_before_it_is_all_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let base = blob(&repo, b"1\n2");
+        let part = blob(&repo, &vec![b'x'; 1 << 20]);
+        let fits = whole(&repo, &[part.as_str(); 47]);
+        let over = whole(&repo, &[part.as_str(); 49]);
+        edit(&repo, "fits", 1, &base, &fits);
+        edit(&repo, "over", 2, &base, &over);
+        let made = reduced(&repo);
+        assert_eq!(content(&repo, &made, "fits").1.status, 200);
+        repo.store.delete_object(&fits).unwrap();
+        let (_, answer) = content(&repo, &made, "over");
+        let told = json(&answer);
+        assert_eq!((answer.status, &told["code"]), (422, &json!("too_much")));
+        assert_eq!(
+            (&told["limit"], &told["blob"]),
+            (&json!("reduced_blob"), &json!(over))
+        );
+    }
+
+    #[test]
+    fn edits_that_are_set_aside_are_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let base = blob(&repo, b"1\n2");
+        let mut ops = Vec::new();
+        for n in 0..9 {
+            // Only what is too much is told.
+            if n > 0 {
+                let told = json(&reduced(&repo).answer(None));
+                assert!(told.get("setAside").is_none() && told.get("unmerged").is_none());
+            }
+            let content = blob(&repo, format!("{n}\n2").as_bytes());
+            ops.push(edit(&repo, "f", n, &base, &content));
+        }
+        let told = json(&reduced(&repo).answer(None));
+        let first = json!([{ "operation": ops[8], "file": "f", "by": ["human:a"],
+            "limit": "concurrent_edits" }]);
+        assert_eq!(told["setAside"], json!({ "count": 1, "first": first }));
+        assert_eq!(told["statuses"][&ops[8]], "needs_decision");
+        assert!(told.get("unmerged").is_none());
+
+        // One without the other.
+        let fold = fold_view_until(&repo.store, "main", &FoldOptions::default(), &|| false);
+        let mut fold = fold.unwrap();
+        assert!(notes_of(&fold)[0].1.contains(&ops[8]));
+        fold.set_aside.clear();
+        let file = "é".repeat(1000);
+        fold.unmerged = vec![avcs_repo::Unmerged {
+            file: file.clone(),
+            limit: Limit::ComparedLines,
+        }];
+        let notes = notes_of(&fold);
+        assert!(notes[0].1.contains("compared_lines") && notes[0].1.chars().count() < 250);
+        let tag = repo.tag("main").unwrap();
+        let told = Reduced::new("main", &tag, fold, REDUCED_BYTES).unwrap();
+        let told = json(&told.answer(None));
+        let first = json!([{ "file": file, "limit": "compared_lines" }]);
+        assert_eq!(told["unmerged"], json!({ "count": 1, "first": first }));
+        assert!(told.get("setAside").is_none());
+    }
+
+    #[test]
+    fn conflicts_are_told_without_their_text_if_that_is_too_much() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let base = blob(&repo, b"1\n2");
+        for n in 0..2 {
+            let content = blob(&repo, format!("{}\n2", "xy".repeat(5000 + n)).as_bytes());
+            edit(&repo, "f", n, &base, &content);
+        }
+        let fold = || fold_view_until(&repo.store, "main", &FoldOptions::default(), &|| false);
+        let tag = repo.tag("main").unwrap();
+        let new = |max| Reduced::new("main", &tag, fold().unwrap(), max);
+        let whole = new(REDUCED_BYTES).unwrap();
+        let size = whole.body.len();
+        let whole = json(&whole.answer(None));
+        assert!(whole.get("conflictTextOmitted").is_none());
+        assert_eq!(new(size).unwrap().body.len(), size);
+        let bare = new(size - 1).unwrap();
+        assert!(bare.body.len() < 5000);
+        let bare_size = bare.body.len();
+        let bare = json(&bare.answer(None));
+        assert_eq!(bare["conflictTextOmitted"], true);
+        // All else is the same.
+        let mut expected = whole.clone();
+        expected["conflictTextOmitted"] = true.into();
+        let region = &mut expected["fileConflicts"][0]["regions"][0];
+        assert_eq!(
+            region.as_object_mut().unwrap().remove("base"),
+            Some(json!("1"))
+        );
+        for option in region["options"].as_array_mut().unwrap() {
+            assert!(option.as_object_mut().unwrap().remove("text").is_some());
+        }
+        assert_eq!(bare, expected);
+        assert_eq!(new(bare_size - 1).unwrap_err().status, 422);
+    }
+
+    #[test]
+    fn what_was_finalized_and_is_too_much_is_told_apart() {
+        let source = ReduceError::LimitExceeded {
+            limit: Limit::ComparedLines,
+            max: 1,
+            actual: 2,
+        };
+        let shares = [("human:a", 7), ("human:b", 5)].map(|(actor, amount)| SettledShare {
+            actor: actor.into(),
+            amount,
+        });
+        let e = RepoError::TooMuchSettled {
+            source,
+            shares: shares.into(),
+        };
+        let answer = refused("main", &e);
+        let told = json(&answer);
+        assert_eq!(
+            (answer.status, &told["code"], &told["limit"]),
+            (422, &json!("too_much_settled"), &json!("compared_lines"))
+        );
+        assert!(!told.to_string().contains("human:") && !may_pass(&e));
+        let notes = why_not(&e);
+        assert_eq!(notes.len(), 3);
+        assert!(notes[0].1.contains("compared_lines") && !notes[0].1.contains("human:"));
+        let first = "about 7 of the compared_lines are in finalized files that human:a edited";
+        assert_eq!((notes[1].0, notes[1].1.as_str()), ("error", first));
+    }
+
     #[test]
     fn what_is_missing_or_malformed_is_no_state() {
         let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
@@ -1417,8 +1965,8 @@ mod tests {
         let pins: HashSet<_> = toml.lines().filter(|l| l.starts_with("avcs-")).collect();
         let revs = pins.iter().map(|l| l.split("rev = ").nth(1).unwrap());
         let revs: HashSet<_> = revs.collect();
-        let rev = "\"5b564c33ae703606f637d69cfdbc2c66b4e2f32b\" }";
-        assert_eq!((pins.len(), revs, RULES), (5, [rev].into(), 5));
+        let rev = "\"b4d4357718008681544b2d72b9fb6e5e37e8a7d2\" }";
+        assert_eq!((pins.len(), revs, RULES), (5, [rev].into(), 6));
         // What `avcs-repo` counts for a name.
         assert_eq!(crate::limits::OPERATION_DEP_BYTES, 96);
     }

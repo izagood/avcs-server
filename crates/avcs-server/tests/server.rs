@@ -4407,6 +4407,33 @@ fn everybody_reads_the_state_of_a_view() {
 }
 
 #[test]
+fn everybody_reads_the_contents_that_edits_left() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let a = s.enlist("human:a", "proposer");
+    let blob = |bytes: &[u8]| {
+        let data = avcs_core::base64::encode(bytes);
+        json!({ "type": "blob", "data": data, "encoding": "base64" })
+    };
+    // Whether it is sent from a buffer or needs room of its own.
+    for (path, size) in [("small", 10), ("large", 1 << 20)] {
+        let (base, content) = (blob(b"1\n"), blob(&vec![b'x'; size]));
+        let mut op = unsigned(write_file("human:a", &a, path, &oid(&content), &[]));
+        op["body"]["kind"] = "edit_file".into();
+        op["body"]["baseBlobOid"] = oid(&base).into();
+        let batch = json!({ "objects": [base, content, signed(op, "human:a", &a)] });
+        assert_eq!(s.post("human:a", &a, "/objects/batch", &batch).status, 200);
+        let r = s.get("/reduced");
+        let to = r.body["tree"][path].as_str().unwrap();
+        assert_ne!(to, oid(&content));
+        let blob = s.get(&format!("/reduced/blob/{to}"));
+        assert_eq!((blob.status, etag(&blob)), (200, etag(&r)));
+        assert_eq!(blob.body["oid"], to);
+        assert_eq!(blob.body["data"], content["data"]);
+    }
+}
+
+#[test]
 fn the_state_of_a_view_is_for_members_where_reading_is() {
     let data = TempDir::new().unwrap();
     let s = start_as(
