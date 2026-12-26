@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use avcs_core::{Value, base64, compute_oid, sha256_hex};
 use avcs_reducer::policy::MATERIALIZER_VERSION;
-use avcs_reducer::{Conflict, FileConflict, ReduceError, SynthBlob};
+use avcs_reducer::{Conflict, ConflictOption, FileConflict, ReduceError, SynthBlob};
 use avcs_repo::{Absent, Fold, FoldOptions, RepoError, fold_view_until};
 use avcs_store::StoreError;
 use axum::body::Bytes;
@@ -72,7 +72,7 @@ struct Body<'a> {
     conflicts: Cow<'a, [Conflict]>,
     file_conflicts: FileConflicts<'a>,
     /// Only if it is so: the conflicts are all there, without the lines that they are about, and
-    /// with the start of each `purpose` only.
+    /// with the [`start`] of each `purpose`, `key`, `reason` and `file` only.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     conflict_text_omitted: bool,
     blocked_reasons: &'a BTreeMap<String, String>,
@@ -161,7 +161,7 @@ enum FileConflicts<'a> {
     Bare(Vec<BareConflict<'a>>),
 }
 
-/// A [`FileConflict`] without any text.
+/// A [`FileConflict`] without any text, and with the start of its path. `ops` tell which it is.
 #[derive(Serialize)]
 struct BareConflict<'a> {
     file: &'a str,
@@ -198,7 +198,7 @@ impl<'a> From<&'a FileConflict> for BareConflict<'a> {
             merged_start: r.merged_start,
         });
         Self {
-            file: &c.file,
+            file: start(&c.file),
             ops: &c.ops,
             regions: regions.collect(),
             atomic: c.atomic,
@@ -230,13 +230,40 @@ fn short(name: &str) -> String {
     name.chars().take(64).collect()
 }
 
-/// A conflict with no more than the start of what the authors of its operations said they are for.
+/// The start of a text in a conflict: up to 64 characters that take up to 128 bytes in JSON.
+fn start(text: &str) -> &str {
+    let mut room = 128;
+    let end = text.char_indices().enumerate().find(|&(n, (_, c))| {
+        let size = match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            '\0'..' ' => 6,
+            c => c.len_utf8(),
+        };
+        let over = n == 64 || size > room;
+        room = room.saturating_sub(size);
+        over
+    });
+    end.map_or(text, |(_, (at, _))| &text[..at])
+}
+
+/// A conflict with no more than the start of each text in it. `id` tells which it is.
 fn without_text(conflict: &Conflict) -> Conflict {
-    let mut bare = conflict.clone();
-    for option in &mut bare.options {
-        option.purpose = short(&option.purpose);
+    let option = |o: &ConflictOption| ConflictOption {
+        op_oid: o.op_oid.clone(),
+        actor: o.actor.clone(),
+        purpose: start(&o.purpose).to_owned(),
+        evidence: o.evidence.clone(),
+        ..*o
+    };
+    Conflict {
+        id: conflict.id.clone(),
+        key: start(&conflict.key).to_owned(),
+        kind: conflict.kind,
+        options: conflict.options.iter().map(option).collect(),
+        recommended_op: conflict.recommended_op.clone(),
+        reason: start(&conflict.reason).to_owned(),
+        required_owners: conflict.required_owners.clone(),
     }
-    bare
 }
 
 /// Grows up to a size, and fails then.
@@ -1434,6 +1461,79 @@ mod tests {
     }
 
     #[test]
+    fn the_start_of_a_text_has_a_size() {
+        for (text, chars) in [
+            ("", 0),
+            ("a", 64),
+            ("é", 64),
+            ("한", 42),
+            ("😀", 32),
+            ("\"", 64),
+            ("\n", 64),
+            ("\u{8}", 64),
+            ("\u{1}", 21),
+            ("\u{7f}", 64),
+        ] {
+            let cut = start(&text.repeat(100)).to_owned();
+            assert_eq!(cut, text.repeat(chars));
+            assert!(json!(cut).to_string().len() <= 128 + 2);
+            // What fits is left as it is.
+            assert_eq!(start(&cut), cut);
+        }
+    }
+
+    #[test]
+    fn conflicts_are_told_with_the_start_of_their_names_if_that_is_too_much() {
+        for fill in ["x", "\u{1}"] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = repo(dir.path());
+            let base = blob(&repo, b"1\n2");
+            let sides = ["a\n2", "b\n2"].map(|side| blob(&repo, side.as_bytes()));
+            for n in 0..20 {
+                let path = format!("{n:02}{}", fill.repeat(4094));
+                for (at, side) in sides.iter().enumerate() {
+                    edit(&repo, &path, at, &base, side);
+                }
+            }
+            let fold = || fold_view_until(&repo.store, "main", &FoldOptions::default(), &|| false);
+            let tag = repo.tag("main").unwrap();
+            let new = |max| Reduced::new("main", &tag, fold().unwrap(), max);
+            let whole = new(REDUCED_BYTES).unwrap();
+            let max = whole.body.len() / 2;
+            let whole = json(&whole.answer(None));
+            assert!(whole.get("conflictTextOmitted").is_none());
+            let answer = new(max).unwrap().answer(None);
+            assert_eq!(answer.status, 200);
+            let told = json(&answer);
+            assert_eq!(told["conflictTextOmitted"], true);
+            assert_eq!(told["treeOmitted"], false);
+
+            // All else is the same.
+            let mut expected = whole;
+            expected["conflictTextOmitted"] = true.into();
+            let cut = |text: &mut Json| *text = start(text.as_str().unwrap()).into();
+            let conflicts = expected["conflicts"].as_array_mut().unwrap();
+            assert_eq!(conflicts.len(), 20);
+            for conflict in conflicts {
+                cut(&mut conflict["key"]);
+                cut(&mut conflict["reason"]);
+            }
+            let files = expected["fileConflicts"].as_array_mut().unwrap();
+            assert_eq!(files.len(), 20);
+            for conflict in files {
+                cut(&mut conflict["file"]);
+                for region in conflict["regions"].as_array_mut().unwrap() {
+                    region.as_object_mut().unwrap().remove("base");
+                    for option in region["options"].as_array_mut().unwrap() {
+                        option.as_object_mut().unwrap().remove("text");
+                    }
+                }
+            }
+            assert_eq!(told, expected);
+        }
+    }
+
+    #[test]
     fn a_content_is_read_up_to_a_limit() {
         let dir = tempfile::tempdir().unwrap();
         let repo = repo(dir.path());
@@ -1688,6 +1788,8 @@ mod tests {
         // All else is the same.
         let mut expected = whole.clone();
         expected["conflictTextOmitted"] = true.into();
+        let reason = &mut expected["conflicts"][0]["reason"];
+        *reason = start(reason.as_str().unwrap()).into();
         let region = &mut expected["fileConflicts"][0]["regions"][0];
         assert_eq!(
             region.as_object_mut().unwrap().remove("base"),
