@@ -384,33 +384,58 @@ mod tests {
 
     #[test]
     fn what_changes_meanwhile_counts() {
-        for change in ["key", "head"] {
+        // How often it is asked whether to stop, if nothing changes.
+        let usual = {
+            let team = Team::new();
+            let request = team.request(&team.now());
+            let asked = Cell::new(0);
+            let stop = || {
+                asked.set(asked.get() + 1);
+                false
+            };
+            let done = team.repo.finalize(&request, &stop).unwrap().unwrap();
+            assert_eq!(done.status, 200);
+            asked.get()
+        };
+        for (change, expected) in [
+            ("key", (422, json!("role"))),
+            ("head", (409, json!("head_moved"))),
+            ("protection", (422, json!("approvals"))),
+        ] {
             let team = Team::new();
             let checkpoint = team.now();
             let request = team.request(&checkpoint);
+            let store = &team.repo.store;
             let asked = Cell::new(0);
-            // At the last moment that anything can still change.
-            let run = |at: usize| {
-                asked.set(0);
-                let stop = || {
-                    asked.set(asked.get() + 1);
-                    if asked.get() == at && change == "key" {
-                        let end = team.membership(&team.key, "maintainer", Some("u"));
-                        team.repo.store.put(&end).unwrap();
-                    } else if asked.get() == at {
-                        team.repo.store.set_ref("head:main", &checkpoint).unwrap();
+            let stop = || {
+                asked.set(asked.get() + 1);
+                // The last time is after everything was read again, and the one before that is
+                // while the checkpoint is judged.
+                if asked.get() == usual - 1 {
+                    match change {
+                        "key" => {
+                            let end = team.membership(&team.key, "maintainer", Some("u"));
+                            store.put(&end).unwrap();
+                        }
+                        "head" => store.set_ref("head:main", &checkpoint).unwrap(),
+                        _ => {
+                            let rules = json!({ "type": "protection", "view": "main",
+                                "requiredChecks": [], "requiredApprovals": 1,
+                                "requireOwnerApproval": false, "allowForcePush": false,
+                                "finalizeRole": "maintainer", "requireSignedOps": false,
+                                "requireUpToDate": true, "createdAt": "t" });
+                            let rules = store.put(&rules.into()).unwrap();
+                            store.set_ref("protection:main", &rules).unwrap();
+                        }
                     }
-                    false
-                };
-                team.repo.finalize(&request, &stop).unwrap().unwrap()
+                }
+                false
             };
-            let answer = run(2);
-            let expected = match change {
-                "key" => (422, json!("role")),
-                _ => (409, json!("head_moved")),
-            };
-            assert_eq!(told(&answer), expected);
+            let answer = team.repo.finalize(&request, &stop).unwrap().unwrap();
+            assert_eq!(told(&answer), expected, "{change}");
             assert_eq!(team.head().is_some(), change == "head");
+            // It was judged, and then once more.
+            assert!(asked.get() >= usual, "{change}: {} {usual}", asked.get());
         }
     }
 

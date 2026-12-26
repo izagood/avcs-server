@@ -147,6 +147,7 @@ answers are those of the Node server (avcs docs/26). What differs:
 | | Node server | This server |
 |---|---|---|
 | Who may, in a view without a protection | everybody who may write | a maintainer |
+| A root key, and a repository without members | like everybody | 422 `role`: a root key has no role of its own. Let the root appoint a maintainer, which may be the root itself |
 | `sig`, the signature of `by` over `finalize:<view>:<newCheckpoint>:<parentHead>` | sent by clients, not checked | checked |
 | Required checks | what the checkpoint says of itself | the evidence that is stored |
 | Approvals | of every reviewer | not those of who wrote what is new |
