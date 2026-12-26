@@ -1569,9 +1569,9 @@ fn a_batch_of_too_many_stores_none_of_them() {
     let data = TempDir::new().unwrap();
     let s = start(&data);
     let a = s.enlist("human:a", "proposer");
-    let blobs = (0..501).map(|n| json!({ "type": "blob", "data": "", "encoding": n.to_string() }));
-    let mut blobs: Vec<_> = blobs.collect();
-    let have = || s.get("/have").body["oids"].as_array().unwrap().len();
+    let blob = |n| json!({ "type": "blob", "data": format!("{n:04}"), "encoding": "base64" });
+    let mut blobs: Vec<_> = (0..501).map(blob).collect();
+    let have = || s.get("/have").body.as_array().unwrap().len();
     let before = have();
     let send = |objects: &[Json]| {
         let batch = json!({ "objects": objects });
