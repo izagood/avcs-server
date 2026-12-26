@@ -9,10 +9,10 @@
 //! - [`repo`]: one repository, as plain functions from request to [`Answer`](answer::Answer)
 //! - `errors`: what the log says of errors that come up again and again
 //! - `fold`: the state of a view, and what is kept of it
-//! - `refs`: for which names there is a ref
 //! - [`repos`]: all repositories under the data directory, and how they are opened
 //! - [`upkeep`]: packing, and what a revocation leaves behind
 //! - `usage`: how much each member takes up
+//! - `refs`: for which names there is a ref
 //! - [`places`], [`weight`], [`connection`]: what keeps one client from using up the server
 //! - [`http`]: the axum binding
 
