@@ -36,6 +36,9 @@ open mode.
 - The name of a new member (`actorId`) takes up to 128 bytes in JSON (`actorIdBytes`, 413) and has no
   control characters (400). In a batch, only that membership is refused. Members with another name stay,
   and a revocation may have any name.
+- A member has a ref `member:<actor>` if the name takes up to 202 bytes, with `/`, `%` and `\` as three each,
+  and contains neither NUL, `.tmp-` nor `.tmp.new-`. For any other name there is none, and the log says so.
+  Memberships and revocations count all the same: this server goes by them and not by the refs.
 - A signed revocation ends its key for good. To bring somebody back, give them a new key.
 - A revocation counts in the repository it was sent to. Send it to **every repository** where the key
   is a member.

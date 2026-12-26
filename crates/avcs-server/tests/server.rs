@@ -2345,6 +2345,237 @@ fn all_memberships_are_open_where_a_ref_points_at_an_unsigned_revocation() {
     }
 }
 
+/// Names of actors for which there is no ref.
+fn names_without_a_ref() -> [String; 5] {
+    [
+        "/".repeat(128),
+        "한".repeat(10) + &"/".repeat(98),
+        "human:a.tmp-1-2".into(),
+        "x".repeat(203),
+        "x".repeat(1000),
+    ]
+}
+
+/// Whether `key` counts for `who`. The name may be one that no header can have, so somebody else
+/// passes on what it signed.
+fn counts(s: &Server, by: (&str, &Keypair), who: &str, key: &Keypair) -> bool {
+    static NUMBER: AtomicU64 = AtomicU64::new(0);
+    let n = NUMBER.fetch_add(1, Ordering::Relaxed);
+    let new = signed(operation(who, n.try_into().unwrap()), "key", key);
+    s.post(by.0, by.1, "/objects", &new).status == 200
+}
+
+/// The members that have a ref.
+fn members_with_a_ref(s: &Server) -> Vec<String> {
+    let refs = s.get("/refs").body["refs"].as_object().unwrap().clone();
+    let names = refs.keys().filter_map(|name| name.strip_prefix("member:"));
+    names.map(str::to_owned).collect()
+}
+
+#[test]
+fn members_and_revocations_count_whether_or_not_there_is_a_ref() {
+    let data = TempDir::new().unwrap();
+    let mut s = start(&data);
+    let root = s.root.clone();
+    let send = |s: &Server, m: &Json| {
+        let r = s.post("root", &root, "/objects", m);
+        assert_eq!(r.status, 200, "{}", r.body);
+    };
+    let b = s.enlist("human:b", "proposer");
+    let counts = |s: &Server, who: &str, key: &Keypair| counts(s, ("human:b", &b), who, key);
+    // The longest that has one.
+    let longest = "/".repeat(67) + "x";
+    let last = s.enlist(&longest, "proposer");
+    let [slashes, wide, temporary, ..] = names_without_a_ref();
+    let without = [slashes, wide, temporary].map(|who| {
+        let [gone, key] = [(); 2].map(|()| s.enlist(&who, "proposer"));
+        send(&s, &revocation(&who, &gone, "proposer", &root));
+        (who, gone, key)
+    });
+    // By whatever name a key is revoked, it counts no more.
+    let others = ["한".repeat(68), "x".repeat(1000), "a\0b".into()].map(|who| {
+        let member = format!("human:{}", who.len());
+        let key = s.enlist(&member, "proposer");
+        assert!(counts(&s, &member, &key));
+        send(&s, &revocation(&who, &key, "proposer", &root));
+        (member, key)
+    });
+    let mut later = Vec::new();
+    for round in 0..3 {
+        assert!(counts(&s, "human:b", &b));
+        assert!(counts(&s, &longest, &last));
+        for (who, gone, key) in &without {
+            assert!(!counts(&s, who, gone) && counts(&s, who, key), "{who}");
+        }
+        for (who, key) in others.iter().chain(&later) {
+            assert!(!counts(&s, who, key), "{who}");
+        }
+        // Everybody else comes and goes as before.
+        let who = format!("human:later-{round}");
+        let key = s.enlist(&who, "proposer");
+        assert!(counts(&s, &who, &key));
+        send(&s, &revocation(&who, &key, "proposer", &root));
+        assert!(!counts(&s, &who, &key));
+        later.push((who, key));
+        let mut with: Vec<_> = others.iter().chain(&later).map(|(who, _)| who).collect();
+        let b = "human:b".to_owned();
+        with.extend([&b, &longest]);
+        with.sort();
+        assert_eq!(members_with_a_ref(&s).iter().collect::<Vec<_>>(), with);
+        drop(s);
+        s = start_as(data.path(), root.clone(), ReadAccess::Public);
+        assert_eq!(s_version(&s), false);
+    }
+    // A key that is the last one of such a member can be revoked, too.
+    for (who, _, key) in &without {
+        send(&s, &revocation(who, key, "proposer", &root));
+    }
+    for _ in 0..2 {
+        for (who, _, key) in &without {
+            assert!(!counts(&s, who, key));
+        }
+        drop(s);
+        s = start_as(data.path(), root.clone(), ReadAccess::Public);
+    }
+}
+
+#[test]
+fn members_without_a_ref_are_taken_over() {
+    for is_marked in [false, true] {
+        let data = TempDir::new().unwrap();
+        let [root, b] = [(); 2].map(|()| generate_keypair().unwrap());
+        let member = membership("human:b", &b, "admin", &root);
+        other_program(data.path(), &[member], false);
+        if is_marked {
+            adopt(&data, &root, "acme/web", json!({})).unwrap();
+        }
+        let store = ObjectStore::new(data.path().join("acme/web"));
+        let members = names_without_a_ref().map(|who| {
+            let [gone, key] = [(); 2].map(|()| generate_keypair().unwrap());
+            let new = membership(&who, &key, "proposer", &root);
+            for m in [
+                membership(&who, &gone, "admin", &root),
+                revocation(&who, &gone, "admin", &root),
+                new.clone(),
+            ] {
+                store.put(&m.into()).unwrap();
+            }
+            (who, gone, key, oid(&new))
+        });
+        if !is_marked {
+            let doubt = unsigned(revocation(&"z".repeat(1000), &b, "admin", &root));
+            store.put(&doubt.clone().into()).unwrap();
+            // As for any member whom no ref names.
+            let why = adopt(&data, &root, "acme/web", json!({})).unwrap_err();
+            assert!(members.iter().all(|m| why.contains(&m.3)), "{why}");
+            assert!(why.contains(&oid(&doubt)), "{why}");
+            assert!(!why.contains(&"x".repeat(129)) && !why.contains(&"z".repeat(129)));
+            let oids: Vec<_> = members.iter().map(|m| &m.3).collect();
+            adopt(
+                &data,
+                &root,
+                "acme/web",
+                json!({ "count": oids, "ignore": [oid(&doubt)] }),
+            )
+            .unwrap();
+        }
+        for _ in 0..2 {
+            let s = start_as(data.path(), root.clone(), ReadAccess::Public);
+            for (who, gone, key, _) in &members {
+                let counts = |key| counts(&s, ("human:b", &b), who, key);
+                assert!(!counts(gone) && counts(key), "{who}");
+            }
+            assert_eq!(members_with_a_ref(&s), ["human:b"]);
+        }
+    }
+}
+
+#[test]
+fn a_ref_that_this_server_would_not_write_is_read_and_removed_once_it_is_wrong() {
+    let data = TempDir::new().unwrap();
+    let [root, a, other] = [(); 3].map(|()| generate_keypair().unwrap());
+    // Its file has the longest name that there can be.
+    let who = "x".repeat(248);
+    let repo = data.path().join("acme/web");
+    let file = repo.join(format!(".avcs/refs/member:{who}"));
+    let store = ObjectStore::new(&repo);
+    store.init().unwrap();
+    let member = membership(&who, &a, "admin", &root);
+    let put = |m: &Json| {
+        store.put(&m.clone().into()).unwrap();
+        fs::write(&file, oid(m)).unwrap();
+    };
+    put(&member);
+    // It names the one that counts, so nothing is left to decide.
+    adopt(&data, &root, "acme/web", json!({})).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), oid(&member));
+
+    // As with any ref, a revocation that no root signed opens the question again.
+    let ended = unsigned(revocation(&who, &a, "admin", &root));
+    put(&ended);
+    let why = adopt(&data, &root, "acme/web", json!({})).unwrap_err();
+    assert!(why.contains(&oid(&member)) && why.contains(&oid(&ended)));
+    let store = [
+        revocation(&who, &a, "admin", &root),
+        membership(&who, &other, "proposer", &root),
+    ];
+    adopt(&data, &root, "acme/web", json!({ "store": store })).unwrap();
+    assert!(!file.exists());
+    let s = start_as(data.path(), root.clone(), ReadAccess::Public);
+    let write = |key: &Keypair| s.post(&who, key, "/objects", &intent("x")).status;
+    assert_eq!((write(&a), write(&other)), (401, 200));
+}
+
+#[test]
+fn the_log_tells_whom_no_ref_is_kept_for_and_which_ref_is_missing() {
+    let data = TempDir::new().unwrap();
+    let root = generate_keypair().unwrap();
+    let (s, mut child, log) = start_apart(data.path(), &root);
+    let b = s.enlist("human:b", "proposer");
+    s.enlist("human:c", "proposer");
+    let long = "/".repeat(128);
+    s.enlist(&long, "proposer");
+    let ended = revocation(
+        &format!("\u{1b}[2J\n{}", "y".repeat(1000)),
+        &b,
+        "proposer",
+        &root,
+    );
+    for _ in 0..2 {
+        assert_eq!(s.post("root", &root, "/objects", &ended).status, 200);
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let lines = |log: &Path, what: &str| {
+        let log = fs::read_to_string(log).unwrap();
+        assert!(!log.contains('\u{1b}'), "{log}");
+        assert!(log.lines().all(|l| l.len() < 1000), "{log}");
+        log.matches(what).count()
+    };
+    let shown = [
+        format!("no ref is kept for the name \"{long}\" of 128 bytes. membership_"),
+        format!(
+            "no ref is kept for the name \"\\u{{1b}}[2J\\n{}\"… of 1005 bytes. {}",
+            "y".repeat(123),
+            oid(&ended)
+        ),
+    ];
+    // Once for each, though the second one was sent twice.
+    assert_eq!(shown.each_ref().map(|line| lines(&log, line)), [1, 1]);
+    assert_eq!(lines(&log, "warning"), 2);
+
+    fs::remove_file(data.path().join("acme/web/.avcs/refs/member:human:c")).unwrap();
+    for missing in [1, 0] {
+        let (_s, mut child, log) = start_apart(data.path(), &root);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(shown.each_ref().map(|line| lines(&log, line)), [1, 1]);
+        let points = "the ref member:<actor> of \"human:c\" points at nothing";
+        assert_eq!(lines(&log, points), missing);
+        assert_eq!(lines(&log, "points at"), missing);
+    }
+}
+
 #[test]
 fn a_ref_that_another_program_changed_is_told_once() {
     let data = TempDir::new().unwrap();

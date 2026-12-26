@@ -9,6 +9,7 @@
 //! - [`repo`]: one repository, as plain functions from request to [`Answer`](answer::Answer)
 //! - `errors`: what the log says of errors that come up again and again
 //! - `fold`: the state of a view, and what is kept of it
+//! - `refs`: for which names there is a ref
 //! - [`repos`]: all repositories under the data directory, and how they are opened
 //! - [`upkeep`]: packing, and what a revocation leaves behind
 //! - `usage`: how much each member takes up
@@ -27,6 +28,7 @@ pub mod limits;
 pub mod line;
 pub mod members;
 pub mod places;
+mod refs;
 pub mod repo;
 pub mod repos;
 pub mod upkeep;
@@ -40,6 +42,14 @@ pub(crate) fn json_bytes(c: char) -> usize {
         '\0'..' ' => 6,
         c => c.len_utf8(),
     }
+}
+
+/// The name of an actor for the log, with escapes, so that it cannot pass for another one or for a
+/// line of the log. Of a long one the start.
+pub(crate) fn shown(actor: &str) -> String {
+    let start: String = actor.chars().take(limits::ACTOR_ID_BYTES).collect();
+    let more = if start.len() < actor.len() { "…" } else { "" };
+    format!("{start:?}{more}")
 }
 
 /// Write the first few of `lines` to the log, and how many more there are: others may have sent
