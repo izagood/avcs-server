@@ -25,6 +25,7 @@ use tokio::sync::watch;
 use crate::answer::{Answer, UNUSABLE};
 use crate::auth::{Credential, Nonces, Signed, Spent};
 use crate::errors::Failure;
+use crate::integrate::Integrations;
 use crate::limits::{
     BATCH_OBJECTS, BODY_MEMORY, FETCH_BYTES, FETCH_OIDS, LANDED_NAME_BYTES, LANDED_NAMES,
     LANDED_TOTAL, MEMBERSHIPS, OPERATION_DEPS, OTHER_COPIES, OTHER_COPIES_PER_MINUTE, PATH_BYTES,
@@ -186,6 +187,7 @@ pub struct Repo {
     pub(crate) members: Mutex<Watched>,
     /// When each account last sent objects that are stored with another signature.
     copies: Mutex<HashMap<String, VecDeque<Instant>>>,
+    pub(crate) integrations: Mutex<Integrations>,
     unapplied: Mutex<Unapplied>,
     unsettled: Mutex<Unsettled>,
     pub(crate) usage: Mutex<Usage>,
@@ -221,6 +223,7 @@ impl Repo {
             decided,
             members: Mutex::default(),
             copies: Mutex::default(),
+            integrations: Mutex::default(),
             unapplied: Mutex::default(),
             unsettled: Mutex::default(),
             usage: Mutex::default(),
@@ -696,7 +699,7 @@ impl Repo {
         })
     }
 
-    fn find(&self, oid: &str) -> Result<Option<Value>, StoreError> {
+    pub(crate) fn find(&self, oid: &str) -> Result<Option<Value>, StoreError> {
         if !self.has(oid)? {
             return Ok(None);
         }
@@ -1318,7 +1321,7 @@ fn list(oids: &[String]) -> String {
 }
 
 /// An object as JSON.
-fn text(object: &Value) -> Result<String, Answer> {
+pub(crate) fn text(object: &Value) -> Result<String, Answer> {
     canonicalize(object)
         .map_err(|e| Answer::fault(500, UNUSABLE, format!("a stored object is no JSON: {e}")))
 }

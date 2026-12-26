@@ -4957,3 +4957,254 @@ fn a_checkpoint_is_judged_by_its_own_history() {
     let r = finalize(&own);
     assert_eq!((r.status, head()), (200, json!(own)), "{}", r.body);
 }
+
+/// The body that the reference client sends.
+fn integrating(who: &str, key: &Keypair, view: &str, cp: &str, ticket: Option<&str>) -> Json {
+    let message = format!("integrate:{view}:{cp}:{}", ticket.unwrap_or(""));
+    let sig = sign_message(&key.private_key, &message).unwrap();
+    let mut body = json!({ "view": view, "checkpoint": cp, "by": who,
+        "sig": { "keyId": who, "alg": "ed25519", "sig": sig } });
+    if let Some(ticket) = ticket {
+        body["ticketId"] = ticket.into();
+    }
+    body
+}
+
+/// Checkpoints that each write one of `paths` alone, though all of them are stored.
+fn apart(s: &Server, m: &Keypair, paths: &[&str]) -> Vec<String> {
+    let intent = whole_intent("human:m");
+    let blob = encoded("x\n");
+    // What such a checkpoint is like, from a repository that has nothing else.
+    let tree = |path: &str| {
+        let data = TempDir::new().unwrap();
+        let alone = start(&data);
+        let key = alone.enlist("human:m", "maintainer");
+        for o in [&blob, &intent, &file("human:m", &key, path, &blob, &intent)] {
+            stored(&alone, &key, o);
+        }
+        alone.get("/reduced").body["treeHash"].clone()
+    };
+    stored(s, m, &blob);
+    stored(s, m, &intent);
+    let one = |path: &&str| {
+        let op = stored(s, m, &file("human:m", m, path, &blob, &intent));
+        stored(s, m, &checkpoint_of(&[op], &tree(path)))
+    };
+    paths.iter().map(one).collect()
+}
+
+fn records(s: &Server) -> usize {
+    let have = s.get("/have").body;
+    let have = have.as_array().unwrap().iter().filter_map(Json::as_str);
+    have.filter(|oid| oid.starts_with("integration_")).count()
+}
+
+#[test]
+fn a_maintainer_integrates_beside_the_head() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let m = s.enlist("human:m", "maintainer");
+    assert_eq!(s.get("/version").body["integrate"], true);
+    let cps = apart(&s, &m, &["a.txt", "b.txt"]);
+    let post = |body: &Json| s.post("human:m", &m, "/integrate", body);
+    let head = || s.get("/refs").body["refs"]["head:main"].clone();
+
+    let r = post(&integrating("human:m", &m, "main", &cps[0], None));
+    assert_eq!((r.status, &r.body["verdict"]), (200, &json!("advanced")));
+    assert_eq!((&r.body["head"], head()), (&json!(cps[0]), json!(cps[0])));
+    let cursor = s.get("/sync").body["cursor"].clone();
+    let r = post(&integrating("human:m", &m, "main", &cps[1], Some("t-1")));
+    assert_eq!((r.status, &r.body["head"]), (200, &head()));
+    assert_ne!(head(), json!(cps[1]));
+    let made = head();
+    let joined = s.get(&format!("/objects/{}", made.as_str().unwrap())).body;
+    assert_eq!(joined["headOps"].as_array().unwrap().len(), 2);
+    assert_eq!(s.get("/reduced").body["treeHash"], joined["treeHash"]);
+    // Whoever waits is told of the head and of the record.
+    let told = s.get(&format!("/events?since={cursor}&timeoutMs=10"));
+    assert_eq!(told.body["refs"]["head:main"], made);
+    assert!(
+        told.body["oids"]
+            .as_array()
+            .unwrap()
+            .contains(&r.body["integration"])
+    );
+
+    let ticket = s.get("/integrations/t-1?view=main").body;
+    assert_eq!(ticket["oid"], r.body["integration"]);
+    assert_eq!(
+        (&ticket["verdict"], &ticket["resultCheckpoint"]),
+        (&json!("advanced"), &made)
+    );
+    assert_eq!(ticket["submittedCheckpoint"], cps[1]);
+    assert_eq!(s.get("/integrations/t%2D1").body, ticket);
+    let absent = s.get("/integrations/t-1?view=other");
+    assert_eq!(
+        (absent.status, &absent.body["ticketId"]),
+        (404, &json!("t-1"))
+    );
+    assert_eq!(s.get("/integrations/t-2").status, 404);
+    assert_eq!(s.get("/integrations/").status, 404);
+
+    // Again it is the same, and not for another checkpoint.
+    let again = post(&integrating("human:m", &m, "main", &cps[1], Some("t-1")));
+    assert_eq!((again.status, &again.body), (200, &r.body));
+    let other = post(&integrating("human:m", &m, "main", &cps[0], Some("t-1")));
+    assert_eq!(
+        (other.status, &other.body["code"]),
+        (422, &json!("ticket_used"))
+    );
+    assert_eq!(other.body["verdict"], "rejected");
+    assert_eq!(other.body.get("head"), None);
+    assert_eq!((head(), records(&s)), (made, 2));
+}
+
+#[test]
+fn what_cannot_be_integrated_changes_nothing() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let m = s.enlist("human:m", "maintainer");
+    let a = s.enlist("human:a", "reviewer");
+    let reader = s.enlist("human:r", "reader");
+    let cp = checkpoint_with(&s, "human:m", &m, "a.txt");
+    let post = |body: &Json| s.post("human:m", &m, "/integrate", body);
+    let good = integrating("human:m", &m, "main", &cp, None);
+    let before = s.get("/refs").body;
+
+    for name in ["dryRun", "dry_run"] {
+        for value in [json!(true), json!("true"), json!(1)] {
+            let mut dry = good.clone();
+            dry[name] = value;
+            let r = post(&dry);
+            assert_eq!((r.status, &r.body["code"]), (422, &json!("dry_run")));
+            assert_eq!(r.body["verdict"], "rejected");
+        }
+    }
+    for who in [("human:a", &a), ("human:m", &a)] {
+        let r = post(&integrating(who.0, who.1, "main", &cp, None));
+        assert_eq!((r.status, &r.body["code"]), (422, &json!("role")));
+    }
+    let mut unsigned = good.clone();
+    unsigned.as_object_mut().unwrap().remove("sig");
+    assert_eq!(post(&unsigned).body["code"], "role");
+    for view in ["", "other", "a/../b", "main:x"] {
+        let r = post(&integrating("human:m", &m, view, &cp, None));
+        assert_eq!((r.status, &r.body["code"]), (422, &json!("no_such_view")));
+    }
+    let absent = format!("checkpoint_{}", "0".repeat(32));
+    for cp in [&absent, "x", "../../x", ""] {
+        let r = post(&integrating("human:m", &m, "main", cp, None));
+        assert_eq!((r.status, &r.body["code"]), (422, &json!("missing_object")));
+    }
+    for ticket in ["a:b", "a/b", "a b", &"x".repeat(129)] {
+        let r = post(&integrating("human:m", &m, "main", &cp, Some(ticket)));
+        assert_eq!(r.status, 400, "{ticket}");
+    }
+    for body in [
+        json!({}),
+        json!([]),
+        json!({ "view": "main", "checkpoint": cp, "by": 1 }),
+    ] {
+        assert_eq!(post(&body).status, 400, "{body}");
+    }
+    assert_eq!(s.post("human:r", &reader, "/integrate", &good).status, 403);
+    let to = format!("{REPO}/integrate");
+    assert_eq!(s.send("POST", &to, None, &good.to_string()).status, 401);
+    assert_eq!(s.send("GET", &to, None, "").status, 404);
+    let body = good.to_string();
+    let auth = credential("root", &s.root, "POST", "/acme/new", "/integrate", &body);
+    let r = s.send("POST", "/acme/new/integrate", Some(&auth), &body);
+    assert_eq!((r.status, &r.body["code"]), (422, &json!("missing_object")));
+    assert!(!data.path().join("acme/new").exists());
+    assert_eq!((s.get("/refs").body, records(&s)), (before, 0));
+    let mut off = good.clone();
+    off["dryRun"] = false.into();
+    assert_eq!(post(&off).status, 200);
+}
+
+#[test]
+fn a_ticket_is_for_those_who_may_read() {
+    let data = TempDir::new().unwrap();
+    let s = start_as(
+        data.path(),
+        generate_keypair().unwrap(),
+        ReadAccess::Members,
+    );
+    let m = s.enlist("human:m", "maintainer");
+    let r = s.enlist("human:r", "reader");
+    let path = "/integrations/t-1";
+    assert_eq!(s.get(path).status, 401);
+    let as_member = |key: &Keypair| {
+        let auth = credential("human:r", key, "GET", REPO, path, "");
+        s.send("GET", &format!("{REPO}{path}"), Some(&auth), "")
+            .status
+    };
+    assert_eq!(as_member(&m), 401);
+    assert_eq!(as_member(&r), 404);
+}
+
+#[test]
+fn many_at_once_lose_nothing() {
+    let data = TempDir::new().unwrap();
+    let s = start(&data);
+    let names: Vec<String> = (0..4).map(|n| format!("human:{n}")).collect();
+    let keys: Vec<_> = names
+        .iter()
+        .map(|who| s.enlist(who, "maintainer"))
+        .collect();
+    let m = s.enlist("human:m", "maintainer");
+    let cps = apart(&s, &m, &["0.txt", "1.txt", "2.txt", "3.txt"]);
+    thread::scope(|scope| {
+        for ((who, key), cp) in names.iter().zip(&keys).zip(&cps) {
+            let s = &s;
+            scope.spawn(move || {
+                // The body is the same each time, as when a client tries again.
+                let body = integrating(who, key, "main", cp, None);
+                let start = Instant::now();
+                loop {
+                    let r = s.post(who, key, "/integrate", &body);
+                    if r.status == 200 {
+                        break;
+                    }
+                    assert_eq!((r.status, &r.body["code"]), (503, &json!("busy")));
+                    assert!(start.elapsed() < Duration::from_secs(60));
+                    thread::sleep(Duration::from_millis(50));
+                }
+            });
+        }
+        // Somebody finalizes meanwhile, and gets it or is told that the head moved.
+        let (s, m, cps) = (&s, &m, &cps);
+        scope.spawn(move || {
+            for _ in 0..10 {
+                let head = s.get("/refs").body["refs"]["head:main"].clone();
+                let parent = head.as_str();
+                let body = finalizing("human:m", m, "main", parent.unwrap_or(&cps[0]), parent);
+                let r = s.post("human:m", m, "/finalize", &body);
+                assert!([200, 409, 503].contains(&r.status), "{}", r.body);
+            }
+        });
+    });
+    let refs = s.get("/refs").body["refs"].clone();
+    let head = refs["head:main"].as_str().unwrap();
+    let head = s.get(&format!("/objects/{head}")).body;
+    assert_eq!(head["headOps"].as_array().unwrap().len(), 4);
+    let tree = s.get("/reduced").body;
+    assert_eq!(tree["treeHash"], head["treeHash"]);
+    assert_eq!(tree["tree"].as_object().unwrap().len(), 4);
+    // Each has its record, and the last of them made the head.
+    let results: Vec<_> = refs
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(name, _)| name.starts_with("integration:main:"))
+        .map(|(_, oid)| s.get(&format!("/objects/{}", oid.as_str().unwrap())).body)
+        .collect();
+    assert_eq!((results.len(), records(&s)), (4, 4));
+    assert!(results.iter().all(|r| r["verdict"] == "advanced"));
+    let made = |r: &Json| {
+        r.get("resultCheckpoint")
+            .unwrap_or(&r["submittedCheckpoint"])
+            .clone()
+    };
+    assert!(results.iter().any(|r| made(r) == refs["head:main"]));
+}

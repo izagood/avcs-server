@@ -51,30 +51,85 @@ impl Request {
     }
 }
 
-/// The head is what it was. The `code` is for programs.
-pub(crate) fn refused(status: u16, code: &str, reason: &str) -> Answer {
-    Answer {
-        status,
-        ..Answer::ok(json!({ "finalized": false, "reason": reason, "code": code }))
+/// What somebody asks to be done with the head of a view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Act {
+    Finalize,
+    Integrate,
+}
+
+impl Act {
+    /// The head is what it was. The `code` is for programs.
+    pub fn refused(self, status: u16, code: &str, reason: &str) -> Answer {
+        self.refusal(status, json!({ "reason": reason, "code": code }))
     }
-}
 
-/// The same request may be fine later.
-pub(crate) fn later(code: &str, reason: &str, wait: Duration) -> Answer {
-    Answer {
-        retry_after: Some(wait.as_secs().max(1)),
-        ..refused(503, code, reason)
+    /// The same with a `body` that tells why.
+    pub fn refusal(self, status: u16, mut body: Json) -> Answer {
+        match self {
+            Self::Finalize => body["finalized"] = false.into(),
+            Self::Integrate => body["verdict"] = "rejected".into(),
+        }
+        Answer {
+            status,
+            ..Answer::ok(body)
+        }
     }
-}
 
-pub(crate) fn stopped(wait: Duration) -> Answer {
-    later("stopped", "finalizing this view takes too long", wait)
-}
+    /// The same request may be fine later.
+    pub fn later(self, code: &str, reason: &str, wait: Duration) -> Answer {
+        Answer {
+            retry_after: Some(wait.as_secs().max(1)),
+            ..self.refused(503, code, reason)
+        }
+    }
 
-/// There is no such checkpoint, or something that it needs is not here.
-pub(crate) fn missing() -> Answer {
-    let reason = "the checkpoint, or something that it needs, is not here";
-    refused(422, "missing_object", reason)
+    pub fn stopped(self, wait: Duration) -> Answer {
+        let reason = match self {
+            Self::Finalize => "finalizing this view takes too long",
+            Self::Integrate => "integrating into this view takes too long",
+        };
+        self.later("stopped", reason, wait)
+    }
+
+    /// There is no such checkpoint, or something that it needs is not here.
+    pub fn missing(self) -> Answer {
+        let reason = "the checkpoint, or something that it needs, is not here";
+        self.refused(422, "missing_object", reason)
+    }
+
+    /// Why there is no verdict. Whom it is about is not told, nor any path.
+    pub fn failed(self, e: RepoError) -> Answer {
+        if let Some(limit) = e.limit() {
+            let done = match self {
+                Self::Finalize => "finalized",
+                Self::Integrate => "integrated into",
+            };
+            let (limit, max) = (limit.name(), limit.max());
+            let reason = format!("this view is too large to be {done} here: {limit} exceeds {max}");
+            return self.refused(422, "too_much", &reason);
+        }
+        match e {
+            RepoError::Content { source, .. } => self.failed(*source),
+            RepoError::NoSuchView(_) => self.refused(422, "no_such_view", "there is no such view"),
+            RepoError::LockLost(_)
+            | RepoError::Unsettled
+            | RepoError::Store(StoreError::LockTimeout(_)) => {
+                self.later("busy", "the repository is busy", Duration::from_secs(5))
+            }
+            RepoError::Store(StoreError::NotFound(_) | StoreError::InvalidOid(_))
+            | RepoError::Incomplete(_) => self.missing(),
+            RepoError::Store(e) => e.into(),
+            RepoError::NoRoot
+            | RepoError::Malformed { .. }
+            | RepoError::Mismatch(_)
+            | RepoError::Reduce(_)
+            | RepoError::TooMuch { .. }
+            | RepoError::TooMuchSettled { .. } => {
+                self.refused(422, "malformed", "an object that this needs cannot be used")
+            }
+        }
+    }
 }
 
 fn first<T>(all: &Listed<T>, tell: impl Fn(&T) -> Json) -> Json {
@@ -88,9 +143,12 @@ fn answer(refusal: &Refusal) -> Answer {
         Refusal::HeadMoved { .. } => 409,
         _ => 422,
     };
-    let mut body = json!({
-        "finalized": false, "reason": refusal.to_string(), "code": refusal.code(),
-    });
+    Act::Finalize.refusal(status, explain(refusal))
+}
+
+/// Why, for people and for programs.
+pub(crate) fn explain(refusal: &Refusal) -> Json {
+    let mut body = json!({ "reason": refusal.to_string(), "code": refusal.code() });
     // What the reason only counts.
     match refusal {
         Refusal::Missing(oids)
@@ -114,39 +172,7 @@ fn answer(refusal: &Refusal) -> Answer {
         }
         _ => {}
     }
-    Answer {
-        status,
-        ..Answer::ok(body)
-    }
-}
-
-/// Why there is no verdict. Whom it is about is not told, nor any path.
-fn failed(e: RepoError) -> Answer {
-    if let Some(limit) = e.limit() {
-        let (limit, max) = (limit.name(), limit.max());
-        let reason = format!("this view is too large to be finalized here: {limit} exceeds {max}");
-        return refused(422, "too_much", &reason);
-    }
-    match e {
-        RepoError::Content { source, .. } => failed(*source),
-        RepoError::NoSuchView(_) => refused(422, "no_such_view", "there is no such view"),
-        RepoError::LockLost(_)
-        | RepoError::Unsettled
-        | RepoError::Store(StoreError::LockTimeout(_)) => {
-            later("busy", "the repository is busy", Duration::from_secs(5))
-        }
-        RepoError::Store(StoreError::NotFound(_) | StoreError::InvalidOid(_))
-        | RepoError::Incomplete(_) => missing(),
-        RepoError::Store(e) => e.into(),
-        RepoError::NoRoot
-        | RepoError::Malformed { .. }
-        | RepoError::Mismatch(_)
-        | RepoError::Reduce(_)
-        | RepoError::TooMuch { .. }
-        | RepoError::TooMuchSettled { .. } => {
-            refused(422, "malformed", "an object that this needs cannot be used")
-        }
-    }
+    body
 }
 
 /// What a request about the head of a view says of who makes it.
@@ -167,7 +193,7 @@ pub(crate) struct Claim<'a> {
 pub(crate) struct Lacking {
     rules: Option<Protection>,
     /// The least role that would do.
-    needs: RoleName,
+    pub needs: RoleName,
 }
 
 impl Repo {
@@ -219,7 +245,7 @@ impl Repo {
     /// `None` if whoever makes `claim` signed it with a key of the role that the view takes. This
     /// takes little, so it is for before a request waits for its turn. It decides nothing for good:
     /// what it goes by may change until then, and `avcs-repo` looks at all of it again.
-    pub(crate) fn lacking(&self, claim: &Claim) -> Result<Option<Lacking>, Answer> {
+    pub(crate) fn lacking(&self, act: Act, claim: &Claim) -> Result<Option<Lacking>, Answer> {
         let members = self.members()?;
         let signature = claim.signature.unwrap_or_default();
         let has = |least| {
@@ -236,9 +262,9 @@ impl Repo {
             return Ok(None);
         }
         if !self.has_view(claim.view)? {
-            return Err(failed(RepoError::NoSuchView(claim.view.to_owned())));
+            return Err(act.failed(RepoError::NoSuchView(claim.view.to_owned())));
         }
-        let rules = rules.map_err(failed)?;
+        let rules = rules.map_err(|e| act.failed(e))?;
         Ok(Some(Lacking { rules, needs }))
     }
 
@@ -252,7 +278,7 @@ impl Repo {
             message: &finalize_message(&request.view, &request.checkpoint, parent),
             signature: request.signature.as_deref(),
         };
-        let Some(Lacking { rules, needs }) = self.lacking(&claim)? else {
+        let Some(Lacking { rules, needs }) = self.lacking(Act::Finalize, &claim)? else {
             return Ok(());
         };
         let current = self.store.get_ref(&format!("head:{}", request.view))?;
@@ -266,6 +292,23 @@ impl Repo {
         }))
     }
 
+    /// Whether anything can be judged by what is stored, for this `view`.
+    pub(crate) fn ready(&self, act: Act, view: &str) -> Result<(), Answer> {
+        // The name goes into those of a lock and a ref, so it is not for whoever asks to make up.
+        if view != "main"
+            && !self
+                .store
+                .list_refs()?
+                .contains_key(&format!("view:{view}"))
+        {
+            return Err(act.failed(RepoError::NoSuchView(view.to_owned())));
+        }
+        // Whatever is gone would not be missed.
+        self.see_to_revocations()?;
+        self.see_to_packs()?;
+        Ok(())
+    }
+
     /// Finalize, until `stop` says that it takes too long: then there is no answer, and the head is
     /// what it was. Nobody is kept from writing meanwhile. What the verdict rests on is read again
     /// just before the head changes, and if it is not the same, it is judged anew.
@@ -277,18 +320,7 @@ impl Repo {
         let Request {
             view, checkpoint, ..
         } = request;
-        // The name goes into those of a lock and a ref, so it is not for whoever asks to make up.
-        if view != "main"
-            && !self
-                .store
-                .list_refs()?
-                .contains_key(&format!("view:{view}"))
-        {
-            return Err(failed(RepoError::NoSuchView(view.clone())));
-        }
-        // Whatever is gone would not be missed.
-        self.see_to_revocations()?;
-        self.see_to_packs()?;
+        self.ready(Act::Finalize, view)?;
         let asked = Finalize {
             view,
             checkpoint,
@@ -310,22 +342,22 @@ impl Repo {
             }
             Ok(Verdict::Refused(refusal)) => Ok(Some(answer(&refusal))),
             Err(e) if e.is_stopped() => Ok(None),
-            Err(e) => Err(failed(e)),
+            Err(e) => Err(Act::Finalize.failed(e)),
         }
     }
 }
 
-/// A repository, and the key of somebody who finalizes there.
+/// A repository, and the key of somebody who finalizes or integrates there.
 type Who = (String, String);
 
-/// Who finalizes now, and who has to wait because it took long the last time.
+/// Who finalizes or integrates now, and who has to wait because it took long the last time.
 #[derive(Debug, Default)]
 pub(crate) struct Attempts {
     /// `None` while it goes on.
     all: Arc<Mutex<HashMap<Who, Option<Instant>>>>,
 }
 
-/// Somebody finalizes, until this is dropped.
+/// Somebody finalizes or integrates, until this is dropped.
 #[derive(Debug)]
 pub(crate) struct Attempt {
     who: Who,
@@ -335,7 +367,7 @@ pub(crate) struct Attempt {
 
 impl Attempts {
     /// One at a time for each key and repository, and only after the pause that the last one takes.
-    pub fn begin(&self, repo: &str, key: String) -> Result<Attempt, Answer> {
+    pub fn begin(&self, act: Act, repo: &str, key: String) -> Result<Attempt, Answer> {
         let who = (repo.to_owned(), key);
         let now = Instant::now();
         let mut all = lock(&self.all);
@@ -343,9 +375,9 @@ impl Attempts {
         match all.get(&who) {
             Some(None) => {
                 let reason = "another request with this key is being worked on";
-                return Err(later("busy", reason, Duration::from_secs(5)));
+                return Err(act.later("busy", reason, Duration::from_secs(5)));
             }
-            Some(Some(until)) => return Err(stopped(*until - now)),
+            Some(Some(until)) => return Err(act.stopped(*until - now)),
             None => {}
         }
         all.insert(who.clone(), None);
@@ -380,7 +412,7 @@ impl Drop for Attempt {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::members::Decided;
     use avcs_core::identity::{Keypair, generate_keypair, sign_message};
@@ -388,7 +420,7 @@ mod tests {
     use avcs_store::ObjectStore;
     use std::cell::Cell;
 
-    fn signed(mut object: Json, who: &str, key: &Keypair) -> Value {
+    pub(crate) fn signed(mut object: Json, who: &str, key: &Keypair) -> Value {
         let fields: Value = object.clone().into();
         let kind = object["type"].as_str().unwrap();
         let oid = avcs_core::compute_oid(kind, fields.as_obj().unwrap()).unwrap();
@@ -398,15 +430,22 @@ mod tests {
     }
 
     /// A repository with a maintainer and a file.
-    struct Team {
-        repo: Repo,
-        root: Keypair,
-        key: Keypair,
+    pub(crate) struct Team {
+        pub repo: Repo,
+        pub root: Keypair,
+        pub key: Keypair,
         _dir: tempfile::TempDir,
     }
 
     impl Team {
-        fn new() -> Self {
+        pub fn new() -> Self {
+            let team = Self::empty();
+            team.write("a.txt");
+            team
+        }
+
+        /// A repository with a maintainer alone.
+        pub fn empty() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let [root, key] = [(); 2].map(|()| generate_keypair().unwrap());
             let roots = vec![PublicKey::from_pem(&root.public_key).unwrap()];
@@ -421,11 +460,10 @@ mod tests {
             };
             let member = team.membership(&team.key, "maintainer", None);
             team.repo.store.put(&member).unwrap();
-            team.write("a.txt");
             team
         }
 
-        fn membership(&self, key: &Keypair, role: &str, end: Option<&str>) -> Value {
+        pub fn membership(&self, key: &Keypair, role: &str, end: Option<&str>) -> Value {
             let mut m = json!({ "type": "membership", "actorId": "human:m", "role": role,
                 "publicKey": key.public_key, "issuedBy": "root", "createdAt": "t" });
             if let Some(end) = end {
@@ -434,7 +472,7 @@ mod tests {
             signed(m, "root", &self.root)
         }
 
-        fn write(&self, path: &str) {
+        pub fn write(&self, path: &str) {
             let blob = json!({ "type": "blob", "data": "eAo=", "encoding": "base64" });
             let blob = self.repo.store.put(&blob.into()).unwrap();
             let intent = json!({ "type": "intent", "title": "x", "owner": "human:m",
@@ -453,7 +491,7 @@ mod tests {
         }
 
         /// A checkpoint of `main` as it is.
-        fn now(&self) -> String {
+        pub fn now(&self) -> String {
             let fold = fold_view(&self.repo.store, "main", &FoldOptions::default()).unwrap();
             let r = fold.reduction;
             let cp = json!({ "type": "checkpoint", "viewOid": "v", "headOps": r.head_ops,
@@ -471,7 +509,7 @@ mod tests {
             Request::read(body.to_string().as_bytes()).unwrap()
         }
 
-        fn head(&self) -> Option<String> {
+        pub fn head(&self) -> Option<String> {
             self.repo.store.get_ref("head:main").unwrap()
         }
     }
@@ -718,14 +756,14 @@ mod tests {
             (absent().into(), (422, "missing_object"), false),
             (RepoError::Mismatch("x".into()), (422, "malformed"), false),
         ] {
-            let answer = failed(error);
+            let answer = Act::Finalize.failed(error);
             assert_eq!(told(&answer), (expected.0, json!(expected.1)));
             assert_eq!(answer.retry_after.is_some(), waits);
         }
         // Where it is does not concern the client.
         let source = std::io::Error::other("x");
         let path = "/some/where".into();
-        let answer = failed(StoreError::Io { path, source }.into());
+        let answer = Act::Finalize.failed(StoreError::Io { path, source }.into());
         assert_eq!(answer.status, 500);
         assert!(!String::from_utf8_lossy(&answer.body).contains("where"));
         assert!(answer.fault.is_some());
@@ -748,7 +786,7 @@ mod tests {
     #[test]
     fn each_key_waits_for_as_long_as_it_took() {
         let attempts = Attempts::default();
-        let begin = |repo: &str, key: &str| attempts.begin(repo, key.into());
+        let begin = |repo: &str, key: &str| attempts.begin(Act::Finalize, repo, key.into());
         let wait = |repo: &str, key: &str| begin(repo, key).unwrap_err().retry_after.unwrap();
         let mut one = begin("a", "k").unwrap();
         assert_eq!(wait("a", "k"), 5);
