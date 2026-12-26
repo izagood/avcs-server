@@ -97,9 +97,10 @@ docs/26 §6-4). Whoever may read may ask. What differs:
 | The first question | stores `view:main` | stores nothing |
 | Many concurrent edits of one file | all merged | only a few of each person, and the others are named in `setAside` |
 | Merging files takes too much | merged all the same | those that take the most are shown as they were finalized, and named in `unmerged` |
-| An answer of more than 64 MiB | sent | sent without the text of the conflicts, with `conflictTextOmitted: true`. If it still takes more, 422 |
+| An answer of more than 64 MiB | sent | sent without the text of the conflicts and with only the start of each `purpose`, `key`, `reason` and `file` in them (up to 64 characters and 128 bytes), with `conflictTextOmitted: true`. The `id` of a conflict and the `ops` of a file are whole and tell which it is. If it still takes more, also without the tree, with `treeOmitted: true`, and after that 422 |
 | `/reduced/blob` of a content that was redacted | what the redaction left in its place | 410 |
 | `/reduced/blob` of a content of about 48 MiB or more that needed no merge | sent | 422 with the oid of the stored `blob`, which `/objects` has in parts |
+| `/reduced/blob` of a content that needed no merge and takes more than 128 MiB to read, counting 16 KiB for each of its parts at least | sent | the same, with the limit `reduced_blob_read` |
 
 More fields tell what waits and why files may be missing, each `{ "count", "first": [...] }` with up to 100 entries.
 They are there only if there is something to tell, and the reference client passes them on:
@@ -153,7 +154,7 @@ answers are those of the Node server (avcs docs/26). What differs:
 | Approvals | of every reviewer | not those of who wrote what is new |
 | The tree and the history of the checkpoint | only operations may not be missing | the tree has to be the one that the operations give, and intents and contents have to be here, too |
 | A checkpoint that lacks something of the head | taken | 422 `rollback`, unless the protection allows to force |
-| A checkpoint with edits that are set aside, or with files that are not merged, because there would be too much to merge | merged all the same | 422 `unmerged` |
+| A checkpoint whose history has something that is left out, because there would be too much to merge | merged all the same | 422 `unmerged` |
 | A view that is not there | taken | 422 `no_such_view` |
 | `code`, and `objects` (`{ count, first }`, up to 100) | none | with every refusal, and with those that are about objects |
 | A checkpoint that is not there or is none | 500 | 422 |
@@ -164,7 +165,7 @@ answers are those of the Node server (avcs docs/26). What differs:
 | 409 | `head_moved` | The head is not `parentHead`. Make a new checkpoint. If the head is `newCheckpoint`, an earlier request was carried out |
 | 422 | `too_much` | The view is over a limit of `/reduced` |
 | 422 | `missing_object`, `malformed` | The checkpoint, or something that it needs, is not here or cannot be used |
-| 422 | `unmerged` | There would be too much to merge. `objects` are the edits that are set aside, and `files` (`{ count, first }`) the paths that are not merged. Choose or reject them with a decision |
+| 422 | `unmerged` | There would be too much to merge. `objects` are the edits of the checkpoint's history that are set aside, and `files` (`{ count, first }`) the paths that are not merged and where something of that history waits for a decision. What is not in the history does not matter here. Choose or reject them with a decision |
 | 422 | any other | The rules of the repository do not allow it. `reason` says why |
 | 503 | `busy` | Others are first, or the repository changes all the time. Send it again |
 | 503 | `stopped` | It took too long. The same key cannot finalize in this repository for five minutes. `/reduced` and other keys go on |
@@ -190,6 +191,7 @@ What one member signed in a repository has limits of its own, below those of `/r
 | `memberOperations` | 50,000 | Operations |
 | `memberOperationDeps` | 30,000,000 | Names in the `causalDeps` of all operations, each time |
 | `operationDeps` | 16,384 | Names in the `causalDeps` of one operation |
+| `pathBytes` | 4,096 | Bytes in a path of one operation, or in the `entityId` of its target |
 | `refusedContentBytes` | 16 MiB in one request | Lists of `chunks` that are looked into for operations that are then refused, each 4 KiB or more. After that, each member who signed operations of the request that name a content has an equal share of another 16 MiB, less what was looked into for theirs before. Send the rest again in another request |
 
 All keys of the member that count are added up. Over a limit, what is new and would count is refused with

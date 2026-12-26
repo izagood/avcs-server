@@ -13,7 +13,7 @@ use avcs_store::StoreError;
 use serde_json::{Value as Json, json};
 
 use crate::answer::Answer;
-use crate::limits::{FINALIZE_AGAIN, FINALIZE_LONG, FINALIZE_PATH, NOTICES};
+use crate::limits::{FINALIZE_AGAIN, FINALIZE_LONG, NOTICES, PATH_BYTES};
 use crate::repo::{Repo, lock, parse};
 
 /// The body of a request.
@@ -104,7 +104,7 @@ fn answer(refusal: &Refusal) -> Answer {
         Refusal::Unmerged { operations, files } => {
             body["objects"] = first(operations, |oid| json!(oid));
             // Whoever made a path chose its length. One that is too long is only counted.
-            let paths = files.first.iter().filter(|f| f.len() <= FINALIZE_PATH);
+            let paths = files.first.iter().filter(|f| f.len() <= PATH_BYTES);
             let paths: Vec<_> = paths.take(NOTICES).collect();
             body["files"] = json!({ "count": files.count, "first": paths });
         }
@@ -520,7 +520,7 @@ mod tests {
 
     #[test]
     fn what_is_not_merged_is_named() {
-        let long = "x".repeat(FINALIZE_PATH + 1);
+        let long = "x".repeat(PATH_BYTES + 1);
         let files = [long, "a.txt".into()].into_iter().collect();
         let operations = (0..NOTICES + 1).map(|n| n.to_string()).collect();
         let told = answer(&Refusal::Unmerged { operations, files });

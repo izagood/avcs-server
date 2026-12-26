@@ -3,6 +3,7 @@
 //! The reduction itself is the business of `avcs-repo`. Here is what one may cost, what is kept of
 //! it, and how it is told, in the form that the reference implementation has.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use avcs_core::{Value, base64, compute_oid, sha256_hex};
 use avcs_reducer::policy::MATERIALIZER_VERSION;
-use avcs_reducer::{Conflict, FileConflict, ReduceError, SynthBlob};
+use avcs_reducer::{Conflict, ConflictOption, FileConflict, ReduceError, SynthBlob};
 use avcs_repo::{Absent, Fold, FoldOptions, RepoError, fold_view_until};
 use avcs_store::StoreError;
 use axum::body::Bytes;
@@ -19,11 +20,12 @@ use serde_json::json;
 
 use crate::answer::Answer;
 use crate::limits::{
-    FOLD_AGAIN, FOLD_SPARE, FOLDS_KEPT_BYTES, FOLDS_WAITING, NOTICES, REDUCED_BLOB, REDUCED_BYTES,
-    REDUCED_TREE,
+    CONTENT_PART_LEAST, FOLD_AGAIN, FOLD_SPARE, FOLDS_KEPT_BYTES, FOLDS_WAITING, NOTICES,
+    REDUCED_BLOB, REDUCED_BLOB_READ, REDUCED_BYTES, REDUCED_TREE,
 };
 use crate::line::Line;
 use crate::repo::{Repo, lock};
+use crate::weight::footprint;
 
 /// Goes into every tag. To be changed when the same objects give another answer than before, as
 /// after an update of the crates that reduce them.
@@ -67,9 +69,10 @@ struct Body<'a> {
     tree_hash: &'a str,
     statuses: BTreeMap<&'a str, String>,
     head_ops: &'a [String],
-    conflicts: &'a [Conflict],
+    conflicts: Cow<'a, [Conflict]>,
     file_conflicts: FileConflicts<'a>,
-    /// Only if it is so: the conflicts are all there, without the lines that they are about.
+    /// Only if it is so: the conflicts are all there, without the lines that they are about, and
+    /// with the [`start`] of each `purpose`, `key`, `reason` and `file` only.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     conflict_text_omitted: bool,
     blocked_reasons: &'a BTreeMap<String, String>,
@@ -158,7 +161,7 @@ enum FileConflicts<'a> {
     Bare(Vec<BareConflict<'a>>),
 }
 
-/// A [`FileConflict`] without any text.
+/// A [`FileConflict`] without any text, and with the start of its path. `ops` tell which it is.
 #[derive(Serialize)]
 struct BareConflict<'a> {
     file: &'a str,
@@ -195,7 +198,7 @@ impl<'a> From<&'a FileConflict> for BareConflict<'a> {
             merged_start: r.merged_start,
         });
         Self {
-            file: &c.file,
+            file: start(&c.file),
             ops: &c.ops,
             regions: regions.collect(),
             atomic: c.atomic,
@@ -225,6 +228,42 @@ fn waiting(fold: &Fold) -> (usize, Vec<&String>) {
 /// The start of a name, of which whoever made it chose the length.
 fn short(name: &str) -> String {
     name.chars().take(64).collect()
+}
+
+/// The start of a text in a conflict: up to 64 characters that take up to 128 bytes in JSON.
+fn start(text: &str) -> &str {
+    let mut room = 128;
+    let end = text.char_indices().enumerate().find(|&(n, (_, c))| {
+        let size = match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            '\0'..' ' => 6,
+            c => c.len_utf8(),
+        };
+        let over = n == 64 || size > room;
+        room = room.saturating_sub(size);
+        over
+    });
+    end.map_or(text, |(_, (at, _))| &text[..at])
+}
+
+/// A conflict with no more than the start of each text in it. `id` tells which it is.
+fn without_text(conflict: &Conflict) -> Conflict {
+    let option = |o: &ConflictOption| ConflictOption {
+        op_oid: o.op_oid.clone(),
+        actor: o.actor.clone(),
+        purpose: start(&o.purpose).to_owned(),
+        evidence: o.evidence.clone(),
+        ..*o
+    };
+    Conflict {
+        id: conflict.id.clone(),
+        key: start(&conflict.key).to_owned(),
+        kind: conflict.kind,
+        options: conflict.options.iter().map(option).collect(),
+        recommended_op: conflict.recommended_op.clone(),
+        reason: start(&conflict.reason).to_owned(),
+        required_owners: conflict.required_owners.clone(),
+    }
 }
 
 /// Grows up to a size, and fails then.
@@ -282,7 +321,7 @@ impl Reduced {
             tree_hash: &r.tree_hash,
             statuses: statuses.map(|(k, v)| (&**k, v.to_string())).collect(),
             head_ops: &r.head_ops,
-            conflicts: &r.conflicts,
+            conflicts: Cow::Borrowed(&r.conflicts),
             file_conflicts: FileConflicts::Whole(&fold.file_conflicts),
             conflict_text_omitted: false,
             blocked_reasons: &r.blocked_reasons,
@@ -309,11 +348,17 @@ impl Reduced {
             written.ok().map(|()| text.bytes)
         };
         let mut text = write(&body);
-        if text.is_none() && !fold.file_conflicts.is_empty() {
+        if text.is_none() && !(fold.file_conflicts.is_empty() && r.conflicts.is_empty()) {
             // The state is worth more than the lines, which are in the contents of the edits, too.
             let bare = fold.file_conflicts.iter().map(BareConflict::from);
             body.file_conflicts = FileConflicts::Bare(bare.collect());
+            body.conflicts = r.conflicts.iter().map(without_text).collect();
             body.conflict_text_omitted = true;
+            text = write(&body);
+        }
+        if text.is_none() && has_room {
+            // As if it had too many entries: clients know what to do without it.
+            (body.tree, body.synth, body.tree_omitted) = (None, None, true);
             text = write(&body);
         }
         let text = text.ok_or_else(|| too_much("reduced_bytes", max as u64))?;
@@ -389,7 +434,7 @@ impl Reduced {
                 repo.read_content(blob, |part| {
                     text.push(part);
                     match text.size() > REDUCED_BLOB {
-                        true => Err(too_large(blob)),
+                        true => Err(too_large(blob, "reduced_blob", REDUCED_BLOB as u64)),
                         false => Ok(()),
                     }
                 })?;
@@ -529,9 +574,8 @@ fn too_much(limit: &str, max: u64) -> Answer {
     }
 }
 
-/// A content takes more than [`REDUCED_BLOB`]. It can still be had in the parts that `blob` names.
-fn too_large(blob: &str) -> Answer {
-    let (limit, max) = ("reduced_blob", REDUCED_BLOB);
+/// A content is over a limit. It can still be had in the parts that `blob` names.
+fn too_large(blob: &str, limit: &str, max: u64) -> Answer {
     let reason = format!("this content is too large to be sent whole: {limit} exceeds {max}");
     Answer {
         status: 422,
@@ -621,7 +665,8 @@ pub(crate) struct Outcome {
 
 impl Repo {
     /// Read the content that is stored as `oid`, and give it to `take` part by part. Fails if any
-    /// of it is not what was stored: nobody is to take what a redaction left for the content.
+    /// of it is not what was stored: nobody is to take what a redaction left for the content. Fails
+    /// also if that takes more than [`REDUCED_BLOB_READ`].
     fn read_content(
         &self,
         oid: &str,
@@ -638,12 +683,17 @@ impl Repo {
         };
         // Many parts may be the same, such as of a file that is empty for the most part.
         let mut last: Option<(&str, Vec<u8>)> = None;
+        let mut read = footprint(&whole);
         for part in parts {
             let part = part.as_str().ok_or_else(unusable)?;
             let content = match last.take() {
                 Some(same) if same.0 == part => same.1,
                 _ => {
                     let blob = self.sound_blob(part)?;
+                    read += footprint(&blob).max(CONTENT_PART_LEAST);
+                    if read > REDUCED_BLOB_READ {
+                        return Err(too_large(oid, "reduced_blob_read", REDUCED_BLOB_READ));
+                    }
                     // Nothing writes that, and no view is reduced with it.
                     if blob.get("chunked") == Some(&Value::Bool(true)) {
                         return Err(unusable());
@@ -1352,10 +1402,185 @@ mod tests {
         let tag = repo.tag("main").unwrap();
         let new = |max| Reduced::new("main", &tag, fold().unwrap(), max);
         let size = new(REDUCED_BYTES).unwrap().body.len();
-        assert!(new(size).is_ok());
-        let answer = new(size - 1).unwrap_err();
+        assert_eq!(new(size).unwrap().body.len(), size);
+        let least = new(size - 1).unwrap().body.len();
+        let answer = new(least - 1).unwrap_err();
         assert_eq!(answer.status, 422);
         assert_eq!(json(&answer)["limit"], "reduced_bytes");
+    }
+
+    #[test]
+    fn the_tree_is_left_out_if_there_is_no_room_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        for n in 0..20 {
+            write(&repo, &format!("{n}{}", "x".repeat(1000)), "put_file", &[]);
+        }
+        let fold = || fold_view_until(&repo.store, "main", &FoldOptions::default(), &|| false);
+        let tag = repo.tag("main").unwrap();
+        let new = |max| Reduced::new("main", &tag, fold().unwrap(), max);
+        let whole = json(&new(REDUCED_BYTES).unwrap().answer(None));
+        assert_eq!(whole["tree"].as_object().unwrap().len(), 20);
+        let mut told = json(&new(10_000).unwrap().answer(None));
+        assert_eq!(told["treeOmitted"], true);
+        // Nothing else is missing.
+        assert!(told.get("tree").is_none() && told.get("synth").is_none());
+        for field in ["tree", "synth", "treeOmitted"] {
+            told[field] = whole[field].clone();
+        }
+        assert_eq!(told, whole);
+    }
+
+    #[test]
+    fn what_operations_are_for_is_cut_short_if_there_is_no_room_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        for n in 0..2 {
+            let content = blob(&repo, &[b'a' + n]);
+            put(
+                &repo,
+                json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+                    "actor": { "kind": "human", "id": "human:a" },
+                    "target": { "entityKind": "file", "entityId": "f" },
+                    "body": { "kind": "put_file", "path": "f", "blobOid": content },
+                    "causalDeps": [], "declaredPurpose": "é".repeat(5000), "lamport": n,
+                    "createdAt": "t" }),
+            );
+        }
+        let fold = fold_view_until(&repo.store, "main", &FoldOptions::default(), &|| false);
+        let tag = repo.tag("main").unwrap();
+        let told = json(
+            &Reduced::new("main", &tag, fold.unwrap(), 5000)
+                .unwrap()
+                .answer(None),
+        );
+        assert_eq!(told["conflictTextOmitted"], true);
+        let options = told["conflicts"][0]["options"].as_array().unwrap();
+        assert_eq!(options.len(), 2);
+        assert!(options.iter().all(|o| o["purpose"] == "é".repeat(64)));
+    }
+
+    #[test]
+    fn the_start_of_a_text_has_a_size() {
+        for (text, chars) in [
+            ("", 0),
+            ("a", 64),
+            ("é", 64),
+            ("한", 42),
+            ("😀", 32),
+            ("\"", 64),
+            ("\n", 64),
+            ("\u{8}", 64),
+            ("\u{1}", 21),
+            ("\u{7f}", 64),
+        ] {
+            let cut = start(&text.repeat(100)).to_owned();
+            assert_eq!(cut, text.repeat(chars));
+            assert!(json!(cut).to_string().len() <= 128 + 2);
+            // What fits is left as it is.
+            assert_eq!(start(&cut), cut);
+        }
+    }
+
+    #[test]
+    fn conflicts_are_told_with_the_start_of_their_names_if_that_is_too_much() {
+        for fill in ["x", "\u{1}"] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = repo(dir.path());
+            let base = blob(&repo, b"1\n2");
+            let sides = ["a\n2", "b\n2"].map(|side| blob(&repo, side.as_bytes()));
+            for n in 0..20 {
+                let path = format!("{n:02}{}", fill.repeat(4094));
+                for (at, side) in sides.iter().enumerate() {
+                    edit(&repo, &path, at, &base, side);
+                }
+            }
+            let fold = || fold_view_until(&repo.store, "main", &FoldOptions::default(), &|| false);
+            let tag = repo.tag("main").unwrap();
+            let new = |max| Reduced::new("main", &tag, fold().unwrap(), max);
+            let whole = new(REDUCED_BYTES).unwrap();
+            let max = whole.body.len() / 2;
+            let whole = json(&whole.answer(None));
+            assert!(whole.get("conflictTextOmitted").is_none());
+            let answer = new(max).unwrap().answer(None);
+            assert_eq!(answer.status, 200);
+            let told = json(&answer);
+            assert_eq!(told["conflictTextOmitted"], true);
+            assert_eq!(told["treeOmitted"], false);
+
+            // All else is the same.
+            let mut expected = whole;
+            expected["conflictTextOmitted"] = true.into();
+            let cut = |text: &mut Json| *text = start(text.as_str().unwrap()).into();
+            let conflicts = expected["conflicts"].as_array_mut().unwrap();
+            assert_eq!(conflicts.len(), 20);
+            for conflict in conflicts {
+                cut(&mut conflict["key"]);
+                cut(&mut conflict["reason"]);
+            }
+            let files = expected["fileConflicts"].as_array_mut().unwrap();
+            assert_eq!(files.len(), 20);
+            for conflict in files {
+                cut(&mut conflict["file"]);
+                for region in conflict["regions"].as_array_mut().unwrap() {
+                    region.as_object_mut().unwrap().remove("base");
+                    for option in region["options"].as_array_mut().unwrap() {
+                        option.as_object_mut().unwrap().remove("text");
+                    }
+                }
+            }
+            assert_eq!(told, expected);
+        }
+    }
+
+    #[test]
+    fn a_content_is_read_up_to_a_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let limit = |oid: &str| {
+            let mut size = 0;
+            let done = repo.read_content(oid, |part| {
+                size += part.len();
+                Ok(())
+            });
+            done.map(|()| size).map_err(|answer| {
+                let told = json(&answer);
+                assert_eq!((answer.status, &told["code"]), (422, &json!("too_much")));
+                assert_eq!(
+                    (&told["blob"], &told["max"]),
+                    (&json!(oid), &json!(REDUCED_BLOB_READ))
+                );
+                told["limit"].clone()
+            })
+        };
+        // As clients make them: 48 MiB in parts of 64 KiB, all of them different.
+        let part = |n: usize| {
+            let mut bytes = vec![b'x'; 64 << 10];
+            bytes[..8].copy_from_slice(&n.to_le_bytes());
+            blob(&repo, &bytes)
+        };
+        let parts: Vec<_> = (0..768).map(part).collect();
+        let parts: Vec<_> = parts.iter().map(String::as_str).collect();
+        assert_eq!(limit(&whole(&repo, &parts)), Ok(48 << 20));
+        // Whatever a part has besides its data counts, and so does each part.
+        let over = Err(json!("reduced_blob_read"));
+        let heavy = |n: usize| {
+            put(
+                &repo,
+                json!({ "type": "blob", "data": "", "encoding": "base64", "n": n,
+                    "x": "x".repeat(7 << 20) }),
+            )
+        };
+        let heavy = [heavy(0), heavy(1)];
+        let light = [blob(&repo, b""), blob(&repo, b"x")];
+        for (two, fit, many) in [(&heavy, 18, 20), (&light, 8000, 8200)] {
+            let of = |n: usize| {
+                let parts: Vec<_> = (0..n).map(|i| two[i % 2].as_str()).collect();
+                limit(&whole(&repo, &parts))
+            };
+            assert!(of(fit).is_ok());
+            assert_eq!(of(many), over);
+        }
     }
 
     fn blob(repo: &Repo, content: &[u8]) -> String {
@@ -1563,6 +1788,8 @@ mod tests {
         // All else is the same.
         let mut expected = whole.clone();
         expected["conflictTextOmitted"] = true.into();
+        let reason = &mut expected["conflicts"][0]["reason"];
+        *reason = start(reason.as_str().unwrap()).into();
         let region = &mut expected["fileConflicts"][0]["regions"][0];
         assert_eq!(
             region.as_object_mut().unwrap().remove("base"),
@@ -1572,7 +1799,9 @@ mod tests {
             assert!(option.as_object_mut().unwrap().remove("text").is_some());
         }
         assert_eq!(bare, expected);
-        assert_eq!(new(bare_size - 1).unwrap_err().status, 422);
+        let least = new(bare_size - 1).unwrap();
+        assert_eq!(json(&least.answer(None))["treeOmitted"], true);
+        assert_eq!(new(least.body.len() - 1).unwrap_err().status, 422);
     }
 
     #[test]
@@ -1965,7 +2194,7 @@ mod tests {
         let pins: HashSet<_> = toml.lines().filter(|l| l.starts_with("avcs-")).collect();
         let revs = pins.iter().map(|l| l.split("rev = ").nth(1).unwrap());
         let revs: HashSet<_> = revs.collect();
-        let rev = "\"378c72b2917b888ec18a90491f584c94c94f348e\" }";
+        let rev = "\"a3ca2283ca4c1305ea0f1b55cb1b644112de4cee\" }";
         assert_eq!((pins.len(), revs, RULES), (5, [rev].into(), 6));
         // What `avcs-repo` counts for a name.
         assert_eq!(crate::limits::OPERATION_DEP_BYTES, 96);

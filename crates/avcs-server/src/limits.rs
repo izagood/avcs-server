@@ -139,6 +139,9 @@ pub const REDUCED_BYTES: usize = 64 * 1024 * 1024;
 /// much as one address may have on its way, so that there is room for all of it before it is made.
 pub const REDUCED_BLOB: usize = 64 * 1024 * 1024;
 const _: () = assert!(REDUCED_BLOB <= SENDING.address * 1024);
+/// Bytes that are read from the store for one such answer, with [`CONTENT_PART_LEAST`] for each part
+/// at least. The largest content that can be sent takes about half of it in parts of 64 KiB.
+pub const REDUCED_BLOB_READ: u64 = 128 * 1024 * 1024;
 /// Entries of each list in a `/reduced` that tells what may be missing.
 pub const NOTICES: usize = 100;
 /// How long a view may be reduced. The largest that there may be should take about 15
@@ -160,8 +163,6 @@ pub const FOLD_WAIT: Duration = Duration::from_secs(45);
 const _: () = assert!(FOLD_WAIT.as_secs() > FOLD_TIME.as_secs() + FOLD_GRACE.as_secs());
 /// Bytes in the body of `POST /finalize`: names, oids and a signature.
 pub const FINALIZE_BODY_BYTES: usize = 64 * 1024;
-/// Bytes in a path that is named in the answer to `POST /finalize`.
-pub const FINALIZE_PATH: usize = 4096;
 /// Requests to finalize that wait for their turn among the reductions, or have it. Fewer than may
 /// wait there, so that they do not keep others from reading.
 pub const FINALIZING: Share = Share {
@@ -191,6 +192,8 @@ pub const MEMBER_BYTES: u64 = 512 * 1024 * 1024;
 pub const MEMBER_OPERATIONS: u64 = 50_000;
 /// How many operations those of one member may name as what they were built on, counting each time.
 pub const MEMBER_DEPS: u64 = 30_000_000;
+/// Bytes in a path that an operation names. As much as Linux takes.
+pub const PATH_BYTES: usize = 4096;
 /// Operations that one names as what it was built on.
 pub const OPERATION_DEPS: usize = 16_384;
 /// Bytes that each of them takes in a reduction. To be changed with the crates that reduce.
