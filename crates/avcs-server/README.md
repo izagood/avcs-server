@@ -170,7 +170,8 @@ answers are those of the Node server (avcs docs/26). What differs:
 | 503 | `busy` | Others are first, or the repository changes all the time. Send it again |
 | 503 | `stopped` | It took too long. The same key cannot finalize in this repository for five minutes. `/reduced` and other keys go on |
 
-A request waits for its turn with those of `/reduced`: one is worked on at a time. Each key has one request in a
+The role and the signature are checked before a request waits, and again when it has its turn. It waits with those
+of `/reduced`: one is worked on at a time. Each key has one request in a
 repository at a time, and after one that took more than five seconds it waits for as long as that took. Others
 write to the repository meanwhile. `/events` tells of the new head.
 

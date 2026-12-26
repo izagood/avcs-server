@@ -332,6 +332,13 @@ impl Members {
         grants.filter(|g| signed(&g.key)).map(|g| g.role).max()
     }
 
+    /// Whether `signed` holds for a key of `actor` that goes with the role `least` or a higher one.
+    /// It is asked about no other keys.
+    pub fn signed(&self, actor: &str, least: Role, signed: impl Fn(&PublicKey) -> bool) -> bool {
+        self.counting(actor)
+            .any(|g| g.role >= least && signed(&g.key))
+    }
+
     /// What the refs `member:<actor>` have to point at: the membership with the highest role, or
     /// a revocation if none is left.
     pub fn refs(&self) -> BTreeMap<String, &str> {
