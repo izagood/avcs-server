@@ -9,6 +9,7 @@
 //! - [`repo`]: one repository, as plain functions from request to [`Answer`](answer::Answer)
 //! - `errors`: what the log says of errors that come up again and again
 //! - `fold`: the state of a view, and what is kept of it
+//! - `finalize`, `integrate`: what becomes the protected head of a view
 //! - [`repos`]: all repositories under the data directory, and how they are opened
 //! - [`upkeep`]: packing, and what a revocation leaves behind
 //! - `usage`: how much each member takes up
@@ -23,6 +24,7 @@ mod errors;
 mod finalize;
 mod fold;
 pub mod http;
+mod integrate;
 pub mod limits;
 pub mod line;
 pub mod members;

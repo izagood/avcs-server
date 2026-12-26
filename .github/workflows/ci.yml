@@ -103,7 +103,6 @@ jobs:
 
   rust-conformance:
     # Rust 서버에 같은 스위트를 돌린다. 쓰기에는 늘 로그인이 필요하므로 멤버의 키를 준다.
-    # 아직 없는 능력(queue 레벨)은 광고하지 않아 스위트가 건너뛴다.
     name: avcs conformance (rust)
     runs-on: ubuntu-latest
     steps:
@@ -129,6 +128,10 @@ jobs:
         run: |
           cd server
           node --experimental-strip-types crates/avcs-server/tests/finalize.ts "$PWD/target/debug/avcs-server"
+      - name: Compare /integrate with the reference implementation
+        run: |
+          cd server
+          node --experimental-strip-types crates/avcs-server/tests/integrate.ts "$PWD/target/debug/avcs-server"
       - name: Start server + seed one repo
         run: |
           cd server
@@ -154,7 +157,7 @@ jobs:
           # 그래서 자격 없이 따로 돌려 읽기만 재고, 병합 결과와 바뀌는 답은 위의 비교가 잰다.
           AVCS_CONFORMANCE_PRIVATE_KEY_FILE="$RUNNER_TEMP/keys/member.key" \
             "${run[@]}" --test-skip-pattern='^reduced:' test/conformance/*.test.ts | tee "$RUNNER_TEMP/out"
-          # 광고가 빠져 조용히 건너뛰는 일이 없게, 적용된 레벨을 확인한다.
-          grep -q '적용 레벨 = core, sync, governance)' "$RUNNER_TEMP/out"
+          # 광고가 빠져 조용히 건너뛰는 일이 없게, 모든 레벨이 적용됐는지 확인한다.
+          ! grep -q '적용 레벨 =' "$RUNNER_TEMP/out"
           env -u AVCS_CONFORMANCE_KEYID "${run[@]}" test/conformance/reduced.test.ts | tee "$RUNNER_TEMP/out"
           ! grep -q 'skip reduced' "$RUNNER_TEMP/out"
