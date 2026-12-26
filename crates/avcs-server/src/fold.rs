@@ -411,6 +411,7 @@ impl Repo {
             "v": 1, "view": view, "cursor": cursor, "materializer": MATERIALIZER_VERSION,
             "treeMaxEntries": REDUCED_TREE, "refs": refs,
             "rules": RULES, "roots": self.root_keys(), "unsettled": self.unsettled(),
+            "memberships": self.members()?.digest,
         });
         let etag = etag(&of.to_string());
         Ok(Tag { etag, cursor })
@@ -811,6 +812,31 @@ mod tests {
         }));
         change();
         assert!(while_writing(&repo, false, change).result.is_ok());
+    }
+
+    #[test]
+    fn what_was_made_by_other_members_is_no_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = generate_keypair().unwrap();
+        let root = PublicKey::from_pem(&root.public_key).unwrap();
+        let repo = with_roots(dir.path(), vec![root]);
+        write(&repo, "a", "put_file", &[]);
+        let member = |n: u32| json!({ "type": "membership", "actorId": format!("human:{n}") });
+        // Whether the log tells of them or only a look does.
+        for n in 0..4 {
+            let outcome = while_writing(&repo, false, || {
+                let path = repo.store.root().join("objlog");
+                let log = std::fs::read(&path).unwrap();
+                put(&repo, member(n));
+                if n % 2 == 1 {
+                    std::fs::write(&path, log).unwrap();
+                }
+                repo.look_at_members("r").unwrap();
+            });
+            assert!(!outcome.stopped && !outcome.keep);
+            assert_eq!(outcome.result.unwrap_err().status, 503, "{n}");
+            assert!(while_writing(&repo, false, || ()).result.is_ok());
+        }
     }
 
     /// A repository with a revocation, which is in no pack, and a pack with something else.

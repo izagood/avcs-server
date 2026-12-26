@@ -159,7 +159,7 @@ struct Taken {
 /// hold for longer.
 #[derive(Debug, Default)]
 struct Unsettled {
-    /// Changes whenever one of the others is set.
+    /// Changes whenever one of the others is set, and when there are other members than before.
     count: u64,
     writing: bool,
     comparing: bool,
@@ -171,7 +171,7 @@ pub struct Repo {
     pub(crate) store: ObjectStore,
     roots: Vec<PublicKey>,
     decided: Decided,
-    members: Mutex<Watched>,
+    pub(crate) members: Mutex<Watched>,
     /// When each account last sent objects that are stored with another signature.
     copies: Mutex<HashMap<String, VecDeque<Instant>>>,
     unapplied: Mutex<Unapplied>,
@@ -187,7 +187,7 @@ pub struct Repo {
     /// Set when the server ends, so that no further pack is begun.
     pub(crate) ending: AtomicBool,
     /// Held while a request writes, or redactions are applied. No membership is stored without it.
-    writing: Mutex<()>,
+    pub(crate) writing: Mutex<()>,
     /// Whether memberships came in since the copies of objects were compared: another copy of an
     /// object may be the better one now.
     pub(crate) compare: AtomicBool,
@@ -479,7 +479,14 @@ impl Repo {
 
     /// The members as of now.
     pub fn members(&self) -> Result<Arc<Members>, Failure> {
-        lock(&self.members).get(&self.store, &self.roots, &self.decided)
+        let mut watched = lock(&self.members);
+        let before = watched.changes();
+        let members = watched.get(&self.store, &self.roots, &self.decided)?;
+        if watched.changes() != before {
+            // Before anybody else goes by the new ones: what the old ones made is out of date.
+            lock(&self.unsettled).count += 1;
+        }
+        Ok(members)
     }
 
     /// Fail if a revocation that was there is not there any more, or not as a root signed it. This
@@ -502,7 +509,7 @@ impl Repo {
         self.changed.subscribe()
     }
 
-    fn wake(&self) {
+    pub(crate) fn wake(&self) {
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
     }
 

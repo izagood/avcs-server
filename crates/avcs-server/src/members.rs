@@ -10,7 +10,7 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 use avcs_core::identity::PublicKey;
-use avcs_core::{Value, compute_oid};
+use avcs_core::{Value, compute_oid, sha256_hex};
 use avcs_store::{ObjectStore, StoreError};
 
 use crate::errors::Failure;
@@ -118,11 +118,17 @@ impl fmt::Display for Question {
 /// The memberships of a repository, checked against the root keys.
 #[derive(Debug, Clone, Default)]
 pub struct Members {
+    /// All memberships, whether or not they count, in order.
+    pub oids: Vec<String>,
+    /// The same for the same [`oids`](Self::oids) only.
+    pub digest: String,
     grants: BTreeMap<String, Vec<Grant>>,
     /// A revocation of each actor who has one.
     revocations: BTreeMap<String, String>,
     /// All revocations, in order.
     pub revoked: Vec<String>,
+    /// The keys that a root revoked.
+    ended: HashSet<PublicKey>,
     /// Memberships and revocations that no root key signed, or that name no usable key. They have
     /// no effect; after a change of root keys, the revocations have to be signed again.
     pub unverified: Vec<String>,
@@ -197,6 +203,8 @@ impl Members {
         oids.extend(more.keys().cloned());
         oids.sort();
         oids.dedup();
+        members.oids.clone_from(&oids);
+        members.digest = sha256_hex(oids.join(" "));
         for oid in oids {
             let m = match (more.get(&oid), store.get(&oid)) {
                 (Some(m), _) => (*m).clone(),
@@ -244,6 +252,7 @@ impl Members {
         let counting: HashSet<_> = members.grants.values().flatten().map(|g| g.key).collect();
         said.retain(|doubt| counting.contains(&doubt.key));
         members.doubts = said;
+        members.ended = revoked;
         Ok(members)
     }
 
@@ -403,6 +412,12 @@ pub struct Watched {
     members: Option<Arc<Members>>,
     /// The revocations that were there when they were read last.
     revoked: Vec<String>,
+    /// The revocations that no root signed and that kept a key from counting, with that key.
+    doubted: BTreeMap<String, PublicKey>,
+    /// The [digest](Members::digest) of those that were read last.
+    digest: Option<String>,
+    /// How often there were others than before.
+    changes: u64,
     /// How much of the object log was seen.
     seen: u64,
 }
@@ -413,13 +428,24 @@ impl Watched {
         self.members = None;
     }
 
+    /// Whether they were read, and nothing says yet that this has to be done again.
+    pub fn is_read(&self) -> bool {
+        self.members.is_some()
+    }
+
     /// The revocations that were there when the members were read last, in order.
     pub fn revoked(&self) -> &[String] {
         &self.revoked
     }
 
+    /// Something else whenever there are other memberships than before.
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
     /// The members as of now. After an error there are none until reading them succeeds. It is one,
-    /// too, if a revocation is not there any more.
+    /// too, if a revocation is not there any more. One that no root signed is missed only if its key
+    /// counted otherwise, and no root revoked it since.
     pub fn get(
         &mut self,
         store: &ObjectStore,
@@ -459,11 +485,22 @@ impl Watched {
             None => {
                 let members =
                     Members::load(store, roots, decided).map_err(Failure::of_memberships)?;
+                // Even if this fails below.
+                let doubts = members.doubts.iter();
+                self.doubted.extend(doubts.map(|d| (d.oid.clone(), d.key)));
                 let is_there = |oid: &&String| members.revoked.binary_search(oid).is_ok();
                 if let Some(oid) = self.revoked.iter().find(|oid| !is_there(oid)) {
                     return Err(gone(oid));
                 }
+                let is_kept = |oid: &str, key| {
+                    members.ended.contains(key) || members.is_unsigned_revocation(oid)
+                };
+                if let Some((oid, _)) = self.doubted.iter().find(|(oid, key)| !is_kept(oid, key)) {
+                    return Err(gone(oid));
+                }
                 self.revoked.clone_from(&members.revoked);
+                let old = self.digest.replace(members.digest.clone());
+                self.changes += u64::from(old.is_some_and(|old| old != members.digest));
                 Arc::new(members)
             }
         };
