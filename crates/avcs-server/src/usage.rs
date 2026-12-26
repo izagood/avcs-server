@@ -10,7 +10,7 @@ use avcs_core::{Value, sha256_hex};
 
 use crate::limits::{
     CONTENT_BYTES, CONTENT_PART, CONTENT_PART_LEAST, MEMBER_BYTES, MEMBER_DEPS, MEMBER_OPERATIONS,
-    OPERATION_DEP_BYTES, OPERATION_DEPS,
+    OPERATION_DEP_BYTES, OPERATION_DEPS, REFUSED_CONTENT_BYTES, REFUSED_CONTENT_LEAST,
 };
 use crate::members::{Members, signature};
 use crate::repo::is_oid;
@@ -281,12 +281,15 @@ struct Stored {
     bytes: u32,
     /// How many parts its content has, counting each time.
     parts: u32,
+    /// What its content takes at least, however much of it is here: as far as that is known.
+    least: u64,
 }
 
 /// A content that an operation names.
 #[derive(Debug, Clone, Copy)]
 struct Content {
-    /// About how many bytes it takes: with all its parts, also those that are not here yet.
+    /// About how many bytes it takes: with all its parts, also those that are not here yet. As much
+    /// as one part if nothing of it is known.
     bytes: u64,
     /// Whether the blob is stored that it is named by.
     is_here: bool,
@@ -295,6 +298,8 @@ struct Content {
 /// What a content takes, and what that depends on.
 struct Sized {
     content: Content,
+    /// What it takes at least, whichever of its parts come or are given back.
+    least: u64,
     /// The parts that are not here.
     missing: Parts,
     /// The parts that came with this request.
@@ -326,6 +331,8 @@ pub(crate) struct Usage {
     fresh: HashSet<String>,
     /// Of what was there at the start, what the disk did not give. It is tried again.
     unread: Vec<String>,
+    /// The bytes of contents that were looked into for what this request was refused.
+    refused: u64,
     /// The keys that the log named because they have no more room, by the limit.
     told: HashSet<(PublicKey, &'static str)>,
 }
@@ -391,6 +398,63 @@ impl Usage {
         named.filter(lacks).collect()
     }
 
+    /// Refuse what there is no room for by what is known without the parts of contents. Those of
+    /// others have to be looked into, and one request is refused only so much after that.
+    pub fn pre_check(&mut self, members: &Members, entry: &Entry) -> Result<(), Full> {
+        let Entry::Signed(signed) = entry else {
+            return Ok(());
+        };
+        if self.progress != Progress::Done {
+            return Ok(());
+        }
+        self.has_room_signed(members, signed, |usage, content| usage.least_of(content))?;
+        if self.refused >= REFUSED_CONTENT_BYTES && signed.contents.iter().any(|c| self.is_open(c))
+        {
+            return Err(Full {
+                limit: "refusedContentBytes",
+                max: REFUSED_CONTENT_BYTES,
+                news: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether the parts of a content have to be looked at to tell what it takes.
+    fn is_open(&self, digest: &Digest) -> bool {
+        !self.contents.contains_key(digest)
+            && !self.whole.contains_key(digest)
+            && self.blobs.get(digest).is_some_and(|b| b.parts > 0)
+    }
+
+    /// What a content takes at least, by what is known of it.
+    fn least_of(&self, digest: Digest) -> u64 {
+        let whole = self.whole.get(&digest).copied();
+        whole.unwrap_or_else(|| match self.blobs.get(&digest) {
+            Some(stored) => stored.least,
+            None => CONTENT_BYTES + CONTENT_PART,
+        })
+    }
+
+    /// Keep what was found out about contents for something that is refused, so that nobody has to
+    /// look into them again for the same.
+    fn remember(&mut self, contents: &[Digest], lists: &Lists) {
+        for digest in contents
+            .iter()
+            .filter(|c| self.is_open(c))
+            .copied()
+            .collect::<Vec<_>>()
+        {
+            let sized = self.size_of(digest, lists);
+            if sized.is_final {
+                self.whole.insert(digest, sized.content.bytes);
+            }
+            if let Some(stored) = self.blobs.get_mut(&digest) {
+                stored.least = stored.least.max(sized.least);
+                self.refused += u64::from(stored.bytes).max(REFUSED_CONTENT_LEAST);
+            }
+        }
+    }
+
     /// Count something that is about to be stored, if there is room for it. [`settle`](Self::settle)
     /// has to follow once it is stored or not.
     pub fn take(
@@ -401,7 +465,11 @@ impl Usage {
         lists: &Lists,
     ) -> Result<(), Full> {
         if self.progress == Progress::Done {
-            self.has_room(members, entry, lists)?;
+            let room = self.has_room(members, entry, lists);
+            if let (Err(_), Entry::Signed(signed)) = (&room, entry) {
+                self.remember(&signed.contents, lists);
+            }
+            room?;
         }
         self.add_new(oid, entry, lists);
         Ok(())
@@ -430,6 +498,7 @@ impl Usage {
     pub fn settle(&mut self) {
         self.arrived = HashMap::new();
         self.lists = HashMap::new();
+        self.refused = 0;
     }
 
     /// Undo [`take`](Self::take), as it was not stored.
@@ -488,7 +557,8 @@ impl Usage {
             self.waiting.insert(digest, waited);
         }
         if let Some(content) = self.contents.get(&digest).filter(|c| c.is_here) {
-            changes.push((digest, CONTENT_BYTES as i64 - content.bytes as i64));
+            let unknown = CONTENT_BYTES + CONTENT_PART;
+            changes.push((digest, unknown as i64 - content.bytes as i64));
             for others in [&mut self.waiting, &mut self.arrived] {
                 others
                     .values_mut()
@@ -506,9 +576,10 @@ impl Usage {
     fn size_of(&self, digest: Digest, lists: &Lists) -> Sized {
         let mut sized = Sized {
             content: Content {
-                bytes: CONTENT_BYTES,
+                bytes: CONTENT_BYTES + CONTENT_PART,
                 is_here: false,
             },
+            least: CONTENT_BYTES + CONTENT_PART,
             missing: Parts::new(),
             arrived: Parts::new(),
             is_final: false,
@@ -522,7 +593,8 @@ impl Usage {
             *bytes = *whole;
             return sized;
         }
-        *bytes += u64::from(stored.bytes);
+        *bytes = CONTENT_BYTES + u64::from(stored.bytes);
+        sized.least = stored.least;
         if stored.parts == 0 {
             return sized;
         }
@@ -531,15 +603,25 @@ impl Usage {
             *bytes += of_parts(stored.parts, CONTENT_PART);
             return sized;
         };
+        let mut least = *bytes;
         for &(part, times) in list {
-            let there = self.blobs.get(&part);
-            *bytes += of_parts(times, there.map_or(CONTENT_PART, |b| b.bytes.into()));
-            if there.is_none() {
-                sized.missing.push((part, times));
-            } else if self.arrived.contains_key(&part) {
-                sized.arrived.push((part, times));
-            }
+            let there = self.blobs.get(&part).map(|b| u64::from(b.bytes));
+            *bytes += of_parts(times, there.unwrap_or(CONTENT_PART));
+            least += match there {
+                // It may turn out to be small.
+                None => {
+                    sized.missing.push((part, times));
+                    of_parts(times, 0)
+                }
+                // It may be given back.
+                Some(bytes) if self.arrived.contains_key(&part) => {
+                    sized.arrived.push((part, times));
+                    of_parts(times, bytes.min(CONTENT_PART))
+                }
+                Some(bytes) => of_parts(times, bytes),
+            };
         }
+        sized.least = least;
         sized.is_final = sized.missing.is_empty() && sized.arrived.is_empty();
         sized
     }
@@ -568,7 +650,7 @@ impl Usage {
                 of_parts(times, there.map_or(CONTENT_PART, |b| b.bytes.into()))
             };
             let all = bytes + parts.iter().map(part).sum::<u64>();
-            changes.push((digest, all as i64));
+            changes.push((digest, all as i64 - CONTENT_PART as i64));
         }
         changes
     }
@@ -593,9 +675,11 @@ impl Usage {
         }
         let changes = self.changes(digest, bytes, parts);
         let count = parts.iter().map(|(_, times)| *times).sum();
+        let least = CONTENT_BYTES + bytes + of_parts(count, 0);
         let stored = Stored {
             bytes: u32::try_from(bytes).unwrap_or(u32::MAX),
             parts: count,
+            least,
         };
         self.blobs.insert(digest, stored);
         self.change(&changes);
@@ -660,39 +744,9 @@ impl Usage {
 
     fn has_room(&mut self, members: &Members, entry: &Entry, lists: &Lists) -> Result<(), Full> {
         match entry {
-            Entry::Signed(signed) => {
-                let operations = u64::from(signed.is_operation);
-                let (mut bytes, mut deps) = (signed.bytes, 0);
-                let share = self.by.get(&signed.key);
-                if let Some(list) = &signed.deps {
-                    deps = list.count;
-                    if share.is_none_or(|s| !s.lists.contains_key(&list.digest)) {
-                        bytes += list.bytes;
-                    }
-                }
-                if let Some(intent) = &signed.intent
-                    && share.is_none_or(|s| !s.intents.contains_key(intent))
-                {
-                    bytes += self.intents.get(intent).copied().unwrap_or(0);
-                }
-                for content in &signed.contents {
-                    if share.is_none_or(|s| !s.contents.contains_key(content)) {
-                        let known = self.contents.get(content).copied();
-                        let known = known.unwrap_or_else(|| self.size_of(*content, lists).content);
-                        bytes += known.bytes;
-                    }
-                }
-                let who = (signed.actor.as_str(), signed.key);
-                let room = [
-                    ("memberBytes", MEMBER_BYTES, bytes),
-                    ("memberOperations", MEMBER_OPERATIONS, operations),
-                    ("memberOperationDeps", MEMBER_DEPS, deps),
-                ];
-                self.fits(members, who, room[0], |s| s.bytes)?;
-                self.fits(members, who, room[1], |s| s.operations)?;
-                self.fits(members, who, room[2], |s| s.deps)?;
-                Ok(())
-            }
+            Entry::Signed(signed) => self.has_room_signed(members, signed, |usage, content| {
+                usage.size_of(content, lists).content.bytes
+            }),
             Entry::Intent { digest, bytes } => {
                 if self.intents.contains_key(digest) {
                     return Ok(());
@@ -712,6 +766,46 @@ impl Usage {
                 self.has_room_for(members, &more, |s| &s.contents)
             }
         }
+    }
+
+    /// Whether there is room for what a member signed, if a content that nobody named takes `size`.
+    fn has_room_signed(
+        &mut self,
+        members: &Members,
+        signed: &Signed,
+        size: impl Fn(&Self, Digest) -> u64,
+    ) -> Result<(), Full> {
+        let operations = u64::from(signed.is_operation);
+        let (mut bytes, mut deps) = (signed.bytes, 0);
+        let share = self.by.get(&signed.key);
+        if let Some(list) = &signed.deps {
+            deps = list.count;
+            if share.is_none_or(|s| !s.lists.contains_key(&list.digest)) {
+                bytes += list.bytes;
+            }
+        }
+        if let Some(intent) = &signed.intent
+            && share.is_none_or(|s| !s.intents.contains_key(intent))
+        {
+            bytes += self.intents.get(intent).copied().unwrap_or(0);
+        }
+        for content in &signed.contents {
+            if share.is_none_or(|s| !s.contents.contains_key(content)) {
+                let known = self.contents.get(content).copied();
+                let known = known.map_or_else(|| size(self, *content), |c| c.bytes);
+                bytes += known;
+            }
+        }
+        let who = (signed.actor.as_str(), signed.key);
+        let room = [
+            ("memberBytes", MEMBER_BYTES, bytes),
+            ("memberOperations", MEMBER_OPERATIONS, operations),
+            ("memberOperationDeps", MEMBER_DEPS, deps),
+        ];
+        self.fits(members, who, room[0], |s| s.bytes)?;
+        self.fits(members, who, room[1], |s| s.operations)?;
+        self.fits(members, who, room[2], |s| s.deps)?;
+        Ok(())
     }
 
     /// Whether what operations name may take so much `more`, each of them: somebody who names it

@@ -169,8 +169,13 @@ pub const OPERATION_DEP_BYTES: u64 = 96;
 pub const CONTENT_BYTES: u64 = 512;
 /// The least that each part of a content counts for.
 pub const CONTENT_PART_LEAST: u64 = 16 * 1024;
-/// What a part of a content counts for until it is here: clients make none that is larger.
+/// What a part of a content, or a content, counts for until it is here: clients make none that is larger.
 pub const CONTENT_PART: u64 = 64 * 1024 + 3;
+/// Bytes of lists of parts that are looked into for the operations that one request is refused.
+/// After that it is refused those that would take more of it.
+pub const REFUSED_CONTENT_BYTES: u64 = 16 * 1024 * 1024;
+/// The least that each such list counts for.
+pub const REFUSED_CONTENT_LEAST: u64 = 4 * 1024;
 
 /// How long the log says nothing more of an error that it told of.
 pub const ERROR_AGAIN: Duration = Duration::from_secs(60);

@@ -424,8 +424,12 @@ impl Repo {
             match self.find(&oid) {
                 Ok(object) => {
                     let entry = object.and_then(|o| Entry::of(&members, &oid, &o));
-                    if let Some(entry) = entry {
-                        self.with_lists(&entry, |usage, lists| usage.found(&oid, &entry, lists));
+                    let count = |entry| {
+                        self.with_lists(entry, |usage, lists| usage.found(&oid, entry, lists))
+                    };
+                    if let Some(Err(e)) = entry.as_ref().map(count) {
+                        unread.push(oid);
+                        error.get_or_insert(e);
                     }
                 }
                 Err(e @ (StoreError::Io { .. } | StoreError::LockTimeout(_))) => {
@@ -441,30 +445,41 @@ impl Repo {
         error.filter(|_| is_first).map_or(Ok(()), |e| Err(e.into()))
     }
 
-    /// Count `entry`, with the parts of the contents that it takes to know how large it is.
-    fn with_lists<T>(&self, entry: &Entry, count: impl FnOnce(&mut Usage, &Lists) -> T) -> T {
+    /// Count `entry`, with the parts of the contents that it takes to know how large it is. Fails if
+    /// the disk does not give them; those that cannot be used are left out.
+    fn with_lists<T>(
+        &self,
+        entry: &Entry,
+        count: impl FnOnce(&mut Usage, &Lists) -> T,
+    ) -> Result<T, StoreError> {
         let mut lists = Lists::new();
         loop {
             let mut usage = lock(&self.usage);
             let lacks = usage.lacks(entry, &lists);
             if lacks.is_empty() {
-                return count(&mut usage, &lists);
+                return Ok(count(&mut usage, &lists));
             }
             // Others may go on meanwhile.
             drop(usage);
             for digest in lacks {
-                let blob = self.find(&format!("blob_{digest:032x}")).ok().flatten();
+                let blob = match self.find(&format!("blob_{digest:032x}")) {
+                    Err(e @ (StoreError::Io { .. } | StoreError::LockTimeout(_))) => return Err(e),
+                    blob => blob.ok().flatten(),
+                };
                 lists.insert(digest, blob.as_ref().map(parts));
             }
         }
     }
 
     /// Add something new to what its member has, if there is room for it.
-    fn take(&self, members: &Members, taken: &Taken) -> Result<(), Refusal> {
+    fn take(&self, members: &Members, taken: &Taken) -> Result<Result<(), Refusal>, StoreError> {
         let (oid, entry) = (&taken.oid, &taken.entry);
-        let took = self.with_lists(entry, |usage, lists| usage.take(members, oid, entry, lists));
+        let mut took = lock(&self.usage).pre_check(members, entry);
+        if took.is_ok() {
+            took = self.with_lists(entry, |usage, lists| usage.take(members, oid, entry, lists))?;
+        }
         let full = match took {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(Ok(())),
             Err(full) => full,
         };
         let (limit, max) = (full.limit, full.max);
@@ -475,7 +490,16 @@ impl Repo {
                 format_args!("{name}: {actor} has no more room: {limit} is {sum}, at most {max}"),
             );
         }
-        refuse(413, format!("{limit} exceeds {max}"))
+        Ok(refuse(413, format!("{limit} exceeds {max}")))
+    }
+
+    /// Whatever of a request was taken is stored by now, but for `lost`.
+    fn settle(&self, lost: Vec<(usize, Taken)>) {
+        let mut usage = lock(&self.usage);
+        for (_, taken) in lost {
+            usage.give_back(&taken.oid, &taken.entry);
+        }
+        usage.settle();
     }
 
     /// Whether what a request sent is certainly not stored, after an error.
@@ -899,11 +923,18 @@ impl Repo {
             let (mut taken, mut has_room) = (Vec::new(), Vec::new());
             for (at, object, new) in accepted {
                 if let Some(new) = new {
-                    if let Err(refusal) = self.take(&members, &new) {
-                        verdicts[at] = Some(Err(refusal));
-                        continue;
+                    match self.take(&members, &new) {
+                        Ok(Ok(())) => taken.push((at, new)),
+                        Ok(Err(refusal)) => {
+                            verdicts[at] = Some(Err(refusal));
+                            continue;
+                        }
+                        Err(e) => {
+                            // Nothing of these is stored yet.
+                            self.settle(taken);
+                            return Err(e.into());
+                        }
                     }
-                    taken.push((at, new));
                 }
                 has_room.push((at, object));
             }
@@ -923,12 +954,7 @@ impl Repo {
                 Ok(unchanged) => unchanged.contains(at),
                 Err(_) => self.is_not_stored(taken),
             });
-            let mut usage = lock(&self.usage);
-            for (_, taken) in taken {
-                usage.give_back(&taken.oid, &taken.entry);
-            }
-            usage.settle();
-            drop(usage);
+            self.settle(taken);
             stored?;
         }
         // Also when it was there already: applying it may have failed the last time.
@@ -2249,6 +2275,216 @@ mod tests {
         let by_b = edit("b", 3, &wholes[1].1, "", &b);
         assert_eq!(statuses(&repo, vec![by_b, large]), [200; 2]);
         assert_eq!(lock(&repo.usage).of(&public(&a))[0], used + left + more);
+    }
+
+    /// Leave `who` only so much room.
+    fn leave_room(repo: &Repo, who: &str, key: &Keypair, room: u64) {
+        let mut usage = lock(&repo.usage);
+        let used = usage.of(&public(key))[0];
+        usage.add(who, public(key), [MEMBER_BYTES, 0, 0]);
+        usage.give_room(&public(key), used + room);
+    }
+
+    /// Where an object is that is not in a pack.
+    fn file_of(repo: &Repo, oid: &str) -> std::path::PathBuf {
+        let shards = std::fs::read_dir(repo.store.root().join("objects")).unwrap();
+        let mut files = shards.map(|s| s.unwrap().path().join(format!("{oid}.json")));
+        files.find(|f| f.exists()).unwrap()
+    }
+
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(path, mode).unwrap();
+    }
+
+    #[test]
+    fn who_has_no_room_does_not_answer_for_what_others_name() {
+        let [a, b] = [(); 2].map(|()| generate_keypair().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let repo = with_members(dir.path(), &[("a", &a), ("b", &b)]);
+        let [first, second] = ["Yg==", "Yw=="].map(blob);
+        let (part, part_oid) = blob(&"YWJj".repeat(21_845));
+        let (whole, whole_oid) = in_parts(&[(&part_oid, 3)]);
+        let named = [&first.1, &second.1, &part_oid];
+        for (n, oid) in named.into_iter().enumerate() {
+            let op = edit("a", n as u32, oid, "", &a);
+            assert_eq!(statuses(&repo, vec![op]), [200]);
+        }
+        let by_b = |n, oid: &str| edit("b", n, oid, "", &b);
+        for object in [
+            first.0,
+            by_b(0, &first.1),
+            by_b(1, &second.1),
+            second.0,
+            by_b(2, &whole_oid),
+            whole,
+            part,
+        ] {
+            leave_room(&repo, "a", &a, 0);
+            assert_eq!(statuses(&repo, vec![object]), [200]);
+        }
+        let known = Entry::of(&repo.members().unwrap(), "", &by_b(2, &whole_oid)).unwrap();
+        assert!(lock(&repo.usage).lacks(&known, &Lists::new()).is_empty());
+        leave_room(&repo, "a", &a, 0);
+        assert_eq!(statuses(&repo, vec![edit("a", 9, "", "", &a)]), [413]);
+    }
+
+    #[test]
+    fn what_is_known_of_a_content_is_enough_to_refuse_it_again() {
+        let a = generate_keypair().unwrap();
+        let (part, part_oid) = blob(&"YWJj".repeat(20_000));
+        let (late, late_oid) = blob("YWJj");
+        let done = in_parts(&[(&part_oid, 20)]);
+        let open = in_parts(&[(&part_oid, 20), (&late_oid, 1)]);
+        let full = (413, "memberBytes exceeds 536870912".to_owned());
+        for (whole, oid) in [&done, &open] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = with_members(dir.path(), &[("a", &a)]);
+            assert_eq!(statuses(&repo, vec![part.clone(), whole.clone()]), [200; 2]);
+            let repo = again(repo);
+            // More than it takes by the number of its parts, and less than with their sizes.
+            leave_room(&repo, "a", &a, 20 * 40_000);
+            let new = |n| edit("a", n, oid, "", &a);
+            assert_eq!(send(&repo, vec![new(0)]), std::slice::from_ref(&full));
+            let file = file_of(&repo, oid);
+            set_mode(&file, 0);
+            if std::fs::read(&file).is_ok() {
+                // Root may read everything.
+                return;
+            }
+            assert_eq!(
+                send(&repo, vec![new(0), new(1)]),
+                [&full, &full].map(Clone::clone)
+            );
+            // With room for that much it has to be looked into, and is not guessed.
+            leave_room(&repo, "a", &a, 20 * 60_003 + (1 << 20));
+            let failed = repo.store_all(&root(), vec![evidence("a", 2, &a), new(3)]);
+            let is_done = *oid == done.1;
+            assert_eq!(failed.is_ok(), is_done);
+            set_mode(&file, 0o600);
+            let more = [evidence("a", 2, &a), new(3)].to_vec();
+            assert_eq!(statuses(&repo, more), [200; 2]);
+        }
+        // A part that is not here may turn out to be smaller than it counts for.
+        let dir = tempfile::tempdir().unwrap();
+        let repo = with_members(dir.path(), &[("a", &a)]);
+        assert_eq!(statuses(&repo, vec![part, open.0]), [200; 2]);
+        leave_room(&repo, "a", &a, 20 * 60_003 + 40_000);
+        let new = |n| edit("a", n, &open.1, "", &a);
+        assert_eq!(
+            send(&repo, vec![new(0), new(1)]),
+            [&full, &full].map(Clone::clone)
+        );
+        assert_eq!(statuses(&repo, vec![late, new(0)]), [200; 2]);
+    }
+
+    #[test]
+    fn one_request_is_refused_only_so_much_that_has_to_be_looked_into() {
+        let a = generate_keypair().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = with_members(dir.path(), &[("a", &a)]);
+        let (tiny, tiny_oid) = blob("YWJj");
+        let (whole, oid) = in_parts(&[(&tiny_oid, 30_000), (&blob("Yg==").1, 1)]);
+        assert_eq!(statuses(&repo, vec![tiny, whole]), [200; 2]);
+        let by_parts = 30_001 * CONTENT_PART_LEAST;
+        let entry = |n| edit("a", n, &oid, "", &a);
+        // It takes some 2.4 MB itself.
+        leave_room(&repo, "a", &a, by_parts + 30_001 * 80 + 20_000);
+        let mut request: Vec<_> = (0..20).map(entry).collect();
+        request.push(evidence("a", 0, &a));
+        let mut said = send(&repo, request);
+        assert_eq!(said.pop().unwrap().0, 200);
+        let limits: Vec<_> = said
+            .iter()
+            .map(|(_, r)| r.split(' ').next().unwrap())
+            .collect();
+        let looked = limits.iter().filter(|l| **l == "memberBytes").count();
+        assert!((2..10).contains(&looked), "{limits:?}");
+        assert!(limits[looked..].iter().all(|l| *l == "refusedContentBytes"));
+        // The next one begins anew.
+        assert_eq!(
+            send(&repo, vec![entry(19)])[0].1,
+            "memberBytes exceeds 536870912"
+        );
+    }
+
+    #[test]
+    fn what_members_take_up_is_the_same_when_all_is_counted_again() {
+        let [a, b] = [(); 2].map(|()| generate_keypair().unwrap());
+        let mut seed = 7_u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) as usize % n
+        };
+        let (mut refused, mut failed) = (0, 0);
+        for _ in 0..4 {
+            let dir = tempfile::tempdir().unwrap();
+            let mut repo = with_members(dir.path(), &[("a", &a), ("b", &b)]);
+            let mut pool: Vec<_> = [1, 9_000, 20_000, 1 << 17]
+                .iter()
+                .map(|n| blob(&"YWJj".repeat(*n)))
+                .collect();
+            for _ in 0..6 {
+                let parts: Vec<_> = (0..3).map(|_| (next(4), 1 + next(5))).collect();
+                let parts: Vec<_> = parts.iter().map(|&(i, n)| (&*pool[i].1, n)).collect();
+                let whole = in_parts(&parts);
+                pool.push(whole);
+            }
+            let mut objects: Vec<_> = pool.iter().map(|(o, _)| o.clone()).collect();
+            for n in 0..24 {
+                let names = [next(pool.len()), next(pool.len())].map(|i| &*pool[i].1);
+                let (who, key) = [("a", &a), ("b", &b)][next(2)];
+                objects.push(change("edit_file", who, n, names, key));
+            }
+            for _ in 0..24 {
+                let room = (next(2) == 0).then(|| next(1 << 20) as u64);
+                let before = [&a, &b].map(|k| lock(&repo.usage).of(&public(k))[0]);
+                if let Some(room) = room {
+                    leave_room(&repo, "a", &a, room);
+                }
+                let added = lock(&repo.usage).of(&public(&a))[0] - before[0];
+                let mut request = Vec::new();
+                for _ in 0..1 + next(6) {
+                    let object = &objects[next(objects.len())];
+                    if !request.contains(object) {
+                        request.push(object.clone());
+                    }
+                }
+                let shards = std::fs::read_dir(repo.store.root().join("objects")).unwrap();
+                let mut closed: Vec<_> = shards.map(|s| s.unwrap().path()).collect();
+                closed.retain(|_| next(2) == 0);
+                closed.push(repo.store.root().join("objects"));
+                closed.retain(|_| room.is_none() && next(2) == 0);
+                closed.iter().for_each(|d| set_mode(d, 0o500));
+                let said = repo.store_all(&root(), request);
+                closed.iter().for_each(|d| set_mode(d, 0o700));
+                match said {
+                    Ok(said) => {
+                        refused += said.iter().filter(|v| matches!(v, Some(Err(_)))).count()
+                    }
+                    Err(_) => failed += 1,
+                }
+                if added > 0 {
+                    lock(&repo.usage).give_room(&public(&a), added);
+                }
+                let now = [&a, &b].map(|k| lock(&repo.usage).of(&public(k)));
+                let store = ObjectStore::new(dir.path()).with_roots(repo.roots.clone());
+                let new = Repo::new(store, repo.roots.clone(), Decided::default()).unwrap();
+                new.count_usage().unwrap();
+                assert_eq!([&a, &b].map(|k| lock(&new.usage).of(&public(k))), now);
+                if next(4) == 0 {
+                    repo = new;
+                }
+            }
+        }
+        assert!(refused > 5, "{refused}");
+        // Root may write everywhere.
+        let dir = tempfile::tempdir().unwrap();
+        set_mode(dir.path(), 0o500);
+        let is_root = std::fs::write(dir.path().join("x"), "").is_ok();
+        assert!(failed > 5 || is_root, "{failed}");
     }
 
     #[test]

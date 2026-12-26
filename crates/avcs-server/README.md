@@ -140,10 +140,11 @@ What one member signed in a repository has limits of its own, below those of `/r
 
 | `limit` | At most | What counts |
 |---|---|---|
-| `memberBytes` | 512 MiB of memory, by an estimate | Operations, evidence, decisions, approvals, promotions and overrides, and the intents and contents that the operations name, also as `baseBlobOid`. Operations with the same `causalDeps` share them: the list counts once, with 96 bytes for each name. A content counts once, too, at the size it has when it is put together: each of its `chunks` every time, with 16 KiB or more. One that is not here yet counts as 64 KiB |
+| `memberBytes` | 512 MiB of memory, by an estimate | Operations, evidence, decisions, approvals, promotions and overrides, and the intents and contents that the operations name, also as `baseBlobOid`. Operations with the same `causalDeps` share them: the list counts once, with 96 bytes for each name. A content counts once, too, at the size it has when it is put together: each of its `chunks` every time, with 16 KiB or more. A chunk that is not here yet counts as 64 KiB, and so does a content |
 | `memberOperations` | 50,000 | Operations |
 | `memberOperationDeps` | 30,000,000 | Names in the `causalDeps` of all operations, each time |
 | `operationDeps` | 16,384 | Names in the `causalDeps` of one operation |
+| `refusedContentBytes` | 16 MiB in one request | Lists of `chunks` that are looked into for operations that are then refused, each 4 KiB or more. Send the rest again in another request |
 
 All keys of the member that count are added up. Over a limit, what is new and would count is refused with
 413, and the log names the member once. What is stored stays and is read as before, and memberships,
