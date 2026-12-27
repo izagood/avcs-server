@@ -2288,7 +2288,7 @@ mod tests {
         let pins: HashSet<_> = toml.lines().filter(|l| l.starts_with("avcs-")).collect();
         let revs = pins.iter().map(|l| l.split("rev = ").nth(1).unwrap());
         let revs: HashSet<_> = revs.collect();
-        let rev = "\"4fdbbd47a2eafad28e4ee9c213617a094d9dba9b\" }";
+        let rev = "\"6c41e414f6b1334c83067b170d742ea59a9e0101\" }";
         assert_eq!((pins.len(), revs, RULES), (5, [rev].into(), 7));
         // What `avcs-repo` counts for a name.
         assert_eq!(crate::limits::OPERATION_DEP_BYTES, 96);
