@@ -1,7 +1,7 @@
 [package]
 name = "avcs-server"
 description = "Self-hostable multi-repo server for the avcs protocol"
-version = "0.8.0"
+version = "0.8.0-rc.1"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
