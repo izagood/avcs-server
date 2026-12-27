@@ -100,6 +100,13 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo doc --workspace --no-deps --locked
         env: { RUSTDOCFLAGS: -D warnings }
+      # 의존 라이브러리를 바꾸는 PR 에서 드러나게: 릴리스에 넣을 수 없는 라이선스나 고지가 없는 것.
+      - name: Third-party notices
+        run: |
+          set -euo pipefail
+          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            node scripts/third-party-notices.mjs avcs-server "$target" "$RUNNER_TEMP/notices/$target"
+          done
 
   rust-conformance:
     # Rust 서버에 같은 스위트를 돌린다. 쓰기에는 늘 로그인이 필요하므로 멤버의 키를 준다.
