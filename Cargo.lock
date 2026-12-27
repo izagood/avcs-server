@@ -10,8 +10,8 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "avcs-core"
-version = "0.1.0"
-source = "git+https://github.com/izagood/avcs?rev=4fdbbd47a2eafad28e4ee9c213617a094d9dba9b#4fdbbd47a2eafad28e4ee9c213617a094d9dba9b"
+version = "0.52.0-rc.1"
+source = "git+https://github.com/izagood/avcs?rev=6c41e414f6b1334c83067b170d742ea59a9e0101#6c41e414f6b1334c83067b170d742ea59a9e0101"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -25,8 +25,8 @@ dependencies = [
 
 [[package]]
 name = "avcs-objects"
-version = "0.1.0"
-source = "git+https://github.com/izagood/avcs?rev=4fdbbd47a2eafad28e4ee9c213617a094d9dba9b#4fdbbd47a2eafad28e4ee9c213617a094d9dba9b"
+version = "0.52.0-rc.1"
+source = "git+https://github.com/izagood/avcs?rev=6c41e414f6b1334c83067b170d742ea59a9e0101#6c41e414f6b1334c83067b170d742ea59a9e0101"
 dependencies = [
  "avcs-core",
  "serde",
@@ -35,8 +35,8 @@ dependencies = [
 
 [[package]]
 name = "avcs-reducer"
-version = "0.1.0"
-source = "git+https://github.com/izagood/avcs?rev=4fdbbd47a2eafad28e4ee9c213617a094d9dba9b#4fdbbd47a2eafad28e4ee9c213617a094d9dba9b"
+version = "0.52.0-rc.1"
+source = "git+https://github.com/izagood/avcs?rev=6c41e414f6b1334c83067b170d742ea59a9e0101#6c41e414f6b1334c83067b170d742ea59a9e0101"
 dependencies = [
  "avcs-core",
  "avcs-objects",
@@ -46,8 +46,8 @@ dependencies = [
 
 [[package]]
 name = "avcs-repo"
-version = "0.1.0"
-source = "git+https://github.com/izagood/avcs?rev=4fdbbd47a2eafad28e4ee9c213617a094d9dba9b#4fdbbd47a2eafad28e4ee9c213617a094d9dba9b"
+version = "0.52.0-rc.1"
+source = "git+https://github.com/izagood/avcs?rev=6c41e414f6b1334c83067b170d742ea59a9e0101#6c41e414f6b1334c83067b170d742ea59a9e0101"
 dependencies = [
  "avcs-core",
  "avcs-objects",
@@ -81,8 +81,8 @@ dependencies = [
 
 [[package]]
 name = "avcs-store"
-version = "0.1.0"
-source = "git+https://github.com/izagood/avcs?rev=4fdbbd47a2eafad28e4ee9c213617a094d9dba9b#4fdbbd47a2eafad28e4ee9c213617a094d9dba9b"
+version = "0.52.0-rc.1"
+source = "git+https://github.com/izagood/avcs?rev=6c41e414f6b1334c83067b170d742ea59a9e0101#6c41e414f6b1334c83067b170d742ea59a9e0101"
 dependencies = [
  "avcs-core",
  "avcs-objects",
