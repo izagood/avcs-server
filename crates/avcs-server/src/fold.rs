@@ -30,7 +30,7 @@ use crate::weight::footprint;
 
 /// Goes into every tag. To be changed when the same objects give another answer than before, as
 /// after an update of the crates that reduce them.
-const RULES: u32 = 6;
+const RULES: u32 = 7;
 /// How often a view is reduced again because the repository changed meanwhile.
 const ATTEMPTS: usize = 3;
 
@@ -2288,8 +2288,8 @@ mod tests {
         let pins: HashSet<_> = toml.lines().filter(|l| l.starts_with("avcs-")).collect();
         let revs = pins.iter().map(|l| l.split("rev = ").nth(1).unwrap());
         let revs: HashSet<_> = revs.collect();
-        let rev = "\"60b5d72cb94fadf966a755fd266d56b7ad8507a2\" }";
-        assert_eq!((pins.len(), revs, RULES), (5, [rev].into(), 6));
+        let rev = "\"4fdbbd47a2eafad28e4ee9c213617a094d9dba9b\" }";
+        assert_eq!((pins.len(), revs, RULES), (5, [rev].into(), 7));
         // What `avcs-repo` counts for a name.
         assert_eq!(crate::limits::OPERATION_DEP_BYTES, 96);
     }
