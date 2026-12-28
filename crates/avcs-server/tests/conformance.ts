@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Repo, buildAuthHeader, generateKeypair } from "@izagood/avcs";
+import { Repo, buildAuthHeader, generateKeypair } from "./reference.ts";
 
 const [command, dir, url] = process.argv.slice(2);
 assert(dir, "a directory is required");
@@ -47,7 +47,7 @@ if (command === "keys") {
     path: "a.txt", content: "seed\n", declaredPurpose: "seed",
   });
   await repo.createCheckpoint("main", "seed");
-  const { pushToHub } = await import("@izagood/avcs");
+  const { pushToHub } = await import("./reference.ts");
   const pushed = await pushToHub(work, url, signWith);
   assert(pushed.pushed > 0);
 

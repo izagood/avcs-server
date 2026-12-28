@@ -1,9 +1,10 @@
 # avcs-server (Rust)
 
 A self-hostable, multi-repo server for the [avcs](https://github.com/izagood/avcs) protocol. It
-speaks the same HTTP protocol as the Node server in this repository and is meant to replace it.
+replaces the [Node server](https://github.com/izagood/avcs-server/tree/1460aaf005fd4ce90d9482d5025d4ec9d31478dc) that was in
+this repository, and speaks the same HTTP protocol.
 
-**In progress.** What works: `/version`, `/have`, `/sync`, `/refs`, `/events`, `/landed`,
+What works: `/version`, `/have`, `/sync`, `/refs`, `/events`, `/landed`,
 `/objects`, `/objects/batch`, `/objects/fetch`, `/reduced`, `/finalize`, `/integrate`, `/integrations`.
 
 ## Run
@@ -552,6 +553,16 @@ the server serves the repository.
 ```sh
 cargo test
 cargo clippy --all-targets -- -D warnings
+```
+
+The tests in TypeScript compare it with the Node server. They need Node 22.6 or newer.
+[`tests/reference.sh`](./tests/reference.sh) fetches that server and the conformance suite from the last
+commits that have them:
+
+```sh
+crates/avcs-server/tests/reference.sh
+cargo build
+node --experimental-strip-types crates/avcs-server/tests/finalize.ts "$PWD/target/debug/avcs-server"
 ```
 
 CI also runs the avcs conformance suite; [`tests/conformance.ts`](./tests/conformance.ts) prepares it. And

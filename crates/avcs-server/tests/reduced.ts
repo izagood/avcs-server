@@ -8,8 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   Repo, buildAuthHeader, computeOid, generateKeypair, hubReduced, hubReducedBlob, pushToHub, signMessage,
-} from "@izagood/avcs";
-import { startAvcsServer } from "../../../src/server.ts";
+  startAvcsServer,
+} from "./reference.ts";
 
 const program = process.argv[2];
 assert(program, "the program is required");

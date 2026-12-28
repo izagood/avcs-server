@@ -6,8 +6,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Repo, buildAuthHeader, finalizeOnHub, generateKeypair, pushToHub } from "@izagood/avcs";
-import { startAvcsServer } from "../../../src/server.ts";
+import { Repo, buildAuthHeader, finalizeOnHub, generateKeypair, pushToHub, startAvcsServer } from "./reference.ts";
 
 const program = process.argv[2];
 assert(program, "the program is required");

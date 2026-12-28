@@ -8,7 +8,7 @@ import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_pr
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Repo, buildAuthHeader, generateKeypair, pullFromHub, pushToHub } from "@izagood/avcs";
+import { Repo, buildAuthHeader, generateKeypair, pullFromHub, pushToHub } from "./reference.ts";
 
 const program = process.argv[2];
 assert(program, "the program is required");
@@ -77,7 +77,7 @@ async function make(name: string, json: boolean, pack: boolean) {
 }
 
 async function signer() {
-  const { computeOid, signMessage } = (await import("@izagood/avcs")) as unknown as {
+  const { computeOid, signMessage } = (await import("./reference.ts")) as unknown as {
     computeOid(type: string, o: unknown): string;
     signMessage(privateKey: string, message: string): string;
   };
