@@ -13,82 +13,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: typecheck + test (Node ${{ matrix.node-version }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        # engines 가 >=22.6 을 주장하면 22 만 재는 것은 검증되지 않은 주장이다.
-        node-version: ['22.x', '24.x']
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: '${{ matrix.node-version }}', cache: npm }
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
-
-  build:
-    # 로컬과 test 잡은 src 를 strip-types 로 직접 돌린다 — dist 를 만들어 보는 곳은 여기뿐이다.
-    # 만들어진 것이 실행되는지까지 본다: 빌드가 초록이어도 dist 의 import 가 깨질 수 있다.
-    name: build + run dist
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: '22.x', cache: npm }
-      - run: npm ci
-      - run: npm run build
-      - name: Run the built server and make it answer
-        run: |
-          set -eu
-          AVCS_SERVER_DATA="$RUNNER_TEMP/data" PORT=8420 node dist/main.js &
-          # 고정 sleep 이 아니라 준비 폴링 — 느린 러너에서 흔들리지 않는다.
-          for _ in $(seq 1 30); do
-            curl -sf http://127.0.0.1:8420/healthz >/dev/null 2>&1 && break
-            sleep 1
-          done
-          curl -sf http://127.0.0.1:8420/healthz
-          curl -sf http://127.0.0.1:8420/acme/web/version
-
-  conformance:
-    # 이 레포의 진짜 게이트 — avcs 의 적합성 스위트를 실행 중인 이 서버에 대고 돌린다.
-    # 전 레벨(core→sync→governance→queue)이 적용된다 — skip 0 이 초록의 조건이다.
-    # 스위트가 곧 프로토콜 계약이므로, 여기가 초록이면 "avcs 호환" 주장이 검증된 것이다.
-    name: avcs conformance (all levels)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with: { path: server }
-      - uses: actions/checkout@v4
-        with: { repository: izagood/avcs, path: avcs }
-      - uses: actions/setup-node@v4
-        with: { node-version: '22.x' }
-      - name: Install
-        run: |
-          cd server && npm ci
-          cd ../avcs && npm ci
-      - name: Start server + seed one repo
-        run: |
-          cd server
-          AVCS_SERVER_DATA=/tmp/data PORT=8419 npm start &
-          for _ in $(seq 1 30); do
-            curl -sf http://127.0.0.1:8419/healthz >/dev/null 2>&1 && break
-            sleep 1
-          done
-          cd ../avcs
-          # 클론 검사는 내용을 요구한다 — 실사용 그대로 core 3개 엔드포인트로 시드한다.
-          mkdir /tmp/seed && cd /tmp/seed
-          node --experimental-strip-types "$GITHUB_WORKSPACE/avcs/src/cli.ts" init .
-          echo seed > a.txt
-          node --experimental-strip-types "$GITHUB_WORKSPACE/avcs/src/cli.ts" commit -m seed
-          node --experimental-strip-types "$GITHUB_WORKSPACE/avcs/src/cli.ts" push http://127.0.0.1:8419/acme/web
-      - name: Conformance
-        run: |
-          cd avcs
-          AVCS_CONFORMANCE_URL=http://127.0.0.1:8419/acme/web npm run conformance
-
   rust:
     name: rust fmt + clippy + test
     runs-on: ubuntu-latest
@@ -109,39 +33,29 @@ jobs:
           done
 
   rust-conformance:
-    # Rust 서버에 같은 스위트를 돌린다. 쓰기에는 늘 로그인이 필요하므로 멤버의 키를 준다.
+    # avcs 의 적합성 스위트를 실행 중인 이 서버에 대고 돌리고, 같은 요청에 TypeScript 서버와 같은 답을 내는지 견준다.
+    # 스위트와 TypeScript 서버는 고정한 커밋에서 받는다(tests/reference.sh).
+    # 쓰기에는 늘 로그인이 필요하므로 멤버의 키를 준다.
     name: avcs conformance (rust)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with: { path: server }
-      - uses: actions/checkout@v4
-        with: { repository: izagood/avcs, path: avcs }
       - uses: actions/setup-node@v4
         with: { node-version: '22.x' }
-      - name: Install
-        run: |
-          (cd server && npm ci && rustup toolchain install stable --profile minimal && cargo +stable build --locked)
-          (cd avcs && npm ci)
+      - name: Fetch the reference implementation
+        run: crates/avcs-server/tests/reference.sh
+      - name: Build
+        run: rustup toolchain install stable --profile minimal && cargo +stable build --locked
       - name: Take over repositories of the reference implementation
-        run: |
-          cd server
-          node --experimental-strip-types crates/avcs-server/tests/adopt.ts "$PWD/target/debug/avcs-server"
+        run: node --experimental-strip-types crates/avcs-server/tests/adopt.ts "$PWD/target/debug/avcs-server"
       - name: Compare /reduced with the reference implementation
-        run: |
-          cd server
-          node --experimental-strip-types crates/avcs-server/tests/reduced.ts "$PWD/target/debug/avcs-server"
+        run: node --experimental-strip-types crates/avcs-server/tests/reduced.ts "$PWD/target/debug/avcs-server"
       - name: Compare /finalize with the reference implementation
-        run: |
-          cd server
-          node --experimental-strip-types crates/avcs-server/tests/finalize.ts "$PWD/target/debug/avcs-server"
+        run: node --experimental-strip-types crates/avcs-server/tests/finalize.ts "$PWD/target/debug/avcs-server"
       - name: Compare /integrate with the reference implementation
-        run: |
-          cd server
-          node --experimental-strip-types crates/avcs-server/tests/integrate.ts "$PWD/target/debug/avcs-server"
+        run: node --experimental-strip-types crates/avcs-server/tests/integrate.ts "$PWD/target/debug/avcs-server"
       - name: Start server + seed one repo
         run: |
-          cd server
           mkdir "$RUNNER_TEMP/keys"
           prepare=crates/avcs-server/tests/conformance.ts
           node --experimental-strip-types "$prepare" keys "$RUNNER_TEMP/keys"
@@ -158,7 +72,7 @@ jobs:
           AVCS_CONFORMANCE_KEYID: human:ci
         run: |
           set -o pipefail
-          cd avcs
+          cd reference-avcs
           run=(node --experimental-strip-types --import ./test/_isolate-keystore.ts --test)
           # reduced 확장의 쓰기 검사는 push 에 자격을 싣지 않아 로그인이 필요한 서버를 재지 못한다.
           # 그래서 자격 없이 따로 돌려 읽기만 재고, 병합 결과와 바뀌는 답은 위의 비교가 잰다.

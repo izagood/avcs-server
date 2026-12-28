@@ -1,3 +1,4 @@
-node_modules/
-dist/
+target/
+reference/
+reference-avcs/
 data/
