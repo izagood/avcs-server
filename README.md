@@ -51,6 +51,21 @@ key directories and product hooks are for embedders — see [Embedding](#embeddi
 A Rust implementation is being built in [`crates/avcs-server`](./crates/avcs-server/README.md). It
 does not serve every endpoint yet and does not open the data directory of the Node server.
 
+Each [release](https://github.com/izagood/avcs-server/releases) from 0.8.0 on has its executable for
+macOS on Apple silicon and for Linux on x86_64 and arm64 (glibc 2.28 or newer). Download it, check it,
+and unpack it only if the checksum is right:
+
+```bash
+target=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
+url=https://github.com/izagood/avcs-server/releases/latest/download
+curl -fsSL --remote-name-all "$url/avcs-server-$target.tar.gz" "$url/SHA256SUMS" &&
+  grep " avcs-server-$target.tar.gz\$" SHA256SUMS | shasum -a 256 -c - &&
+  tar -xzf "avcs-server-$target.tar.gz" avcs-server
+```
+
+It needs the public key of a root to start; its [README](./crates/avcs-server/README.md#run) has all
+settings. To upgrade, stop the server, replace the file and start it again.
+
 ## Protocol support
 
 Every level below is verified by the avcs conformance suite in CI, with zero skips. Extensions
